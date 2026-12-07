@@ -1,0 +1,89 @@
+# Bayou
+
+Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents.
+
+Built on macOS 26+ `diskutil image` (`ASIF` + stacked `--shadow` layers) and isolated `.git` directories sharing `objects/info/alternates`:
+- **1 warm base image per repo** (source, `node_modules`, build caches, `.env`)
+- **~650ms workspace spawn** and **~1ms shadow unlink**, regardless of repo file count
+- **Native kernel APFS + FSEvents speed** (~2.4 GB/s write, zero FUSE/NFS overhead, zero `sudo`)
+- **Zero `git worktree` rot** (isolated `.git/refs` & index per workspace, real local branches without branch-lock conflicts, `refs/bayou/*` GC pins)
+- **Zero-downtime `bayou sync`** via stacked shadow layers + fast ASIF compaction
+- **Reboot-safe** (`bayou resume` remounts unmounted shadows; `gc` & `burn` never silently drop unsaved work)
+- **Drop-in Claude Code hooks** (`WorktreeCreate` / `WorktreeRemove`)
+
+## Quick Start
+
+```bash
+# 1. Optional shell integration for `bayou go`, `bayou cd`, and returning to host repo on `bayou burn`
+eval "$(bayou shell-init zsh)"
+
+# 2. Register a repo once (seeds from your already-warm checkout, keeping tracked files clean at HEAD)
+cd /path/to/monorepo
+bayou init --warm-cmd "pnpm install --frozen-lockfile"
+
+# 3. Daily 400-line PR loop
+bayou go feat/billing-fix      # Spawns isolated workspace + branch `feat/billing-fix`, exports slot env, cd's in
+# ... edit, test, commit ...
+bayou push                     # Pushes exact HEAD SHA to origin/feat/billing-fix + prints `gh pr create` command
+bayou burn                     # Verifies clean & pushed, ejects shadow, unlinks delta, returns to host repo
+
+# 4. Run an AI agent ephemerally (auto-burns if clean, keeps workspace if unsaved work remains)
+bayou run -- claude
+
+# 5. Checkpoint & fork an active workspace into parallel attempts
+bayou fork feat/billing-fix --name feat/billing-alt
+
+# 6. Keep bases fresh across all repos without disturbing active workspaces
+bayou sync --all
+```
+
+## Safety & Burn Guarantees
+
+Before `bayou burn` (or automatic cleanup after `bayou run` / `bayou hook claude-remove`) deletes a workspace, Bayou verifies there are no:
+- Staged, unstaged, or untracked non-ignored files
+- Git stashes (`refs/stash`)
+- Unpushed commits on `HEAD`, local branches, or tags
+- Open processes holding file handles on the mount
+
+Files matched by `.gitignore` (such as workspace-local edits to an ignored `.env`, build artifacts, or `node_modules`) are intentionally outside Git tracking and are discarded when a workspace is burned.
+
+Bayou shares the host repository's `.git/objects` store via `objects/info/alternates` and pins every base generation and workspace starting commit (`--ref`) under `refs/bayou/*` so host `git gc` never prunes them. Avoid running `git gc --prune=now` in the host repository immediately after deleting an unrelated host branch if an active workspace manually checked out raw commits from that branch.
+
+## Configuration
+
+Configure defaults or per-repo overrides globally in `~/.config/bayou/config.toml` (no need to commit dotfiles to a work repo), or optionally in `<repo>/.bayou.toml`:
+
+```toml
+[defaults]
+image_size = "100g"
+max_sync_depth = 4
+port_base = 3000
+port_stride = 10
+
+[defaults.env]
+PORT = "{{port}}"
+
+[repos.monorepo]
+warm_cmd = "pnpm install --frozen-lockfile"
+exclude_seed_paths = [".DS_Store"]
+
+[repos.monorepo.env]
+DATABASE_URL = "postgres://localhost/app_slot_{{slot}}"
+```
+
+## Claude Code Integration
+
+Add to `.claude/settings.json` (or `~/.claude/settings.json`):
+
+```json
+{
+  "hooks": {
+    "WorktreeCreate": [
+      { "hooks": [{ "type": "command", "command": "bayou hook claude-create", "timeout": 30 }] }
+    ],
+    "WorktreeRemove": [
+      { "hooks": [{ "type": "command", "command": "bayou hook claude-remove", "timeout": 15 }] }
+    ]
+  }
+}
+```

@@ -1,0 +1,139 @@
+use std::path::{Path, PathBuf};
+
+use crate::error::Result;
+
+#[cfg(target_os = "macos")]
+pub mod macos_asif;
+
+#[derive(Debug, Clone)]
+pub struct AttachSpec {
+    pub base_image: PathBuf,
+    /// Ordered read-only shadow layers stacked on top of `base_image`.
+    pub readonly_shadows: Vec<PathBuf>,
+    /// Optional active writable shadow layer (top of stack).
+    pub writable_shadow: Option<PathBuf>,
+    pub mount_point: PathBuf,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachedVolume {
+    pub device: String,
+    pub mount_point: PathBuf,
+}
+
+/// Identifies the expected backing image and topmost shadow layer for a bayou mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExpectedBacking {
+    pub base_image: PathBuf,
+    /// Topmost attached shadow layer (writable shadow if writable, else last read-only shadow).
+    pub top_shadow: Option<PathBuf>,
+}
+
+impl ExpectedBacking {
+    pub fn from_attach_spec(spec: &AttachSpec) -> Self {
+        let top_shadow = if !spec.read_only {
+            spec.writable_shadow
+                .clone()
+                .or_else(|| spec.readonly_shadows.last().cloned())
+        } else {
+            spec.readonly_shadows.last().cloned()
+        };
+        Self {
+            base_image: spec.base_image.clone(),
+            top_shadow,
+        }
+    }
+
+    pub fn workspace(base_image: PathBuf, shadow_path: PathBuf) -> Self {
+        Self {
+            base_image,
+            top_shadow: Some(shadow_path),
+        }
+    }
+
+    pub fn base_only(base_image: PathBuf) -> Self {
+        Self {
+            base_image,
+            top_shadow: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountStatus {
+    /// Nothing is mounted at `mount_point`.
+    NotMounted,
+    /// `mount_point` is mounted and backed by the exact expected image and shadow layer.
+    MountedExpected,
+    /// A different volume or backing image/shadow is currently mounted at `mount_point`.
+    MountedForeign,
+}
+
+/// Platform storage backend abstraction.
+/// macOS 26+ uses `AsifShadowBackend` (`diskutil image` ASIF + stacked `--shadow`);
+/// Linux (`BtrfsBackend` / `OverlayFsBackend`) plugs into this same trait later.
+pub trait StorageBackend: Send + Sync {
+    /// Verify the current OS/tools support this backend.
+    fn check_support(&self) -> Result<()>;
+
+    /// Create a blank sparse base image (unmounted) with `logical_size` (e.g. `"100g"`).
+    fn create_blank_image(
+        &self,
+        image_path: &Path,
+        logical_size: &str,
+        volume_name: &str,
+    ) -> Result<()>;
+
+    /// Populate a mounted base volume from a host directory (preserving timestamps, symlinks,
+    /// permissions, skipping `.git` and any excluded paths) and disable Spotlight indexing.
+    fn seed_directory(
+        &self,
+        src_dir: &Path,
+        dst_mount: &Path,
+        exclude_paths: &[String],
+    ) -> Result<()>;
+
+    /// Attach an image (plus optional stacked shadow layers) at `spec.mount_point`.
+    fn attach(&self, spec: &AttachSpec) -> Result<AttachedVolume>;
+
+    /// Detach a mounted volume after verifying it is backed by `expected`.
+    /// When `kill_open_processes` is true, terminates processes holding open file handles under
+    /// `mount_point` first. Falls back to forced eject when `force` is true.
+    fn detach(
+        &self,
+        expected: &ExpectedBacking,
+        mount_point: &Path,
+        kill_open_processes: bool,
+        force: bool,
+    ) -> Result<()>;
+
+    /// Compact `base_image` plus an ordered chain of `shadows` into a single flattened image at
+    /// `dest_image`, leaving `base_image` and all `shadows` untouched for active mounts.
+    fn compact(&self, base_image: &Path, shadows: &[PathBuf], dest_image: &Path) -> Result<()>;
+
+    /// Fast copy-on-write clone of a single backing file (e.g. shadow checkpoint) without
+    /// modifying or removing `src`.
+    fn clone_backing_file(&self, src: &Path, dst: &Path) -> Result<()>;
+
+    /// Return true if `mount_point` currently refers to any mounted filesystem boundary.
+    fn is_mounted(&self, mount_point: &Path) -> bool;
+
+    /// Verify whether `mount_point` is unmounted, mounted with `expected` backing, or occupied by
+    /// a foreign volume.
+    fn mount_status(&self, mount_point: &Path, expected: &ExpectedBacking) -> Result<MountStatus>;
+
+    /// Return non-ancestor PIDs currently holding open file handles on `mount_point`.
+    fn open_processes(&self, mount_point: &Path) -> Vec<u32>;
+
+    /// Physical allocated bytes on disk (`st_blocks * 512`), or 0 if the file does not exist.
+    fn physical_bytes(&self, path: &Path) -> u64;
+
+    /// Best-effort exclusion of `root` from OS backup/snapshot systems (e.g. Time Machine).
+    fn exclude_from_backups(&self, root: &Path);
+}
+
+#[cfg(target_os = "macos")]
+pub fn default_backend() -> macos_asif::AsifShadowBackend {
+    macos_asif::AsifShadowBackend::new()
+}

@@ -1,0 +1,295 @@
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::error::{BayouError, Result};
+use crate::model::BayouState;
+use crate::paths::BayouPaths;
+
+pub struct StateStore {
+    paths: BayouPaths,
+}
+
+pub struct StateGuard {
+    pub state: BayouState,
+    _lock_file: File,
+    state_path: PathBuf,
+}
+
+impl StateGuard {
+    /// Atomically persist `self.state` to disk while continuing to hold the exclusive flock.
+    /// Useful when callers must perform post-commit cleanup (unlinking shadows / unpinning refs)
+    /// before another process can reuse the same workspace name.
+    pub fn save(&self) -> Result<()> {
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let data = serde_json::to_vec_pretty(&self.state)
+            .map_err(|error| BayouError::State(format!("cannot serialize state: {error}")))?;
+        let seq = NEXT_TMP.fetch_add(1, Ordering::Relaxed);
+        let temp_path = self
+            .state_path
+            .with_file_name(format!("state.json.tmp.{}-{seq}", std::process::id()));
+        let mut temp = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)?;
+        let result = (|| {
+            temp.write_all(&data)?;
+            temp.sync_all()?;
+            fs::rename(&temp_path, &self.state_path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        Ok(result?)
+    }
+
+    pub fn commit(self) -> Result<()> {
+        self.save()
+    }
+}
+
+pub struct RepoLock {
+    _lock_file: File,
+}
+
+impl StateStore {
+    pub fn new(paths: BayouPaths) -> Self {
+        Self { paths }
+    }
+
+    pub fn paths(&self) -> &BayouPaths {
+        &self.paths
+    }
+
+    /// Acquire an exclusive per-repo lock for slow operations (`init`, `sync`) so unrelated repos
+    /// and fast read/new/burn commands never block on a long `warm_cmd`.
+    pub fn lock_repo(&self, repo: &str) -> Result<RepoLock> {
+        fs::create_dir_all(self.paths.locks_root())?;
+        let lock_file = open_lock(&self.paths.repo_lock_file(repo), libc::LOCK_EX)?;
+        Ok(RepoLock {
+            _lock_file: lock_file,
+        })
+    }
+
+    /// Non-blocking attempt to acquire a per-repo lock. Returns `Ok(None)` if `init` or `sync`
+    /// currently holds it so `gc`/reaping never deletes in-progress artifacts.
+    pub fn try_lock_repo(&self, repo: &str) -> Result<Option<RepoLock>> {
+        fs::create_dir_all(self.paths.locks_root())?;
+        match open_lock(
+            &self.paths.repo_lock_file(repo),
+            libc::LOCK_EX | libc::LOCK_NB,
+        ) {
+            Ok(lock_file) => Ok(Some(RepoLock {
+                _lock_file: lock_file,
+            })),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn load_readonly(&self) -> Result<BayouState> {
+        if !self.paths.state_file().exists() {
+            return Ok(BayouState::default());
+        }
+        let lock = match open_lock(&self.paths.state_lock_file(), libc::LOCK_SH) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(BayouState::default());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let state = read_state(&self.paths.state_file());
+        drop(lock);
+        state
+    }
+
+    pub fn lock(&self) -> Result<StateGuard> {
+        fs::create_dir_all(&self.paths.root)?;
+        let lock_file = open_lock(&self.paths.state_lock_file(), libc::LOCK_EX)?;
+        let state_path = self.paths.state_file();
+        let state = read_state(&state_path)?;
+        Ok(StateGuard {
+            state,
+            _lock_file: lock_file,
+            state_path,
+        })
+    }
+
+    /// Allocate the lowest free logical slot globally across all active workspaces so ports do
+    /// not collide across repositories.
+    pub fn allocate_slot(state: &BayouState, _repo: &str) -> u32 {
+        let occupied: HashSet<_> = state.workspaces.values().map(|ws| ws.slot).collect();
+        (0..=u32::MAX)
+            .find(|slot| !occupied.contains(slot))
+            .expect("all workspace slots are occupied")
+    }
+
+    pub fn referenced_files(state: &BayouState, repo: &str) -> HashSet<PathBuf> {
+        let mut files = HashSet::new();
+        let repo_record = state.repos.get(repo);
+        if let Some(active) = repo_record.and_then(|record| record.active_generation()) {
+            files.insert(active.base_image.clone());
+            files.extend(active.sync_layers.iter().map(|layer| layer.path.clone()));
+            files.insert(active.index_path.clone());
+        }
+        for ws in state.workspaces.values().filter(|ws| ws.repo == repo) {
+            files.insert(ws.base_image.clone());
+            files.extend(ws.readonly_shadows.iter().cloned());
+            files.insert(ws.shadow_path.clone());
+            files.extend(ws.pending_shadows.iter().cloned());
+            if let Some(generation) = repo_record.and_then(|record| {
+                record
+                    .generations
+                    .iter()
+                    .find(|generation| generation.id == ws.generation_id)
+            }) {
+                files.insert(generation.index_path.clone());
+            }
+        }
+        files
+    }
+}
+
+fn open_lock(path: &Path, mode: libc::c_int) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    loop {
+        // The descriptor remains open for the duration of flock and the returned guard.
+        if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
+            return Ok(file);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn read_state(path: &Path) -> Result<BayouState> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BayouState::default()),
+        Err(error) => return Err(error.into()),
+    };
+    serde_json::from_slice(&data)
+        .map_err(|error| BayouError::State(format!("{}: {error}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{BaseGeneration, LayerRef, RepoRecord, WorkspaceRecord, workspace_key};
+    use tempfile::TempDir;
+
+    fn sample_ws(repo: &str, id: &str, slot: u32) -> WorkspaceRecord {
+        WorkspaceRecord {
+            id: id.into(),
+            repo: repo.into(),
+            instance_id: "inst-1".into(),
+            branch: None,
+            slot,
+            mount_point: PathBuf::from(format!("/tmp/mnt/{repo}/slot-{slot}")),
+            device: "/dev/disk9".into(),
+            base_image: PathBuf::from("/tmp/base.asif"),
+            readonly_shadows: vec![],
+            shadow_path: PathBuf::from(format!("/tmp/shadows/{id}.shadow")),
+            pending_shadows: vec![],
+            generation_id: "gen-1".into(),
+            base_commit: "abc".into(),
+            owner_pid: None,
+            created_at_epoch: 1,
+        }
+    }
+
+    #[test]
+    fn state_store_roundtrips_and_reuses_lowest_slot() {
+        let tmp = TempDir::new().unwrap();
+        let paths = BayouPaths::with_root(tmp.path().join("home"), tmp.path().join("config.toml"));
+        let store = StateStore::new(paths);
+
+        assert!(store.load_readonly().unwrap().repos.is_empty());
+        assert!(!store.paths().state_lock_file().exists());
+
+        let mut guard = store.lock().unwrap();
+        assert_eq!(StateStore::allocate_slot(&guard.state, "mono"), 0);
+        guard
+            .state
+            .workspaces
+            .insert(workspace_key("mono", "a"), sample_ws("mono", "a", 0));
+        guard
+            .state
+            .workspaces
+            .insert(workspace_key("mono", "c"), sample_ws("mono", "c", 2));
+        assert_eq!(StateStore::allocate_slot(&guard.state, "mono"), 1);
+        assert_eq!(StateStore::allocate_slot(&guard.state, "other"), 1);
+        guard.commit().unwrap();
+
+        let reloaded = store.load_readonly().unwrap();
+        assert_eq!(reloaded.workspaces.len(), 2);
+        assert_eq!(StateStore::allocate_slot(&reloaded, "mono"), 1);
+    }
+
+    #[test]
+    fn referenced_files_tracks_active_generation_and_live_workspaces() {
+        let mut state = BayouState::default();
+        let gen1 = BaseGeneration {
+            id: "gen-1".into(),
+            base_image: PathBuf::from("/b/gen-1.asif"),
+            sync_layers: vec![LayerRef {
+                id: "sync-1".into(),
+                path: PathBuf::from("/b/sync-1.shadow"),
+                commit_sha: "111".into(),
+                created_at_epoch: 1,
+            }],
+            head_commit: "111".into(),
+            index_path: PathBuf::from("/b/index-sync-1"),
+            logical_size: "100g".into(),
+            created_at_epoch: 1,
+        };
+        let gen2 = BaseGeneration {
+            id: "gen-2".into(),
+            base_image: PathBuf::from("/b/gen-2.asif"),
+            sync_layers: vec![],
+            head_commit: "222".into(),
+            index_path: PathBuf::from("/b/index-gen-2"),
+            logical_size: "100g".into(),
+            created_at_epoch: 2,
+        };
+        state.repos.insert(
+            "mono".into(),
+            RepoRecord {
+                name: "mono".into(),
+                host_path: PathBuf::from("/repo"),
+                git_objects_dir: PathBuf::from("/repo/.git/objects"),
+                object_format: "sha1".into(),
+                base_branch: "main".into(),
+                remote_name: "origin".into(),
+                remote_url: None,
+                remote_push_urls: Vec::new(),
+                warm_cmd: None,
+                active_generation_id: "gen-2".into(),
+                generations: vec![gen1, gen2],
+                next_seq: 2,
+            },
+        );
+        let mut ws = sample_ws("mono", "old", 0);
+        ws.base_image = PathBuf::from("/b/gen-1.asif");
+        ws.readonly_shadows = vec![PathBuf::from("/b/sync-1.shadow")];
+        state.workspaces.insert(ws.key(), ws);
+
+        let refs = StateStore::referenced_files(&state, "mono");
+        assert!(refs.contains(&PathBuf::from("/b/gen-2.asif")));
+        assert!(refs.contains(&PathBuf::from("/b/index-gen-2")));
+        assert!(refs.contains(&PathBuf::from("/b/gen-1.asif")));
+        assert!(refs.contains(&PathBuf::from("/b/sync-1.shadow")));
+        assert!(refs.contains(&PathBuf::from("/b/index-sync-1")));
+        assert!(refs.contains(&PathBuf::from("/tmp/shadows/old.shadow")));
+    }
+}
