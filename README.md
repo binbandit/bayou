@@ -1,6 +1,16 @@
-# Bayou
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
+    <img alt="bayou logo" src="assets/logo-light.svg" width="104" height="104">
+  </picture>
+</p>
 
-Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents.
+<h1 align="center">bayou</h1>
+
+<p align="center">
+  Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents.
+</p>
 
 Built on macOS 26+ `diskutil image` (`ASIF` + stacked `--shadow` layers) and isolated `.git` directories sharing `objects/info/alternates`:
 - **1 warm base image per repo** (source, `node_modules`, build caches, `.env`)
