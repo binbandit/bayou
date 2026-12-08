@@ -3,7 +3,7 @@ title: Introduction
 description: Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents on macOS 26+.
 ---
 
-`bayou` gives every feature branch, experiment, or parallel AI coding agent its own isolated, warm copy of a repository in **~650ms** (~8 MiB delta) and burns it in **&lt;1ms**, regardless of how many files live in the repo.
+`bayou` gives every feature branch, experiment, or parallel AI coding agent its own isolated, warm copy of a repository in **~0.6s** (~14 MiB delta), regardless of how many files live in the repo.
 
 Instead of duplicating `node_modules`, build caches, or fighting `git worktree` lock files, `bayou` keeps **one warm sparse ASIF base image per repository** using macOS 26+ `diskutil image`, attaches writable `--shadow` layers on demand, and wires each workspace with its own isolated `.git` directory sharing `objects/info/alternates`.
 
@@ -14,12 +14,12 @@ Instead of duplicating `node_modules`, build caches, or fighting `git worktree` 
 | `git clone` + install | Minutes | Cold every time | None | Native APFS |
 | `git worktree` | Seconds to minutes | Cold every time | Shared `.git` lock & branch restrictions | Native APFS |
 | FUSE / NFS overlays | Fast | Warm | Isolated | FUSE / daemon overhead |
-| **bayou (ASIF + shadow)** | **~650ms (O(1))** | **Warm out of the box** | **Zero - isolated `.git/refs` & index** | **Native kernel APFS (~2.4 GB/s)** |
+| **bayou (ASIF + shadow)** | **~0.6s (O(1))** | **Warm out of the box** | **Zero - isolated `.git/refs` & index** | **Native kernel APFS** |
 
 ## Core Guarantees
 
 - **1 warm base image per repo** - seed source files, `node_modules`, build caches, and local `.env` once; spawn unlimited workspaces instantaneously.
-- **O(1) spawn and burn** - attaching a `--shadow` layer takes ~650ms and unlinking a burned shadow takes &lt;1ms whether the repo has 10 files or 10 million.
+- **O(1) spawn** - attaching a `--shadow` layer takes ~0.6s whether the repo has 10 files or a million ([benchmarks](/docs/benchmarks)).
 - **Native kernel APFS + FSEvents** - zero FUSE daemons, zero NFS mounts, zero `sudo`, full native file-watcher and compiler performance.
 - **Zero `git worktree` rot** - each workspace owns its own `.git/HEAD`, `.git/refs`, and `.git/index`, sharing only the immutable object store via `objects/info/alternates` with `refs/bayou/*` GC pins on the host.
 - **Zero-downtime base sync** - `bayou sync` stacks an immutable read-only shadow layer on top of the base image while existing workspaces stay live, then compacts automatically once the stack hits `max_sync_depth`.

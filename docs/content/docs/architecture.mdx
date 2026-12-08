@@ -18,13 +18,13 @@ Every workspace spawn (`bayou new`, `bayou go`, `bayou run`, `bayou hook claude-
          |
     +----+----+
     |         |
-[ ws-a.shadow ]  [ ws-b.shadow ] <- Writable CoW delta per active workspace (~8 MiB initial)
+[ ws-a.shadow ]  [ ws-b.shadow ] <- Writable CoW delta per active workspace (~14 MiB initial)
 ```
 
 Because APFS resolves reads straight through the kernel block layer and redirects writes copy-on-write into the workspace's `.shadow` file:
-- **Spawning is O(1)** (~650ms) regardless of whether the base image holds 10 files or 10 million.
-- **File I/O and FSEvents run at native kernel APFS speed** (~2.4 GB/s write).
-- **Burning is &lt;1ms** - detach the shadow mount and `unlink` the `.shadow` file.
+- **Spawning is O(1)** (~0.6s) regardless of whether the base image holds 10 files or a million.
+- **File I/O and FSEvents run at native kernel APFS speed** (~1.4 GB/s into a fresh workspace).
+- **Burning ends with an instant `unlink`** of the `.shadow` file, after Git safety checks on the live and frozen shadow that read every file, so burn time grows with the repo ([benchmarks](/docs/benchmarks)).
 
 ## Filesystem Layout
 

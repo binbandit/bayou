@@ -6,14 +6,14 @@ export function baseOptions(): BaseLayoutProps {
   return {
     nav: {
       title: (
-        <span className="inline-flex items-center gap-2">
+        <span className="inline-flex items-center gap-1.5">
           <BayouMark
-            className="size-5 shrink-0"
-            primaryColor="currentColor"
-            shadowColor="#2f8f4f"
+            className="size-6 shrink-0"
+            primaryColor="#2FD4B0"
+            shadowColor="#157F6B"
           />
-          <span className="text-[19px] leading-none font-semibold tracking-[-0.03em]">
-            bayou<span className="text-[#3e9d55]">.</span>
+          <span className="text-[21px] leading-none font-bold tracking-[-0.05em]">
+            bayou
           </span>
         </span>
       ),

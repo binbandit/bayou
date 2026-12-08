@@ -9,6 +9,7 @@ import {
 import { createRelativeLink } from "fumadocs-ui/mdx";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
+import { AsciiScene } from "@/components/ascii-scene";
 import { getMDXComponents } from "@/components/mdx";
 import { getPageImageUrl, gitConfig, withBasePath } from "@/lib/shared";
 import { source } from "@/lib/source";
@@ -20,10 +21,26 @@ export default async function Page(props: PageProps<"/docs/[[...slug]]">) {
 
   const { body: MDX, toc } = await page.data.load();
   const markdownUrl = withBasePath(`/llms.mdx${page.url}.md`);
+  // every page gets its own stretch of bayou in the header
+  const seed = [...page.url].reduce(
+    (h, c) => (h * 31 + c.charCodeAt(0)) % 997,
+    7,
+  );
 
   return (
     <DocsPage toc={toc} full={page.data.full}>
-      <DocsTitle>{page.data.title}</DocsTitle>
+      <div className="relative mb-2 h-36 overflow-hidden rounded-lg border bg-[#101616]">
+        <AsciiScene
+          scene="maze"
+          seed={seed}
+          cell={6}
+          className="block size-full"
+          label="ASCII art of bayou waterways winding through the marsh at night, seen from above"
+        />
+      </div>
+      <DocsTitle className="font-normal tracking-[-0.04em] sm:text-4xl">
+        {page.data.title}
+      </DocsTitle>
       <DocsDescription className="mb-0">
         {page.data.description}
       </DocsDescription>

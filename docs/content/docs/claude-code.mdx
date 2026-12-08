@@ -3,7 +3,7 @@ title: Claude Code Hooks
 description: Drop-in WorktreeCreate and WorktreeRemove hooks so Claude Code automatically runs inside O(1) bayou ASIF workspaces.
 ---
 
-`bayou` ships native hook handlers for Claude Code's `WorktreeCreate` and `WorktreeRemove` lifecycle events, replacing slow `git worktree` checkouts (and cold `node_modules`) with ~650ms warm copy-on-write workspaces.
+`bayou` ships native hook handlers for Claude Code's `WorktreeCreate` and `WorktreeRemove` lifecycle events, replacing slow `git worktree` checkouts (and cold `node_modules`) with ~0.6s warm copy-on-write workspaces.
 
 ## Setup
 

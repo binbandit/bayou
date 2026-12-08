@@ -1,77 +1,504 @@
 import Link from "next/link";
+import { AsciiScene } from "@/components/ascii-scene";
 import { BayouMark } from "@/components/bayou-mark";
-import { CopyInstallButton } from "@/components/landing/copy-install-button";
-import { EcosystemCanvas } from "@/components/landing/ecosystem-canvas";
-import { HeroCanvas } from "@/components/landing/hero-canvas";
-import { ResourcesMenu } from "@/components/landing/resources-menu";
-import { ScrollReveal } from "@/components/landing/scroll-reveal";
-import { githubRepoUrl, installCommand } from "@/lib/shared";
+import { Faq } from "@/components/landing/faq";
+import { InView } from "@/components/landing/in-view";
+import { QuickStart } from "@/components/landing/quick-start";
+import { githubRepoUrl } from "@/lib/shared";
+
+const reasons = [
+  "Instant workspace creation - no cloning, no waiting",
+  "Warm from the start - node_modules, build caches and .env live in the base image",
+  "Isolated .git per workspace - shared objects via alternates, no git worktree rot",
+  "Zero-downtime bayou sync - stacked shadow layers refresh the base under live workspaces",
+  "Reboot-safe - bayou resume remounts, bayou burn never drops unsaved work",
+  "Drop-in Claude Code hooks - WorktreeCreate / WorktreeRemove",
+];
+
+function Check() {
+  return (
+    <span className="check-circle">
+      <svg
+        aria-hidden="true"
+        width="11"
+        height="11"
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      >
+        <polyline points="5 12 10 17 19 7" />
+      </svg>
+    </span>
+  );
+}
 
 export default function HomePage() {
   return (
-    <div className="bayou-landing">
-      <ScrollReveal />
-      <div className="bayou-container">
+    <div className="landing">
+      {/* ================= HEADER + HERO ================= */}
+      <div className="hero-band">
+        <AsciiScene
+          scene="night"
+          className="hero-scene"
+          label="ASCII art of a bayou at night: a moon rising behind bald cypress draped in Spanish moss, mist on black water, fireflies blinking"
+        />
+
         <header className="site-header">
-          <Link href="/" className="brand" aria-label="bayou home">
+          <Link href="/" className="brand-link" aria-label="bayou home">
             <BayouMark
               className="brand-mark"
-              primaryColor="#d2d6d2"
-              shadowColor="#2c342c"
+              primaryColor="#2FD4B0"
+              shadowColor="#157F6B"
             />
-            <span className="brand-wordmark">
-              bayou<span className="dot">.</span>
-            </span>
+            <span className="brand-wordmark">bayou</span>
           </Link>
 
-          <nav className="nav-links" aria-label="Primary">
-            <Link href="/docs" className="nav-link active">
-              <span className="nav-dot" aria-hidden="true" />
+          <nav className="site-nav" aria-label="Primary navigation">
+            <Link href="/docs" className="nav-link">
+              <svg
+                className="nav-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v17H6.5A2.5 2.5 0 0 1 4 17.5z" />
+                <path d="M4 17.5A2.5 2.5 0 0 1 6.5 15H20" />
+              </svg>
               <span>Docs</span>
             </Link>
             <Link href="/docs/quick-start" className="nav-link">
-              Quick Start
+              <svg
+                className="nav-icon"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="12" cy="12" r="9" />
+                <line x1="12" y1="8" x2="12" y2="16" />
+                <polyline points="8.5 12.5 12 16 15.5 12.5" />
+              </svg>
+              <span>Quick Start</span>
             </Link>
             <Link href="/docs/cli" className="nav-link">
               CLI Reference
             </Link>
-            <ResourcesMenu />
+            <a
+              href={githubRepoUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="nav-link"
+            >
+              GitHub
+            </a>
           </nav>
         </header>
 
-        <main>
-          <section className="hero">
-            <div className="version-pill">
-              <span>v0.1 · MIT · macOS 26+</span>
-              <span className="new-badge">New</span>
-            </div>
-
-            <h1 className="hero-headline">
-              <span className="line-wrap line-1">
-                <span className="line-inner">Ephemeral workspaces</span>
+        <section className="hero" aria-label="Introduction">
+          <h1 className="hero-headline">
+            <span className="headline-mask">
+              <span className="headline-line line-1">Instant workspaces.</span>
+            </span>
+            <span className="headline-mask">
+              <span className="headline-line line-2">
+                Built for <span className="teal-accent">parallel agents.</span>
               </span>
-              <span className="line-wrap line-2">
-                <span className="line-inner">
-                  <span className="dim">for parallel</span> agents
-                </span>
-              </span>
-            </h1>
+            </span>
+          </h1>
 
-            <p className="hero-tagline">
-              Fast, O(1) copy-on-write ephemeral Git workspaces for large
-              monorepos and parallel AI coding agents.
+          <div className="hero-fade-group">
+            <p className="hero-description">
+              Ephemeral workspaces powered by Copy-on-Write overlays. Spin up
+              isolated environments in milliseconds, not minutes.
             </p>
 
             <div className="hero-actions">
-              <Link href="/docs" className="btn-pill btn-ghost">
-                Documentation
+              <Link href="/docs/quick-start" className="btn btn-primary">
+                Get Started
               </Link>
-              <Link href="/docs/quick-start" className="btn-pill btn-dark">
-                <span>Quick Start</span>
+              <a
+                href={githubRepoUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn btn-secondary"
+              >
+                View on GitHub
+              </a>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* ================= STATS BAR ================= */}
+      <InView
+        as="section"
+        className="stats-bar"
+        aria-label="Performance metrics"
+      >
+        <div className="stats-rule" aria-hidden="true" />
+        <div className="container">
+          <div className="stats-grid">
+            <div className="stat-cell">
+              <div className="stat-label">workspace spawn</div>
+              <div className="stat-figure">
+                ~600<span className="stat-unit">ms</span>
+              </div>
+              <div className="stat-subtitle">flat from 10 to 1M files</div>
+            </div>
+            <div className="stat-cell">
+              <div className="stat-label">vs git worktree, 1M files</div>
+              <div className="stat-figure">
+                109<span className="stat-unit">x faster</span>
+              </div>
+              <div className="stat-subtitle">0.65s vs 70.6s</div>
+            </div>
+            <div className="stat-cell">
+              <div className="stat-label">writes in a fresh workspace</div>
+              <div className="stat-figure">
+                ~1.4<span className="stat-unit">GB/s</span>
+              </div>
+              <div className="stat-subtitle">
+                native APFS, no FUSE/NFS, zero sudo
+              </div>
+            </div>
+          </div>
+        </div>
+      </InView>
+
+      {/* ================= FIRST ASCII BAND ================= */}
+      <div className="wave-band">
+        <AsciiScene
+          scene="fork"
+          cell={6}
+          className="band-scene"
+          label="ASCII art of a moonlit bayou channel seen from above, forking into four"
+        />
+      </div>
+
+      {/* ================= WHY BAYOU ================= */}
+      <section className="why-section" id="why-bayou">
+        <div className="container">
+          <div className="why-grid">
+            <div>
+              <h2 className="section-title">
+                Why bayou?
+                <span className="section-subtitle">A new way to work.</span>
+              </h2>
+            </div>
+
+            <ul className="checklist">
+              {reasons.map((reason) => (
+                <li key={reason} className="checklist-item">
+                  <Check />
+                  <span>{reason}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      {/* ================= BUILT FOR AI AGENTS ================= */}
+      <section className="agents-section" id="agents">
+        <div className="container">
+          <h2 className="section-title">
+            Built for AI agents.
+            <span className="section-subtitle">
+              And for humans who use them.
+            </span>
+          </h2>
+
+          <InView
+            className="tree-diagram"
+            role="img"
+            aria-label="Workspace copy-on-write tree diagram branching from bayou base to parallel agent branches"
+          >
+            <div className="tree-root tree-node" data-step="0">
+              <BayouMark
+                className="tree-mark"
+                primaryColor="#2FD4B0"
+                shadowColor="#157F6B"
+              />
+              <span className="tree-root-label">bayou</span>
+            </div>
+
+            <pre className="btree-ascii" aria-hidden="true">
+              <span className="btree-tier" data-step="1">
+                {"           │\n     ┌─────┴─────┐\n     │           │"}
+              </span>
+              <span className="btree-tier" data-step="2">
+                {"  ┌──┴──┐     ┌──┴──┐\n  │     │     │     │"}
+              </span>
+              <span className="btree-tier" data-step="3">
+                {"┌─┴─┐ ┌─┴─┐ ┌─┴─┐ ┌─┴─┐\n│   │ │   │ │   │ │   │"}
+              </span>
+            </pre>
+
+            <div className="tree-base-wrap">
+              <div className="tree-base-line" data-step="4" />
+              <span className="tree-base-label tree-node" data-step="4">
+                base
+              </span>
+            </div>
+
+            <div className="tree-branches">
+              {["branch / agent", "branch / agent", "branch"].map(
+                (label, i) => (
+                  // biome-ignore lint/suspicious/noArrayIndexKey: the labels repeat and never reorder
+                  <div key={i} className="tree-branch-col">
+                    <span className="tree-branch-label tree-node" data-step="5">
+                      {label}
+                    </span>
+                    <div className="tree-stem" data-step="5" />
+                  </div>
+                ),
+              )}
+            </div>
+          </InView>
+        </div>
+      </section>
+
+      {/* ================= BENCHMARKS ================= */}
+      <InView as="section" className="benchmarks-section" id="benchmarks">
+        <div className="container">
+          <div className="benchmarks-grid">
+            <div>
+              <h2 className="section-title">
+                Benchmarks.
+                <span className="section-subtitle">
+                  Real numbers, not vibes.
+                </span>
+              </h2>
+              <p className="benchmarks-intro">
+                Measured on an M4 Max. bayou spawns a workspace in about 0.6s
+                whether the repo holds 10 files or a million. git worktree
+                checks out every file, so it takes 7s at 100k files and 71s at a
+                million.
+              </p>
+            </div>
+
+            <div>
+              <div className="charts-stack">
+                <div className="chart-card">
+                  <h3 className="chart-title">Spawn time, 1M-file repo</h3>
+                  <div className="bar-chart">
+                    <div className="bar-row">
+                      <div className="bar-track">
+                        <div className="bar-fill git-bar">
+                          <span>git worktree</span>
+                          <span>70.6s</span>
+                        </div>
+                      </div>
+                    </div>
+                    <div className="bar-row">
+                      <div className="bar-track">
+                        <div className="bar-fill bayou-bar" />
+                        <span className="bar-meta-outside">bayou 0.65s</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="chart-card">
+                  <h3 className="chart-title">Spawn time as the repo grows</h3>
+                  <svg
+                    className="line-chart-svg"
+                    viewBox="0 0 440 150"
+                    role="img"
+                    aria-label="Line chart, log scales: git worktree add climbs from 0.02s at 10 files to 70.6s at a million, while bayou new stays between 0.58s and 0.65s"
+                  >
+                    <g stroke="#3b4341" strokeWidth="1">
+                      <line x1="40" y1="15" x2="390" y2="15" />
+                      <line x1="40" y1="45" x2="390" y2="45" />
+                      <line x1="40" y1="75" x2="390" y2="75" />
+                      <line x1="40" y1="105" x2="390" y2="105" />
+                      <line x1="40" y1="135" x2="390" y2="135" />
+                    </g>
+                    <g
+                      fill="#454c49"
+                      fontFamily="var(--font-mono)"
+                      fontSize="11"
+                    >
+                      <text x="40" y="152">
+                        10 files
+                      </text>
+                      <text x="390" y="152" textAnchor="end">
+                        1M files
+                      </text>
+                    </g>
+                    <g
+                      fill="#454c49"
+                      fontFamily="var(--font-mono)"
+                      fontSize="11"
+                      textAnchor="end"
+                    >
+                      <text x="34" y="19">
+                        100s
+                      </text>
+                      <text x="34" y="49">
+                        10s
+                      </text>
+                      <text x="34" y="79">
+                        1s
+                      </text>
+                      <text x="34" y="109">
+                        0.1s
+                      </text>
+                      <text x="34" y="139">
+                        10ms
+                      </text>
+                    </g>
+                    <path
+                      className="chart-curve"
+                      stroke="#394642"
+                      d="M 40 126.6 L 180 105.1 L 250 79.1 L 320 49.6 L 390 19.5"
+                    />
+                    <path
+                      className="chart-curve"
+                      stroke="#58b79f"
+                      d="M 40 81.5 L 180 82.1 L 250 81.6 L 320 81.3 L 390 80.7"
+                    />
+                    <g className="chart-dots" fill="#394642">
+                      <circle cx="40" cy="126.6" r="2.5" />
+                      <circle cx="180" cy="105.1" r="2.5" />
+                      <circle cx="250" cy="79.1" r="2.5" />
+                      <circle cx="320" cy="49.6" r="2.5" />
+                      <circle cx="390" cy="19.5" r="2.5" />
+                    </g>
+                    <g className="chart-dots" fill="#58b79f">
+                      <circle cx="40" cy="81.5" r="2.5" />
+                      <circle cx="180" cy="82.1" r="2.5" />
+                      <circle cx="250" cy="81.6" r="2.5" />
+                      <circle cx="320" cy="81.3" r="2.5" />
+                      <circle cx="390" cy="80.7" r="2.5" />
+                    </g>
+                    <text
+                      x="398"
+                      y="24"
+                      fill="#65726e"
+                      fontFamily="var(--font-mono)"
+                      fontSize="12"
+                    >
+                      git
+                    </text>
+                    <text
+                      x="398"
+                      y="85"
+                      fill="#58b79f"
+                      fontFamily="var(--font-mono)"
+                      fontSize="12"
+                    >
+                      bayou
+                    </text>
+                  </svg>
+                </div>
+              </div>
+
+              <div className="benchmarks-more">
+                <span className="vs-label">VS</span>
+                <Link href="/docs/benchmarks" className="more-link">
+                  Full benchmarks
+                </Link>
+              </div>
+            </div>
+          </div>
+        </div>
+      </InView>
+
+      {/* ================= QUICK START ================= */}
+      <section className="quickstart-section" id="quick-start">
+        <div className="container">
+          <QuickStart />
+        </div>
+      </section>
+
+      {/* ================= FAQ ================= */}
+      <section className="faq-section" id="faq">
+        <div className="container">
+          <div className="faq-grid">
+            <div>
+              <h2 className="section-title">
+                FAQ.
+                <span className="section-subtitle">Quick answers</span>
+              </h2>
+            </div>
+            <Faq />
+          </div>
+        </div>
+      </section>
+
+      {/* ================= FOOTER ================= */}
+      <footer className="site-footer">
+        <div className="container">
+          <div className="footer-inner">
+            <div>
+              <Link href="/" className="footer-brand" aria-label="bayou home">
+                <BayouMark
+                  className="footer-mark"
+                  primaryColor="#2FD4B0"
+                  shadowColor="#157F6B"
+                />
+                <span className="footer-wordmark">bayou</span>
+              </Link>
+            </div>
+
+            <div className="footer-right">
+              <div className="footer-links-grid">
+                <div>
+                  <h3 className="footer-col-heading">Get Started</h3>
+                  <ul className="footer-col-list">
+                    <li>
+                      <Link href="/docs">Docs</Link>
+                    </li>
+                    <li>
+                      <Link href="/docs/quick-start">Quick Start</Link>
+                    </li>
+                    <li>
+                      <Link href="/docs/cli">CLI Reference</Link>
+                    </li>
+                  </ul>
+                </div>
+                <div>
+                  <h3 className="footer-col-heading">Resources</h3>
+                  <ul className="footer-col-list">
+                    <li>
+                      <a
+                        href={githubRepoUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        GitHub
+                      </a>
+                    </li>
+                    <li>
+                      <Link href="/docs/architecture">Architecture</Link>
+                    </li>
+                    <li>
+                      <Link href="/docs/benchmarks">Benchmarks</Link>
+                    </li>
+                  </ul>
+                </div>
+              </div>
+
+              <a
+                href={githubRepoUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="footer-badge"
+              >
                 <svg
-                  className="arrow-ne"
-                  width="14"
-                  height="14"
+                  width="16"
+                  height="16"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -80,325 +507,28 @@ export default function HomePage() {
                   strokeLinejoin="round"
                   aria-hidden="true"
                 >
-                  <line x1="7" y1="17" x2="17" y2="7" />
-                  <polyline points="7 7 17 7 17 17" />
+                  <rect x="3" y="3" width="18" height="18" rx="4" />
+                  <path d="M9 17c0-2 1-3 3-3s3 1 3 3" />
+                  <circle cx="12" cy="10" r="2.2" />
                 </svg>
-              </Link>
-            </div>
-
-            <div
-              className="hero-visual-wrap"
-              role="img"
-              aria-label="Luminous diagonal waves of emerald and mint light rippling across a dark plane"
-            >
-              <HeroCanvas />
-            </div>
-          </section>
-
-          <section className="section" aria-labelledby="how-it-works-heading">
-            <h2 id="how-it-works-heading" className="section-heading centered">
-              How it works
-            </h2>
-
-            <div className="diagram-wrap" id="diagram">
-              <div className="base-layer">
-                <span className="sync-dot" aria-hidden="true" />
-                <div className="base-title-row">
-                  <svg
-                    className="icon-refresh"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.75"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <polyline points="23 4 23 10 17 10" />
-                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-                  </svg>
-                  <span>1 base image</span>
-                </div>
-                <div className="base-sub">
-                  ASIF sparse image + .git/objects (shared)
-                </div>
-                <div className="chip-row">
-                  <span className="chip">node_modules</span>
-                  <span className="chip">build cache</span>
-                </div>
-              </div>
-
-              <div className="stems-row" aria-hidden="true">
-                <div className="stem-col">
-                  <div className="stem-line">
-                    <span className="stem-pulse" />
-                  </div>
-                </div>
-                <div className="stem-col">
-                  <div className="stem-line">
-                    <span className="stem-pulse" />
-                  </div>
-                </div>
-              </div>
-
-              <div className="workspace-grid">
-                <div className="workspace-box workspace-box-a">
-                  <div className="ws-name">Workspace A</div>
-                  <div className="ws-cmd">bayou go feat/billing-fix</div>
-                  <div className="ws-chips">
-                    <span className="cmd-chip">agent editing…</span>
-                    <span className="cmd-chip">+3 files</span>
-                    <span className="cmd-chip">~8 MiB delta</span>
-                  </div>
-                </div>
-
-                <div className="workspace-box workspace-box-b">
-                  <div className="ws-name">Workspace B</div>
-                  <div className="ws-cmd">bayou go fix/crash-1129</div>
-                  <div className="ws-chips">
-                    <span className="cmd-chip">agent editing…</span>
-                    <span className="cmd-chip">+1 file</span>
-                    <span className="cmd-chip">~5 MiB delta</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <section className="section" aria-labelledby="performance-heading">
-            <div className="perf-panel">
-              <div>
-                <h2 id="performance-heading" className="section-heading">
-                  Performance proven
-                </h2>
-                <p className="perf-copy">
-                  Not promises - measured benchmarks on Apple Silicon. Every
-                  workspace spawn costs the same whether your repo has 10 files
-                  or 10 million.
-                </p>
-              </div>
-
-              <div className="perf-rows">
-                <div className="perf-row reveal-row">
-                  <span className="perf-figure">~650ms</span>
-                  <div className="perf-desc">
-                    <span>workspace spawn (warm base)</span>
-                    <span>O(1) - same at 10K or 10M files</span>
-                  </div>
-                </div>
-
-                <div className="perf-row reveal-row">
-                  <span className="perf-figure">&lt;1ms</span>
-                  <div className="perf-desc">
-                    <span>shadow unlink (bayou burn)</span>
-                    <span>kernel-level, no data movement</span>
-                  </div>
-                </div>
-
-                <div className="perf-row reveal-row">
-                  <span className="perf-figure">~2.4 GB/s</span>
-                  <div className="perf-desc">
-                    <span>native write speed</span>
-                    <span>APFS + FSEvents, zero FUSE/NFS overhead</span>
-                  </div>
-                </div>
-
-                <div className="perf-row reveal-row">
-                  <span className="perf-figure">0</span>
-                  <div className="perf-desc">
-                    <span>git worktree rot</span>
-                    <span>isolated .git/refs &amp; index per workspace</span>
-                  </div>
-                </div>
-
-                <div className="perf-row reveal-row">
-                  <span className="perf-figure">1</span>
-                  <div className="perf-desc">
-                    <span>warm base image</span>
-                    <span>created once, reused infinitely</span>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </section>
-
-          <section className="section" aria-labelledby="real-world-heading">
-            <h2 id="real-world-heading" className="section-heading centered">
-              Built for real world
-            </h2>
-
-            <div className="guarantees-grid">
-              <article className="guarantee-card reveal-card">
-                <h3 className="card-title">Zero git worktree rot</h3>
-                <p className="card-copy">
-                  <strong>Isolated .git directories</strong> with shared objects
-                  via alternates. Real local branches without branch-lock
-                  conflicts. refs/bayou/* GC pins protect shared history.
-                </p>
-              </article>
-
-              <article className="guarantee-card reveal-card">
-                <h3 className="card-title">Zero-downtime sync</h3>
-                <p className="card-copy">
-                  <strong>bayou sync updates the base</strong> via stacked
-                  shadow layers - your active workspaces keep running while the
-                  base updates underneath.
-                </p>
-              </article>
-
-              <article className="guarantee-card reveal-card">
-                <h3 className="card-title">Instant, regardless of repo size</h3>
-                <p className="card-copy">
-                  <strong>Workspace spawn cost is O(1)</strong> - the same
-                  ~650ms whether your repo has 10 files or 10 million. No
-                  cloning, no copying, no waiting.
-                </p>
-              </article>
-
-              <article className="guarantee-card reveal-card">
-                <h3 className="card-title">Reboot-safe</h3>
-                <p className="card-copy">
-                  <strong>macOS unmounts shadow images</strong> on restart.
-                  bayou resume automatically detects and remounts unmounted
-                  shadows. bayou burn checks staged, unstaged, untracked,
-                  stashes, unpushed commits, and open processes before deleting.
-                </p>
-              </article>
-
-              <article className="guarantee-card reveal-card">
-                <h3 className="card-title">Deterministic ports &amp; env</h3>
-                <p className="card-copy">
-                  <strong>Each workspace gets predictable</strong> slot-based
-                  ports. BAYOU_SLOT and BAYOU_PORT env vars plus .bayou.toml /
-                  ~/.config/bayou/config.toml templating eliminate port
-                  conflicts across parallel workspaces.
-                </p>
-              </article>
-
-              <article className="guarantee-card reveal-card">
-                <h3 className="card-title">Drop-in Claude Code hooks</h3>
-                <p className="card-copy">
-                  <strong>WorktreeCreate / WorktreeRemove hooks</strong> give
-                  Claude Code native bayou workspace support. Add bayou hook
-                  claude-create and claude-remove to .claude/settings.json and
-                  coding agents get isolated workspaces automatically.
-                </p>
-              </article>
-            </div>
-          </section>
-
-          <section className="section" aria-labelledby="ecosystem-heading">
-            <div className="ecosystem-split">
-              <div
-                className="ecosystem-art"
-                role="img"
-                aria-label="Two luminous emerald and mint ribbons crossing in an X over a faint dark grid"
-              >
-                <EcosystemCanvas />
-              </div>
-
-              <div>
-                <h2 id="ecosystem-heading" className="ecosystem-heading">
-                  Ecosystem ready.
-                  <br />
-                  Zero learning curve.
-                </h2>
-                <p className="ecosystem-copy">
-                  bayou is a thin wrapper around native macOS diskutil image +
-                  standard Git internals. No FUSE daemons, no custom
-                  filesystems, no kernel modules - just APFS copy-on-write doing
-                  what it does best.
-                </p>
-
-                <div className="install-pill">
-                  <span className="install-cmd">{installCommand}</span>
-                  <svg
-                    className="install-arrow"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="1.75"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <line x1="7" y1="17" x2="17" y2="7" />
-                    <polyline points="7 7 17 7 17 17" />
-                  </svg>
-                  <CopyInstallButton command={installCommand} />
-                </div>
-
-                <div className="ecosystem-chips">
-                  <span className="chip">Rust CLI</span>
-                  <span className="chip">Zero sudo</span>
-                </div>
-              </div>
-            </div>
-          </section>
-        </main>
-
-        <footer className="site-footer">
-          <div className="footer-grid">
-            <div className="footer-brand-col">
-              <div className="footer-brand">
-                <BayouMark
-                  className="brand-mark"
-                  primaryColor="#4d554d"
-                  shadowColor="#161b16"
-                />
-                <span className="footer-wordmark">bayou.</span>
-              </div>
-              <p className="footer-sub">
-                Fast, O(1) ephemeral workspaces.
-                <br />
-                Built for parallel agents.
-              </p>
-            </div>
-
-            <nav className="footer-nav" aria-label="Footer">
-              <Link href="/docs">Documentation</Link>
-              <Link href="/docs/quick-start">Quick Start</Link>
-              <Link href="/docs/cli">CLI Reference</Link>
-            </nav>
-
-            <div className="footer-right">
-              <div className="footer-brand">
-                <BayouMark
-                  className="brand-mark"
-                  primaryColor="#4d554d"
-                  shadowColor="#161b16"
-                />
-                <span className="footer-wordmark">bayou.</span>
-              </div>
-              <div className="footer-built">
-                <span>Built with</span>
-                <svg
-                  className="footer-heart"
-                  viewBox="0 0 24 24"
-                  fill="currentColor"
-                  aria-label="love"
-                >
-                  <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
-                </svg>
-                <span>by binbandit</span>
-              </div>
-              <a
-                href={githubRepoUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="github-pill"
-              >
-                GitHub
+                <span>MIT License · Rust · macOS 26+</span>
               </a>
+
+              <p className="footer-copyright">© 2026 bayou.</p>
             </div>
           </div>
+        </div>
 
-          <div className="footer-legal">
-            <span>© 2026 bayou. MIT License.</span>
-            <span>Made for hackers by hackers.</span>
-          </div>
-        </footer>
-      </div>
+        {/* ================= CLOSING ASCII BAND ================= */}
+        <div className="wave-band">
+          <AsciiScene
+            scene="maze"
+            cell={6}
+            className="band-scene"
+            label="ASCII art of bayou waterways winding through the marsh at night, seen from above"
+          />
+        </div>
+      </footer>
     </div>
   );
 }
