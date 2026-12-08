@@ -1,0 +1,111 @@
+---
+title: Quick Start
+description: Install bayou, seed a warm base image, and run your first ephemeral workspace in under two minutes.
+---
+
+<Steps>
+  <Step>
+    ### Install bayou
+
+    Install the `bayou` CLI directly from GitHub with Cargo:
+
+    ```bash
+    cargo install --git https://github.com/binbandit/bayou
+    ```
+
+    Verify your macOS 26+ ASIF environment is ready:
+
+    ```bash
+    bayou doctor
+    ```
+
+    `bayou doctor` checks `diskutil image` support, reports `BAYOU_HOME` and config paths, and exits with code `0` when ready (or `5` on an unsupported platform).
+  </Step>
+
+  <Step>
+    ### Enable shell integration
+
+    Shell integration lets `bayou go` and `bayou cd` change your working directory, export deterministic slot variables (`BAYOU_SLOT`, `BAYOU_PORT`, custom env), and return cleanly to your host repo when running `bayou burn` from inside a workspace.
+
+    <Tabs items={['zsh', 'bash', 'fish']}>
+      <Tab value="zsh">
+        Add to `~/.zshrc`:
+
+        ```bash
+        eval "$(bayou shell-init zsh)"
+        ```
+      </Tab>
+      <Tab value="bash">
+        Add to `~/.bashrc`:
+
+        ```bash
+        eval "$(bayou shell-init bash)"
+        ```
+      </Tab>
+      <Tab value="fish">
+        Add to `~/.config/fish/config.fish`:
+
+        ```fish
+        bayou shell-init fish | source
+        ```
+      </Tab>
+    </Tabs>
+
+    <Callout type="info">
+      Shell integration is optional. Without it, use `cd "$(bayou new feat/login)"` or `bayou run -- <command>`.
+    </Callout>
+  </Step>
+
+  <Step>
+    ### Register and seed a repository
+
+    Run `bayou init` once inside any Git repository. `bayou` creates a sparse ASIF base image (default logical cap `100g`, consuming zero bytes until written), seeds it from your warm checkout while keeping tracked files clean at `HEAD`, and persists `--warm-cmd` for future `bayou sync` runs:
+
+    ```bash
+    cd /path/to/monorepo
+    bayou init --warm-cmd "pnpm install --frozen-lockfile"
+    ```
+
+    If your checkout already has warm `node_modules` and build caches, `bayou init` carries them into the base image automatically so every workspace starts warm.
+  </Step>
+
+  <Step>
+    ### Run the daily PR loop
+
+    Spawn a workspace and branch, do your work, push straight to the remote, and burn the delta:
+
+    ```bash
+    # Spawn an isolated workspace on branch `feat/billing-fix`, export slot env, and cd in
+    bayou go feat/billing-fix
+
+    # ... edit, test, commit ...
+
+    # Push exact HEAD SHA to origin/feat/billing-fix and print a ready `gh pr create` command
+    bayou push
+
+    # Verify clean & pushed, eject shadow, unlink delta (<1ms), and return to host repo
+    bayou burn
+    ```
+  </Step>
+
+  <Step>
+    ### Run an AI agent ephemerally
+
+    Launch a coding agent inside a fresh workspace with automatic cleanup:
+
+    ```bash
+    bayou run -- claude
+    ```
+
+    When the command exits:
+    - If the workspace is clean and has no unpushed commits, `bayou` burns it automatically.
+    - If uncommitted edits or unpushed commits remain, `bayou` keeps the workspace mounted and prints its path along with `bayou push` and `bayou burn --force` hints so work is never silently lost.
+  </Step>
+</Steps>
+
+## What to Explore Next
+
+- [Shell Integration](/docs/shell-integration) - how `go`, `cd`, and in-place `burn` manage your shell environment
+- [Daily Workflows](/docs/workflows) - parallel agents, `bayou fork`, zero-downtime `bayou sync`, and reboot recovery
+- [Configuration](/docs/configuration) - global `~/.config/bayou/config.toml`, repo `.bayou.toml`, and slot env templates
+- [CLI Reference](/docs/cli) - every command, flag, JSON output mode, and exit code

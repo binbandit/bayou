@@ -1,0 +1,17 @@
+{
+  "title": "Documentation",
+  "pages": [
+    "---Getting Started---",
+    "index",
+    "quick-start",
+    "shell-integration",
+    "---Guides---",
+    "workflows",
+    "configuration",
+    "claude-code",
+    "---Internals & Reference---",
+    "architecture",
+    "safety",
+    "cli"
+  ]
+}

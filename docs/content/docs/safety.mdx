@@ -1,0 +1,53 @@
+---
+title: Safety & Burn Guarantees
+description: How bayou prevents data loss during burn, agent cleanup, garbage collection, and macOS reboots.
+---
+
+Ephemeral workspaces only feel liberating when you trust that `bayou` will never quietly throw away unsaved work. Every destructive boundary in `bayou` is guarded by explicit verification.
+
+## Pre-Burn Verification
+
+Before `bayou burn` (or automatic teardown in `bayou run` and `bayou hook claude-remove`) deletes a workspace, `bayou` inspects both Git state and open OS file handles. It refuses to burn (exiting with code `3` for dirty/unmounted workspaces or `6` for busy workspaces) if any of the following are detected:
+
+- **Staged or unstaged modifications** to tracked files
+- **Untracked non-ignored files**
+- **Unpushed commits** ahead of base on `HEAD` or reachable from other local branches
+- **Git stashes** (`refs/stash`)
+- **Local tags** created inside the workspace (`refs/tags/*`)
+- **Initialized Git submodules** inside the workspace that may contain unpublished commits
+- **In-progress Git operations** (rebase including `--autostash`, merge, cherry-pick, revert, or bisect)
+- **Linked Git worktrees** created inside the workspace (`.git/worktrees/*`)
+- **Open processes** holding file handles or working directories inside the mount point
+
+When a check blocks a burn, `bayou` prints an actionable hint telling you exactly what blocked it and how to resolve it (`bayou push`, `bayou burn --save <branch>`, finishing an in-progress rebase, or passing `--force` to discard intentionally).
+
+## What `--save <branch>` Protects
+
+`bayou burn <ws> --save <branch>` fetches the workspace's `HEAD` commit into a local branch in your host repository before tearing down the shadow.
+
+Because saving `HEAD` alone would still drop edits or commits outside `HEAD`, `--save` **still blocks** if there are working tree edits, untracked files, stashes, commits on other local branches, local tags, initialized submodules, in-progress Git operations, or linked worktrees (override only by explicitly passing `--force`).
+
+## The `.gitignore` Boundary
+
+<Callout type="info">
+  Files matched by `.gitignore` - such as workspace-local edits to an ignored `.env`, build outputs, or freshly installed `node_modules` - are intentionally outside Git tracking and are discarded when a workspace is burned.
+</Callout>
+
+If you need a new untracked config file or secret carried into every workspace by default, place it in your host checkout before `bayou init` (or exclude volatile paths via `exclude_seed_paths` in [Configuration](/docs/configuration)).
+
+## Reboot & Unmounted Workspace Safety
+
+macOS unmounts attached disk images on reboot, leaving the `.shadow` delta file intact on disk inside `~/Library/Application Support/bayou/shadows/`.
+
+- **`bayou ls`** marks detached workspaces clearly as `unmounted (resume)`.
+- **`bayou resume <ws>`** re-attaches the exact shadow delta at its mount point with zero data loss.
+- **`bayou burn <ws>`** refuses to burn an unmounted workspace by default (exit code `3`), prompting you to run `bayou resume <ws>`, `bayou burn <ws> --save <branch>`, or `bayou burn <ws> --force`.
+- **`bayou gc`** sweeps orphaned shadow files and unreferenced old base generations while **preserving every unmounted workspace** unless you explicitly pass `--prune-unmounted`.
+
+## Host Repository `git gc` Safety
+
+`bayou` shares your host repository's `.git/objects` store via `objects/info/alternates` and maintains pin refs under `refs/bayou/*` for every active base generation and workspace starting `--ref`.
+
+<Callout type="warn">
+  Avoid running `git gc --prune=now` in your host repository immediately after deleting an unrelated host branch if an active workspace manually checked out raw commits from that deleted branch without pinning them.
+</Callout>

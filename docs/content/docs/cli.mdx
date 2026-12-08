@@ -1,0 +1,242 @@
+---
+title: CLI Reference
+description: Complete reference for every bayou subcommand, global flag, JSON output mode, and exit code.
+---
+
+## Global Flags
+
+Global flags can be passed before or after the subcommand (except after `--` in `bayou run`):
+
+| Flag | Description |
+| --- | --- |
+| `--json` | Emit machine-readable JSON on `stdout`, including structured error objects `{ "error": { "kind", "message" } }`. |
+| `-q`, `--quiet` | Suppress non-essential status messages on `stderr`. |
+| `-h`, `--help` | Print command help. |
+| `-V`, `--version` | Print `bayou` version. |
+
+---
+
+## Repository Lifecycle
+
+### `bayou init [path]`
+
+Register a Git repository and seed its warm sparse ASIF base image.
+
+```bash
+bayou init [path] [--name <name>] [--size <size>] [--warm-cmd <cmd>] [--remote <remote>]
+```
+
+- `path` - Path to the Git repository (defaults to `.`).
+- `-n, --name <name>` - Custom short name for this repository.
+- `--size <size>` - Sparse ASIF logical max capacity (default `100g`; consumes 0 bytes until written).
+- `--warm-cmd <cmd>` - Command to warm dependencies/caches inside the base image (persisted for `bayou sync`).
+- `--remote <remote>` - Remote name to track (defaults to configured remote or `origin`).
+
+### `bayou sync`
+
+Refresh a repository's base image from its remote using a zero-downtime stacked shadow layer.
+
+```bash
+bayou sync [-r <repo> | --all] [-b <branch>] [--no-compact] [--force-warm]
+```
+
+- `-r, --repo <repo>` - Target repository (inferred from current directory if omitted).
+- `--all` - Sync every initialized repository (conflicts with `--repo` and `--branch`).
+- `-b, --branch <branch>` - Override target branch to sync.
+- `--no-compact` - Skip automatic compaction even when stack depth reaches `max_sync_depth`.
+- `--force-warm` - Re-run `warm_cmd` even if the remote commit SHA has not changed.
+
+### `bayou repos [ls | remove]`
+
+List or unregister initialized repositories (`bayou repos` defaults to `bayou repos ls`).
+
+```bash
+bayou repos
+bayou repos ls
+bayou repos remove <name> [--force]   # alias: rm
+```
+
+- `-f, --force` - Also burn any active workspaces belonging to this repository before removing its base image and shadow store.
+
+---
+
+## Workspace Lifecycle
+
+### `bayou new [name]`
+
+Alias: `bayou add`. Spawn a new ephemeral CoW workspace and print its mount path on `stdout`.
+
+```bash
+bayou new [name] [-r <repo>] [--ref <git-ref>]
+```
+
+- `name` - Optional workspace / branch name (e.g. `feat/login`; auto-generates `ws-N` if omitted).
+- `-r, --repo <repo>` - Target repository (inferred from current directory if omitted).
+- `--ref <git-ref>` - Starting Git commit, branch, or tag (defaults to base image `HEAD`).
+
+### `bayou go [name]`
+
+Spawn a new workspace, export its deterministic slot environment, and `cd` into it. Requires [Shell Integration](/docs/shell-integration).
+
+```bash
+bayou go [name] [-r <repo>] [--ref <git-ref>]
+```
+
+### `bayou cd [target]`
+
+Change directory into an existing workspace and load its slot environment. Requires [Shell Integration](/docs/shell-integration).
+
+```bash
+bayou cd [target] [-r <repo>]
+```
+
+### `bayou run [name] -- <cmd...>`
+
+Spawn a workspace, inject its slot environment, run `<cmd...>` inside the mount, and burn cleanly on exit if no unsaved work remains. Forwards the child command's exit code.
+
+```bash
+bayou run [name] [-r <repo>] [--ref <git-ref>] [--force] -- <cmd...>
+```
+
+- `-f, --force` - Burn the workspace on exit even if uncommitted changes, unpushed commits, or stray processes remain.
+- When `--json` is set, child `stdout` is redirected to `stderr` so `stdout` stays valid JSON.
+
+### `bayou fork [source]`
+
+Checkpoint an active workspace and fork a parallel CoW child off its exact live state.
+
+```bash
+bayou fork [source] [-n <new-name>] [-r <repo>]
+```
+
+- `source` - Source workspace (`name`, `repo/name`, or omitted when inside a workspace).
+- `-n, --name <new-name>` - Name / branch for the forked child workspace.
+- `-r, --repo <repo>` - Disambiguate repository when a workspace name exists in multiple repos.
+
+### `bayou resume [target]`
+
+Alias: `bayou mount`. Re-attach an unmounted workspace (for example after a macOS reboot) without losing its shadow delta.
+
+```bash
+bayou resume [target] [-r <repo>]
+```
+
+### `bayou push [target]`
+
+Push a workspace's `HEAD` to `<remote>/<branch>` and print a ready `gh pr create` hint when applicable.
+
+```bash
+bayou push [target] [-b <branch>] [-r <repo>] [--force-with-lease]
+```
+
+- `-b, --branch <branch>` - Remote branch name (defaults to current branch, workspace branch, or workspace ID).
+- `--force-with-lease` - Pass `--force-with-lease` to `git push`.
+
+### `bayou burn [target]`
+
+Alias: `bayou rm`. Verify safety guarantees, eject the shadow mount, and reclaim the delta file (&lt;1ms).
+
+```bash
+bayou burn [target] [-r <repo>] [--force] [--save <branch>]
+bayou burn --all [-r <repo>] [--force]
+bayou burn --all-repos [--force]
+```
+
+- `-f, --force` - Discard uncommitted changes, unpushed commits, and terminate open processes.
+- `--save <branch>` - Fetch workspace `HEAD` into a local branch in the host repo before burning.
+- `--all` - Burn all active workspaces in the current (or `-r`) repository. Returns exit `3` if any dirty workspaces were skipped.
+- `--all-repos` - Burn all active workspaces across every registered repository.
+
+---
+
+## Inspection & Maintenance
+
+### `bayou ls`
+
+Alias: `bayou list`. List active workspaces across all repos with branch, slot, port, delta size, Git status, age, and mount path.
+
+```bash
+bayou ls [-r <repo>] [--fast]
+```
+
+- `--fast` - Skip per-workspace Git status checks for instant output on huge monorepos.
+
+### `bayou path [target]`
+
+Print paths or metadata for scripting (`cd "$(bayou path feat/login)"`).
+
+```bash
+bayou path [target] [-r <repo>] [--host | --repo-name]
+```
+
+- `--host` - Print the workspace's host repository path instead of its mount path.
+- `--repo-name` - Print the workspace's registered `bayou` repository name.
+
+### `bayou env [target]`
+
+Print deterministic slot environment variables (`BAYOU_SLOT`, `BAYOU_PORT`, custom templates, and `BAYOU_EXPORTED_VARS`).
+
+```bash
+bayou env [target] [-r <repo>] [--shell <zsh|bash|fish>]
+```
+
+### `bayou gc`
+
+Sweep orphaned shadow files and old unreferenced base generations. Preserves unmounted workspaces by default.
+
+```bash
+bayou gc [--dry-run] [--prune-unmounted]
+```
+
+- `--dry-run` - Report what would be reclaimed without deleting anything.
+- `--prune-unmounted` - Also discard unmounted workspaces whose shadow files still exist on disk (**destructive**).
+
+### `bayou doctor`
+
+Verify macOS 26+ ASIF support, display `BAYOU_HOME` / config paths, tracked repo & workspace counts, disk footprint, unmounted workspaces, and orphan files.
+
+```bash
+bayou doctor
+```
+
+### `bayou shell-init <shell>`
+
+Print shell integration functions for `zsh`, `bash`, or `fish`.
+
+```bash
+bayou shell-init <zsh|bash|fish>
+```
+
+### `bayou hook <claude-create | claude-remove>`
+
+Drop-in handlers for Claude Code `WorktreeCreate` and `WorktreeRemove`. See [Claude Code Hooks](/docs/claude-code).
+
+```bash
+bayou hook claude-create [-r <repo>]
+bayou hook claude-remove [-f]
+```
+
+---
+
+## Exit Codes & JSON Errors
+
+When `--json` is enabled, any failure prints a structured object to `stdout`:
+
+```json
+{
+  "error": {
+    "kind": "dirty_workspace",
+    "message": "workspace 'monorepo/feat-billing-fix' has unsaved work (2 modified); commit or stash your edits first, or pass `bayou burn monorepo/feat-billing-fix --force` to discard"
+  }
+}
+```
+
+| Exit Code | Error Kinds | Meaning |
+| --- | --- | --- |
+| `0` | - | Success |
+| `1` | `git_error`, `backend_error`, `state_error`, `command_failed`, `io_error`, `repo_already_exists`, `workspace_already_exists` | General runtime or storage error |
+| `2` | `invalid_input`, `config_error` | Invalid CLI arguments, malformed hook JSON, or invalid TOML config |
+| `3` | `dirty_workspace`, `unmounted_workspace` | Refused burn due to unsaved work or unmounted shadow (or `--all` skipped dirty workspaces) |
+| `4` | `repo_not_found`, `workspace_not_found` | Target repository or workspace does not exist |
+| `5` | `unsupported_platform` | macOS 26+ `diskutil image` ASIF support unavailable |
+| `6` | `busy_workspace` | Open processes still hold handles on the workspace mount |

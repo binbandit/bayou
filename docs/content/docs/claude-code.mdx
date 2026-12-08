@@ -1,0 +1,72 @@
+---
+title: Claude Code Hooks
+description: Drop-in WorktreeCreate and WorktreeRemove hooks so Claude Code automatically runs inside O(1) bayou ASIF workspaces.
+---
+
+`bayou` ships native hook handlers for Claude Code's `WorktreeCreate` and `WorktreeRemove` lifecycle events, replacing slow `git worktree` checkouts (and cold `node_modules`) with ~650ms warm copy-on-write workspaces.
+
+## Setup
+
+Add the hooks to your project's `.claude/settings.json` (or globally in `~/.claude/settings.json`):
+
+```json title=".claude/settings.json"
+{
+  "hooks": {
+    "WorktreeCreate": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bayou hook claude-create",
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "WorktreeRemove": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bayou hook claude-remove",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+Make sure you have initialized the repository once with `bayou init` before starting Claude Code sessions in it.
+
+## How Each Hook Behaves
+
+### `bayou hook claude-create`
+
+- Reads the Claude Code hook JSON payload from `stdin` (recognizing `name` and `cwd`).
+- Infers the registered `bayou` repository from `cwd` (or pass `--repo <name>` to pin a specific repo explicitly).
+- Spawns a warm copy-on-write workspace and prints **only the absolute mount path on `stdout`**, matching Claude Code's `WorktreeCreate` contract.
+
+### `bayou hook claude-remove`
+
+- Reads the Claude Code hook JSON payload from `stdin` (recognizing `worktree_path`, `path`, `name`, and `cwd`).
+- Runs `bayou`'s full burn safety checks before tearing down the workspace:
+  - **Clean and pushed:** Ejects the shadow mount, unlinks the delta file, and returns exit `0`.
+  - **Already removed:** Succeeds cleanly (exit `0`, idempotent).
+  - **Unsaved work or busy processes:** Preserves the workspace on disk, prints a warning on `stderr` with the exact recovery command (`bayou burn <name> --force`), and exits `0` so Claude Code never crashes on shutdown while your work stays safe.
+
+<Callout type="warn">
+  If you want Claude Code to discard uncommitted or unpushed changes automatically when tearing down throwaway agent sessions, pass `--force` (`bayou hook claude-remove --force`).
+</Callout>
+
+## Pairing With `bayou run`
+
+When launching standalone Claude Code sessions directly from your terminal instead of inside Claude Code's built-in worktree switcher, you can also use `bayou run`:
+
+```bash
+# Spawn an isolated workspace with deterministic slot ports and run Claude inside it
+bayou run feat/payment-retry -- claude
+```
+
+`bayou run` exports `BAYOU_SLOT`, `BAYOU_PORT`, and all custom env templates directly into the child process, runs Claude inside the workspace mount, and burns the workspace automatically on exit if clean (or preserves it if edits/commits remain).

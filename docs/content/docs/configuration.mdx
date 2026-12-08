@@ -1,0 +1,122 @@
+---
+title: Configuration
+description: Configure global defaults, per-repo overrides, warm hooks, deterministic slot ports, and environment variable templates.
+---
+
+`bayou` works out of the box with sensible defaults and zero config files. When you want to customize image sizing, warm hooks, slot ports, or environment variables, you can configure everything globally in `~/.config/bayou/config.toml` (without touching work repositories) or commit shared team settings in `<repo>/.bayou.toml`.
+
+## Configuration Precedence
+
+Settings are resolved in order from lowest to highest priority:
+
+1. **Built-in defaults**
+2. **Global `[defaults]`** in `~/.config/bayou/config.toml`
+3. **Repository file** in `<repo>/.bayou.toml`
+4. **Global per-repo override `[repos.<name>]`** in `~/.config/bayou/config.toml`
+
+Because `[repos.<name>]` in your global config takes highest precedence, you can always override a team's `.bayou.toml` locally without dirtying the repo.
+
+- **`env` tables** are merged key-by-key across layers (higher-precedence layers overwrite matching keys).
+- **`exclude_seed_paths`** lists are unioned and deduplicated across all layers.
+
+## Example Global Config
+
+```toml title="~/.config/bayou/config.toml"
+[defaults]
+image_size = "100g"
+max_sync_depth = 4
+port_base = 3000
+port_stride = 10
+exclude_seed_paths = [".DS_Store"]
+
+[defaults.env]
+PORT = "{{port}}"
+
+[repos.monorepo]
+warm_cmd = "pnpm install --frozen-lockfile"
+base_branch = "main"
+remote = "origin"
+port_stride = 20
+exclude_seed_paths = ["coverage", "tmp"]
+
+[repos.monorepo.env]
+DATABASE_URL = "postgres://localhost/app_slot_{{slot}}"
+REDIS_DB = "{{slot}}"
+```
+
+## Example Repo Config
+
+Inside `<repo>/.bayou.toml`, keys live at the top level (no `[defaults]` or `[repos.<name>]` wrapper):
+
+```toml title=".bayou.toml"
+warm_cmd = "pnpm install --frozen-lockfile"
+base_branch = "main"
+image_size = "150g"
+exclude_seed_paths = [".DS_Store", ".turbo/logs"]
+
+[env]
+PORT = "{{port}}"
+NEXT_PUBLIC_API_URL = "http://localhost:{{port}}/api"
+```
+
+## Reference
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `warm_cmd` | `string` | `none` | Shell command run inside the base image during `bayou init` and `bayou sync` to warm dependencies or build caches. |
+| `base_branch` | `string` | Repo default branch | Remote branch tracked by `bayou sync`. |
+| `remote` | `string` | `"origin"` | Git remote tracked by `bayou init`, `bayou sync`, and `bayou push`. |
+| `image_size` | `string` | `"100g"` | Sparse ASIF logical max capacity (consumes 0 physical bytes until written). |
+| `max_sync_depth` | `integer` | `4` | Maximum stacked read-only sync shadow layers before `bayou sync` compacts into a fresh `.asif` base generation. |
+| `port_base` | `integer` | `3000` | Starting port number for slot allocation. |
+| `port_stride` | `integer` | `10` | Port offset added per slot (`port = port_base + slot * port_stride`). Wraps into `10000..60000` if it would overflow `u16`. |
+| `exclude_seed_paths` | `string[]` | `[]` | Relative paths skipped when seeding a base image from your host checkout. |
+| `env` | `table` | `{}` | Key-value environment variables injected into the workspace. Keys must match `[A-Za-z_][A-Za-z0-9_]*`. |
+
+## Slot Environment & Templating
+
+Every active workspace is assigned a globally unique logical slot across all registered repositories so parallel dev servers, databases, and test suites never fight over the same port.
+
+### Built-in Variables
+
+`bayou` always injects these variables for `bayou go`, `bayou cd`, `bayou run`, and `bayou env`:
+
+| Variable | Value |
+| --- | --- |
+| `BAYOU_SLOT` | Numeric slot ID (e.g. `1`, `2`, `3`) |
+| `BAYOU_PORT` | Computed base port (`port_base + slot * port_stride`) |
+| `BAYOU_REPO` | Registered repository name |
+| `BAYOU_WORKSPACE` | Sanitized workspace ID |
+| `BAYOU_MOUNT` | Absolute workspace mount path |
+
+### Template Placeholders
+
+Values inside `[defaults.env]`, `[env]`, and `[repos.<name>.env]` support five placeholders:
+
+- `{{slot}}` - numeric slot ID
+- `{{port}}` - computed slot port
+- `{{repo}}` - repository name
+- `{{workspace}}` - workspace ID
+- `{{mount}}` - workspace mount path
+
+Inspect the resolved variables for any workspace at any time:
+
+```bash
+# POSIX export statements (zsh / bash)
+bayou env feat/billing-fix
+
+# Fish `set -gx` statements
+bayou env feat/billing-fix --shell fish
+
+# Structured JSON
+bayou --json env feat/billing-fix
+```
+
+## Runtime Path Overrides
+
+Override where `bayou` stores state, images, and global configuration via environment variables:
+
+| Environment Variable | Default | Purpose |
+| --- | --- | --- |
+| `BAYOU_HOME` | `~/Library/Application Support/bayou` | Root directory for `state.json`, base `.asif` images, shadow deltas, checkpoints, and mount points. |
+| `BAYOU_CONFIG` | `~/.config/bayou/config.toml` | Path to the global TOML configuration file. |

@@ -1,0 +1,71 @@
+@import "tailwindcss";
+@import "fumadocs-ui/css/neutral.css";
+@import "fumadocs-ui/css/preset.css";
+
+@theme inline {
+  --font-sans: var(--font-inter), -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono:
+    var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, monospace;
+}
+
+@theme {
+  --color-fd-background: #f6f7f5;
+  --color-fd-foreground: #0d120e;
+  --color-fd-muted: #ecefe9;
+  --color-fd-muted-foreground: #545e55;
+  --color-fd-popover: #fafbf9;
+  --color-fd-popover-foreground: #141a15;
+  --color-fd-card: #ffffff;
+  --color-fd-card-foreground: #0d120e;
+  --color-fd-border: #d7ded7;
+  --color-fd-primary: #2f8f4f;
+  --color-fd-primary-foreground: #f5f6f4;
+  --color-fd-secondary: #e7ece7;
+  --color-fd-secondary-foreground: #141a15;
+  --color-fd-accent: #e1e8e2;
+  --color-fd-accent-foreground: #0d120e;
+  --color-fd-ring: #3e9d55;
+}
+
+.dark {
+  --color-fd-background: #090b09;
+  --color-fd-foreground: #f5f6f4;
+  --color-fd-muted: #121612;
+  --color-fd-muted-foreground: #939993;
+  --color-fd-popover: #0d100d;
+  --color-fd-popover-foreground: #d2d6d2;
+  --color-fd-card: #0d100d;
+  --color-fd-card-foreground: #f5f6f4;
+  --color-fd-border: #202620;
+  --color-fd-primary: #5fb471;
+  --color-fd-primary-foreground: #090b09;
+  --color-fd-secondary: #161b16;
+  --color-fd-secondary-foreground: #d2d6d2;
+  --color-fd-accent: #1b211b;
+  --color-fd-accent-foreground: #f5f6f4;
+  --color-fd-ring: #3e9d55;
+  --color-fd-overlay: rgba(9, 11, 9, 0.72);
+}
+
+.dark #nd-sidebar {
+  --color-fd-background: #090b09;
+  --color-fd-card: #0d100d;
+  --color-fd-muted: #121612;
+  --color-fd-secondary: #161b16;
+  --color-fd-accent: #1b211b;
+  --color-fd-muted-foreground: #939993;
+  --color-fd-border: #202620;
+}
+
+html {
+  scrollbar-gutter: stable;
+  scroll-behavior: smooth;
+}
+
+html > body[data-scroll-locked] {
+  /* Override inline scroll-lock compensation when scrollbar-gutter: stable is active. */
+  /* biome-ignore lint/complexity/noImportantStyles: overrides inline body style injected by modal scroll-lock */
+  margin-right: 0px !important;
+  /* biome-ignore lint/complexity/noImportantStyles: overrides inline CSS custom property injected by modal scroll-lock */
+  --removed-body-scroll-bar-size: 0px !important;
+}

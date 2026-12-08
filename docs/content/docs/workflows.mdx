@@ -1,0 +1,117 @@
+---
+title: Daily Workflows
+description: Feature PR loops, parallel AI agents, instant workspace forking, zero-downtime base syncing, and reboot recovery.
+---
+
+## Feature & PR Loop
+
+The core `bayou` loop keeps your host checkout untouched while every task runs in a clean, warm copy-on-write workspace:
+
+```bash
+# 1. Spawn a workspace on a fresh local branch (auto-generates `ws-N` if name omitted)
+bayou go feat/billing-fix
+
+# 2. Build, test, and commit at native APFS speed with slot-isolated ports
+pnpm test
+git add -A && git commit -m "fix(billing): handle prorated renewals"
+
+# 3. Push HEAD to origin/feat/billing-fix (prints a ready `gh pr create` command)
+bayou push
+
+# 4. Verify clean & pushed, eject shadow, unlink delta, and return to host repo
+bayou burn
+```
+
+Want to start a workspace from a specific commit, tag, or branch instead of the base image `HEAD`? Pass `--ref`:
+
+```bash
+bayou go feat/hotfix --ref origin/release-2.4
+```
+
+<Callout type="info">
+  `bayou` pins every base generation and workspace starting `--ref` under `refs/bayou/*` in the host repository so host `git gc` never prunes commits needed by active workspaces.
+</Callout>
+
+## Running Parallel AI Coding Agents
+
+Each workspace gets its own mount path, isolated `.git` state, and deterministic `BAYOU_SLOT` / `BAYOU_PORT` environment variables, so multiple agents can run tests, dev servers, and Git operations side by side without stepping on each other:
+
+```bash
+# Terminal 1
+bayou run feat/auth-refactor -- claude
+
+# Terminal 2
+bayou run feat/search-index -- claude
+
+# Inspect all active workspaces, slots, ports, delta sizes, and Git status
+bayou ls
+```
+
+For massive monorepos where running `git status` across ten workspaces adds latency, pass `--fast` to skip per-workspace Git inspection:
+
+```bash
+bayou ls --fast
+```
+
+By default, `bayou run` burns the workspace on exit **only if it is clean and has no unpushed work**. Pass `--force` (`bayou run --force -- <cmd>`) for truly throwaway runs like one-off benchmarks or fuzzing.
+
+## Checkpoint and Fork Parallel Attempts
+
+Already halfway through an investigation or refactoring and want to try two different approaches from the exact same dirty tree and build state? Use `bayou fork`:
+
+```bash
+# Checkpoint `feat/billing-fix` and fork a parallel CoW child off its exact live state
+bayou fork feat/billing-fix --name feat/billing-alt
+```
+
+`bayou fork` freezes the parent's current shadow into an immutable read-only checkpoint layer, re-attaches both the parent and the new child with fresh writable shadows stacked on top of that checkpoint, and allocates a fresh slot/port for the child. Neither workspace disturbs the other after the fork.
+
+If you are already inside the source workspace, you can omit the source argument:
+
+```bash
+bayou fork --name feat/billing-alt
+```
+
+## Saving Work Locally Without Pushing
+
+If you want to burn a workspace and bring its `HEAD` commit back into your host repository as a local branch (without pushing to a remote):
+
+```bash
+bayou burn feat/spike --save spike-archive
+```
+
+`bayou` fetches the workspace's `HEAD` into the host repo branch `spike-archive` before tearing down the shadow. Note that `--save` still refuses to burn if uncommitted edits, stashes, other local branches, or tags exist outside `HEAD` unless you also pass `--force`.
+
+## Zero-Downtime Base Sync
+
+As `main` advances, keep your warm base images fresh without interrupting any active workspace:
+
+```bash
+# Sync the current repository's base image
+bayou sync
+
+# Sync every registered repository
+bayou sync --all
+```
+
+How `bayou sync` stays zero-downtime:
+- Fetches the remote branch (`origin/<base_branch>` by default, or `--branch <name>`).
+- Mounts a new read-only shadow layer on top of the current base image, fast-forwards tracked files, runs `warm_cmd` (if configured), and promotes the new layer atomically.
+- Active workspaces remain attached to their previous layer stack and keep running undisturbed.
+- Once stacked sync layers reach `max_sync_depth` (default `4`), `bayou sync` automatically compacts into a fresh `.asif` base generation and reclaims old unreferenced generations (skip with `--no-compact`, or re-run `warm_cmd` even when the commit SHA did not change with `--force-warm`).
+
+## Reboot Recovery
+
+macOS detaches mounted disk images on restart, while `bayou` stores shadow delta files under `~/Library/Application Support/bayou` (not `~/Library/Caches`) so the OS never purges them.
+
+After a reboot:
+
+```bash
+# See which workspaces are currently unmounted
+bayou ls
+
+# Re-attach a workspace's exact shadow delta without losing a single byte
+bayou resume feat/billing-fix
+```
+
+Neither `bayou gc` nor `bayou burn` silently deletes unmounted workspaces. To discard an unmounted workspace intentionally, run `bayou burn <ws> --force` (or `bayou gc --prune-unmounted` to sweep all unmounted workspaces).

@@ -1,0 +1,59 @@
+---
+title: Introduction
+description: Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents on macOS 26+.
+---
+
+`bayou` gives every feature branch, experiment, or parallel AI coding agent its own isolated, warm copy of a repository in **~650ms** (~8 MiB delta) and burns it in **&lt;1ms**, regardless of how many files live in the repo.
+
+Instead of duplicating `node_modules`, build caches, or fighting `git worktree` lock files, `bayou` keeps **one warm sparse ASIF base image per repository** using macOS 26+ `diskutil image`, attaches writable `--shadow` layers on demand, and wires each workspace with its own isolated `.git` directory sharing `objects/info/alternates`.
+
+## Why bayou?
+
+| Approach | Spawn time (large monorepo) | Warm deps & caches | Local branch locks | Filesystem speed |
+| --- | --- | --- | --- | --- |
+| `git clone` + install | Minutes | Cold every time | None | Native APFS |
+| `git worktree` | Seconds to minutes | Cold every time | Shared `.git` lock & branch restrictions | Native APFS |
+| FUSE / NFS overlays | Fast | Warm | Isolated | FUSE / daemon overhead |
+| **bayou (ASIF + shadow)** | **~650ms (O(1))** | **Warm out of the box** | **Zero - isolated `.git/refs` & index** | **Native kernel APFS (~2.4 GB/s)** |
+
+## Core Guarantees
+
+- **1 warm base image per repo** - seed source files, `node_modules`, build caches, and local `.env` once; spawn unlimited workspaces instantaneously.
+- **O(1) spawn and burn** - attaching a `--shadow` layer takes ~650ms and unlinking a burned shadow takes &lt;1ms whether the repo has 10 files or 10 million.
+- **Native kernel APFS + FSEvents** - zero FUSE daemons, zero NFS mounts, zero `sudo`, full native file-watcher and compiler performance.
+- **Zero `git worktree` rot** - each workspace owns its own `.git/HEAD`, `.git/refs`, and `.git/index`, sharing only the immutable object store via `objects/info/alternates` with `refs/bayou/*` GC pins on the host.
+- **Zero-downtime base sync** - `bayou sync` stacks an immutable read-only shadow layer on top of the base image while existing workspaces stay live, then compacts automatically once the stack hits `max_sync_depth`.
+- **Reboot-safe and burn-safe** - `bayou resume` remounts shadow deltas after a macOS restart, and `bayou burn` refuses to delete a workspace if uncommitted changes, stashes, unpushed commits, local tags, submodules, in-progress rebases, or open processes remain.
+- **Deterministic slot ports and env** - every active workspace gets a unique slot and port range (`BAYOU_SLOT`, `BAYOU_PORT`) plus custom TOML env templating.
+- **Drop-in Claude Code hooks** - native `WorktreeCreate` and `WorktreeRemove` support via `bayou hook claude-create` and `bayou hook claude-remove`.
+
+## Requirements
+
+- **macOS 26+** with `diskutil image` ASIF and stacked `--shadow` support
+- **Git** available on `PATH` (both SHA-1 and SHA-256 repositories are supported)
+- **Rust toolchain** (`cargo`) to install from source
+
+## Next Steps
+
+<Cards>
+  <Card
+    title="Quick Start"
+    description="Install bayou, seed your first warm base image, and run the go -> push -> burn loop."
+    href="/docs/quick-start"
+  />
+  <Card
+    title="Shell Integration"
+    description="Enable bayou go, bayou cd, and in-place bayou burn for zsh, bash, or fish."
+    href="/docs/shell-integration"
+  />
+  <Card
+    title="Configuration"
+    description="Configure warm hooks, slot port ranges, env templates, and seed exclusions."
+    href="/docs/configuration"
+  />
+  <Card
+    title="Claude Code Hooks"
+    description="Wire bayou into Claude Code WorktreeCreate and WorktreeRemove hooks."
+    href="/docs/claude-code"
+  />
+</Cards>

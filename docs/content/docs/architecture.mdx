@@ -1,0 +1,90 @@
+---
+title: Architecture
+description: How bayou combines macOS 26+ ASIF sparse images, stacked --shadow layers, and isolated Git directories with shared objects.
+---
+
+`bayou` is a thin Rust orchestration layer over two battle-tested primitives already on your Mac: macOS 26+ `diskutil image` (`ASIF` + stacked `--shadow`) and standard Git `objects/info/alternates`. There is no FUSE daemon, no custom filesystem, no NFS server, and no `sudo`.
+
+## Storage Layer: ASIF + Stacked Shadows
+
+When you run `bayou init`, `bayou` creates a single sparse Apple Sparse Image Format (`.asif`) volume per repository, seeds it with your clean `HEAD` tree plus warm ignored caches (`node_modules`, build caches, `.env`), and marks that base read-only for workspaces.
+
+Every workspace spawn (`bayou new`, `bayou go`, `bayou run`, `bayou hook claude-create`) attaches the read-only base image with a writable `--shadow` delta file:
+
+```text
+  [ base-gen-1.asif ]            <- Read-only sparse base (source + node_modules + caches)
+         |
+  [ sync-layer-2.shadow ]        <- Read-only immutable sync delta (optional, up to max_sync_depth)
+         |
+    +----+----+
+    |         |
+[ ws-a.shadow ]  [ ws-b.shadow ] <- Writable CoW delta per active workspace (~8 MiB initial)
+```
+
+Because APFS resolves reads straight through the kernel block layer and redirects writes copy-on-write into the workspace's `.shadow` file:
+- **Spawning is O(1)** (~650ms) regardless of whether the base image holds 10 files or 10 million.
+- **File I/O and FSEvents run at native kernel APFS speed** (~2.4 GB/s write).
+- **Burning is &lt;1ms** - detach the shadow mount and `unlink` the `.shadow` file.
+
+## Filesystem Layout
+
+By default `bayou` stores all data under `~/Library/Application Support/bayou` (override with `BAYOU_HOME`). Using `Application Support` instead of `~/Library/Caches` guarantees macOS never auto-purges active workspace shadow deltas under storage pressure, and `bayou` excludes the directory from Time Machine via `tmutil addexclusion`.
+
+<Files>
+  <Folder name="~/Library/Application Support/bayou" defaultOpen>
+    <File name="state.json" />
+    <File name="state.lock" />
+    <Folder name="locks">
+      <File name="<repo>.lock" />
+    </Folder>
+    <Folder name="bases" defaultOpen>
+      <Folder name="<repo>" defaultOpen>
+        <File name="gen-1.asif" />
+        <File name="sync-2.shadow" />
+        <File name="index-gen-1" />
+      </Folder>
+    </Folder>
+    <Folder name="shadows" defaultOpen>
+      <Folder name="<repo>" defaultOpen>
+        <File name="feat-billing-fix.shadow" />
+      </Folder>
+    </Folder>
+    <Folder name="checkpoints">
+      <Folder name="<repo>">
+        <File name="ckpt-3.shadow" />
+      </Folder>
+    </Folder>
+    <Folder name="mnt" defaultOpen>
+      <Folder name="<repo>" defaultOpen>
+        <File name="feat-billing-fix/" />
+      </Folder>
+    </Folder>
+  </Folder>
+</Files>
+
+Workspace and repo names are normalized into lowercase filesystem-safe slugs (`[a-z0-9._-]`) to prevent case-insensitive APFS path aliasing while preserving your raw branch name (such as `feat/billing-fix`) inside Git.
+
+## Git Isolation Without `git worktree` Rot
+
+Linked Git worktrees share a single `.git/refs` namespace, refuse to check out the same branch twice, and contend on locks under parallel agents.
+
+`bayou` takes a cleaner approach:
+- Each workspace has a **real, self-contained `.git` directory** with its own `HEAD`, `refs/`, `index`, and `logs/`.
+- Its `.git/objects/info/alternates` points to the host repository's `.git/objects` store, so Git objects are shared with zero duplication (supporting both SHA-1 and SHA-256 object formats).
+- `bayou` maintains **GC pin refs under `refs/bayou/*`** in the host repository for every base generation and every workspace's starting `--ref`, protecting shared commits from host `git gc`.
+- Pushing from a workspace (`bayou push` or `git push`) works directly against your configured remote and push URLs.
+
+## Zero-Downtime Sync & Compaction
+
+Running `bayou sync` never disturbs active workspaces:
+1. Fetches the latest target branch from the remote into the host object store.
+2. Attaches a fresh shadow layer on top of the current active base generation, fast-forwards tracked files to the new commit, and runs `warm_cmd` (if configured).
+3. Detaches the new shadow and promotes it as an immutable read-only `sync_layer` on the active generation. Existing workspaces stay mounted on their original stack; newly spawned workspaces inherit the updated layer immediately.
+4. Once `sync_layers.len()` reaches `max_sync_depth` (default `4`), `bayou sync` compacts the stack into a new standalone `.asif` base generation and sweeps old unreferenced generations once no workspaces depend on them.
+
+## Write-Ahead Checkpointing on `bayou fork`
+
+When you fork an active workspace (`bayou fork <source> --name <child>`):
+1. `bayou` records the new checkpoint and replacement shadow paths in `pending_shadows` inside `state.json` first (write-ahead), so a concurrent `bayou gc` or interrupted process can never sweep them mid-flight.
+2. Detaches the parent cleanly and freezes its shadow file as an immutable read-only checkpoint.
+3. Re-attaches the parent with a fresh writable shadow stacked on top of that checkpoint, and attaches the child with its own fresh writable shadow + new slot on top of the same checkpoint.
