@@ -34,6 +34,12 @@ pub struct BaseGeneration {
     #[serde(default)]
     pub sync_layers: Vec<LayerRef>,
     pub head_commit: String,
+    #[serde(default)]
+    pub base_tree_oid: Option<String>,
+    /// True if the base generation itself was verified clean (no untracked non-ignored files),
+    /// allowing freshly spawned workspaces to use O(1) `volume_modtime` untouched checks.
+    #[serde(default)]
+    pub base_is_clean: bool,
     pub index_path: PathBuf,
     pub logical_size: String,
     pub created_at_epoch: u64,
@@ -118,6 +124,10 @@ pub struct WorkspaceRecord {
     pub pending_shadows: Vec<PathBuf>,
     pub generation_id: String,
     pub base_commit: String,
+    /// APFS volume modification timestamp `(tv_sec, tv_nsec)` captured immediately after clean
+    /// workspace setup, enabling O(1) untouched-volume verification on `burn` and `ls`.
+    #[serde(default)]
+    pub clean_vol_modtime: Option<(i64, i64)>,
     #[serde(default)]
     pub owner_pid: Option<u32>,
     pub created_at_epoch: u64,

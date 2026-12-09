@@ -22,6 +22,17 @@ pub struct AttachedVolume {
     pub mount_point: PathBuf,
 }
 
+/// Handle representing a live workspace mount that has been unmounted from its original path and
+/// remounted strictly read-only at a private `inspect_mount` without detaching the underlying
+/// block device. Callers must conclude with `finalize_frozen_mount` or `restore_frozen_mount`.
+#[derive(Debug, Clone)]
+pub struct FrozenMountHandle {
+    pub whole_disk: String,
+    pub slice_dev: String,
+    pub original_mount: PathBuf,
+    pub inspect_mount: PathBuf,
+}
+
 /// Identifies the expected backing image and topmost shadow layer for a bayou mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpectedBacking {
@@ -131,6 +142,42 @@ pub trait StorageBackend: Send + Sync {
 
     /// Best-effort exclusion of `root` from OS backup/snapshot systems (e.g. Time Machine).
     fn exclude_from_backups(&self, root: &Path);
+
+    /// Return the volume-level nanosecond modification timestamp `(tv_sec, tv_nsec)` if supported
+    /// by the underlying filesystem (macOS APFS `ATTR_VOL_INFO | ATTR_CMN_MODTIME`).
+    /// Used as a strictly monotonic write-epoch to skip redundant scans on untouched volumes.
+    fn volume_modtime(&self, _mount_point: &Path) -> Option<(i64, i64)> {
+        None
+    }
+
+    /// Optionally freeze a live workspace mount in place: unmount `mount_point` cleanly without
+    /// detaching the underlying block device, then remount the same volume strictly read-only at
+    /// `inspect_mount`. Returns `Ok(None)` if unsupported (caller falls back to detach + attach).
+    fn freeze_mount_readonly(
+        &self,
+        _expected: &ExpectedBacking,
+        _mount_point: &Path,
+        _inspect_mount: &Path,
+    ) -> Result<Option<FrozenMountHandle>> {
+        Ok(None)
+    }
+
+    /// Permanently tear down a frozen mount handle: unmount `inspect_mount`, detach `whole_disk`,
+    /// and remove empty mount directories.
+    fn finalize_frozen_mount(&self, _handle: FrozenMountHandle) -> Result<()> {
+        Ok(())
+    }
+
+    /// Restore a frozen mount handle back to `original_mount` read-write (used when frozen
+    /// verification detects unsaved work and cancels burn). Returns `Some(new_device)` if a full
+    /// re-attach was needed.
+    fn restore_frozen_mount(
+        &self,
+        _handle: FrozenMountHandle,
+        _restore_spec: &AttachSpec,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 #[cfg(target_os = "macos")]

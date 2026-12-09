@@ -3,6 +3,7 @@ pub mod cli;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod fast_git;
 pub mod git;
 pub mod model;
 pub mod paths;

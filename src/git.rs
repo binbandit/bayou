@@ -8,7 +8,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{BayouError, Result};
+use crate::fast_git;
 use crate::model::WorkspaceGitStatus;
+
+pub const BASE_INDEX_IN_IMAGE: &str = ".bayou-base-index";
 
 const STRIPPED_GIT_ENVS: &[&str] = &[
     "GIT_DIR",
@@ -20,8 +23,7 @@ const STRIPPED_GIT_ENVS: &[&str] = &[
     "GIT_PREFIX",
 ];
 
-const MACOS_ROOT_EXCLUDES: &str =
-    "/.metadata_never_index\n/.fseventsd\n/.Spotlight-V100\n/.Trashes\n/.TemporaryItems\n";
+const MACOS_ROOT_EXCLUDES: &str = "/.metadata_never_index\n/.bayou-base-index\n/.fseventsd\n/.Spotlight-V100\n/.Trashes\n/.TemporaryItems\n";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostRepoInfo {
@@ -205,31 +207,114 @@ pub fn current_symbolic_branch(repo_path: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-pub fn is_valid_branch_name(repo_path: &Path, branch_name: &str) -> bool {
-    git_text(repo_path, &["check-ref-format", "--branch", branch_name])
-        .ok()
-        .as_deref()
-        == Some(branch_name)
+pub fn is_valid_branch_name(_repo_path: &Path, branch_name: &str) -> bool {
+    fast_git::is_valid_branch_name_fast(branch_name)
+}
+
+/// Fast check for whether the host repository's tracked files and index match `HEAD` cleanly
+/// (ignoring untracked files), enabling zero-rehash index stat stamping during `bayou init`.
+pub fn host_tracked_tree_is_clean(host_info: &HostRepoInfo) -> bool {
+    let hash_len = if host_info.object_format == "sha256" {
+        32
+    } else {
+        20
+    };
+    let Ok(bytes) = fs::read(&host_info.index_path) else {
+        return false;
+    };
+    let Some(parsed) = fast_git::parse_git_index(&bytes, hash_len) else {
+        return false;
+    };
+    if parsed.entries.iter().any(|e| {
+        e.stage != 0
+            || e.mode == 0o160000
+            || e.assume_unchanged
+            || e.skip_worktree
+            || e.intent_to_add
+    }) {
+        return false;
+    }
+    let staged_clean = run(
+        git(&host_info.root).env("GIT_OPTIONAL_LOCKS", "0").args([
+            "diff-index",
+            "--cached",
+            "--quiet",
+            "HEAD",
+        ]),
+        &[0, 1],
+    )
+    .is_ok_and(|out| out.status.success());
+    if !staged_clean {
+        return false;
+    }
+    run(
+        git(&host_info.root).env("GIT_OPTIONAL_LOCKS", "0").args([
+            "-c",
+            "core.checkStat=default",
+            "diff-files",
+            "--quiet",
+        ]),
+        &[0, 1],
+    )
+    .is_ok_and(|out| out.status.success())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseIndexMetadata {
+    pub tree_oid: Option<String>,
+    pub is_clean: bool,
 }
 
 /// Reset tracked files in the freshly seeded base volume to a pristine `head_sha` (preserving
-/// untracked/ignored caches like `node_modules`/`target`/`.env`) and save the canonical index.
+/// untracked/ignored caches like `node_modules`/`target`/`.env`) and save the canonical index
+/// both inside the base image (`.bayou-base-index` for zero-copy `clonefile` on `bayou new`) and
+/// at `dest_index_path`. Returns the resolved root tree OID of `head_sha` and whether the base
+/// working tree itself is clean of untracked non-ignored files.
+#[allow(clippy::too_many_arguments)]
 pub fn materialize_base_index(
     host_objects_dir: &Path,
     object_format: &str,
+    host_exclude_path: Option<&Path>,
     host_index_source: &Path,
     mount_point: &Path,
     head_sha: &str,
     dest_index_path: &Path,
-) -> Result<()> {
+    host_tracked_clean: bool,
+) -> Result<BaseIndexMetadata> {
     let git_dir = GitDir::create(mount_point)?;
-    initialize_git_dir(&git_dir.0, host_objects_dir, object_format, None, head_sha)?;
+    initialize_git_dir(
+        &git_dir.0,
+        host_objects_dir,
+        object_format,
+        host_exclude_path,
+        head_sha,
+    )?;
     install_index(mount_point, &git_dir.0, host_index_source, head_sha)?;
-    // Force tracked files to pristine HEAD so uncommitted edits or staged changes in the host
-    // working tree never leak into the base image, while keeping ignored deps/build caches warm.
-    checkout(mount_point, head_sha)?;
-    refresh_index(mount_point)?;
-    save_index(&git_dir.0.join("index"), dest_index_path)
+
+    let hash_len = if object_format == "sha256" { 32 } else { 20 };
+    let stamped_in_place = if host_tracked_clean && host_index_source.is_file() {
+        fast_git::stamp_index_stats(mount_point, &git_dir.0.join("index"), hash_len)?
+    } else {
+        false
+    };
+    if !stamped_in_place {
+        // Force tracked files to pristine HEAD so uncommitted edits or staged changes in the host
+        // working tree never leak into the base image, while keeping ignored deps/build caches warm.
+        checkout(mount_point, head_sha)?;
+        refresh_index(mount_point)?;
+    }
+
+    let index_in_git = git_dir.0.join("index");
+    let in_image_index = mount_point.join(BASE_INDEX_IN_IMAGE);
+    let _ = fs::remove_file(&in_image_index);
+    fast_git::clone_or_copy_file(&index_in_git, &in_image_index)?;
+    save_index(&index_in_git, dest_index_path)?;
+
+    let tree_oid = resolve_tree_oid(mount_point, head_sha);
+    let is_clean =
+        inspect_workspace_git_with_tree(mount_point, head_sha, tree_oid.as_deref(), false)
+            .is_ok_and(|st| !st.has_unsaved_work());
+    Ok(BaseIndexMetadata { tree_oid, is_clean })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -248,6 +333,13 @@ pub fn setup_workspace_git(
     user_name: Option<&str>,
     user_email: Option<&str>,
 ) -> Result<()> {
+    if let Some(branch) = branch_name
+        && !fast_git::is_valid_branch_name_fast(branch)
+    {
+        return Err(BayouError::InvalidInput(format!(
+            "invalid git branch name '{branch}'"
+        )));
+    }
     let path = mount_point.join(".git");
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&path)?,
@@ -256,52 +348,41 @@ pub fn setup_workspace_git(
         Err(error) => return Err(error.into()),
     }
     let git_dir = GitDir::create(mount_point)?;
-    initialize_git_dir(
+    initialize_git_dir_with_config(
         &git_dir.0,
         host_objects_dir,
         object_format,
         host_exclude_path,
         base_commit,
+        remote_name,
+        remote_url,
+        remote_push_urls,
+        user_name,
+        user_email,
     )?;
-    if let Some(url) = remote_url {
-        write_config(&git_dir.0, &format!("remote.{remote_name}.url"), url)?;
-        write_config(
-            &git_dir.0,
-            &format!("remote.{remote_name}.fetch"),
-            &format!("+refs/heads/*:refs/remotes/{remote_name}/*"),
-        )?;
+
+    // Prefer zero-copy APFS `clonefile` from `.bayou-base-index` inside the base image so
+    // workspaces incur 0 shadow bytes and <1ms for even a 100 MiB (1M-file) Git index.
+    let in_image_index = mount_point.join(BASE_INDEX_IN_IMAGE);
+    let dst_index = git_dir.0.join("index");
+    if in_image_index.is_file() {
+        fast_git::clone_or_copy_file(&in_image_index, &dst_index)?;
+    } else {
+        install_index(mount_point, &git_dir.0, base_index_path, base_commit)?;
     }
-    for push_url in remote_push_urls {
-        add_config(
-            &git_dir.0,
-            &format!("remote.{remote_name}.pushurl"),
-            push_url,
-        )?;
-    }
-    if let Some(name) = user_name {
-        write_config(&git_dir.0, "user.name", name)?;
-    }
-    if let Some(email) = user_email {
-        write_config(&git_dir.0, "user.email", email)?;
-    }
-    install_index(mount_point, &git_dir.0, base_index_path, base_commit)?;
+
     if target_commit != base_commit {
         checkout(mount_point, target_commit)?;
     }
     if let Some(branch) = branch_name {
-        if !is_valid_branch_name(mount_point, branch) {
-            return Err(BayouError::InvalidInput(format!(
-                "invalid git branch name '{branch}'"
-            )));
+        let ref_path = git_dir.0.join("refs/heads").join(branch);
+        if let Some(parent) = ref_path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        let full_ref = format!("refs/heads/{branch}");
-        run(
-            git(mount_point).args(["update-ref", "--", &full_ref, target_commit]),
-            &[0],
-        )?;
-        run(
-            git(mount_point).args(["symbolic-ref", "HEAD", &full_ref]),
-            &[0],
+        fs::write(&ref_path, format!("{target_commit}\n"))?;
+        fs::write(
+            git_dir.0.join("HEAD"),
+            format!("ref: refs/heads/{branch}\n"),
         )?;
     }
     git_dir.keep();
@@ -312,6 +393,30 @@ pub fn setup_workspace_git(
 /// `core.checkStat=default` catches same-size timestamp-preserving edits and `status.showUntrackedFiles=normal`
 /// overrides any user config hiding untracked files.
 pub fn inspect_workspace_git(
+    mount_point: &Path,
+    base_commit: &str,
+    strict: bool,
+) -> Result<WorkspaceGitStatus> {
+    inspect_workspace_git_with_tree(mount_point, base_commit, None, strict)
+}
+
+/// Inspect a workspace's Git state using an optional cached `base_tree_oid` to avoid spawning
+/// `git rev-parse HEAD^{tree}` when `HEAD == base_commit`.
+pub fn inspect_workspace_git_with_tree(
+    mount_point: &Path,
+    base_commit: &str,
+    base_tree_oid: Option<&str>,
+    strict: bool,
+) -> Result<WorkspaceGitStatus> {
+    if let Some(status) =
+        fast_git::inspect_workspace_fast(mount_point, base_commit, base_tree_oid, strict, git)?
+    {
+        return Ok(status);
+    }
+    inspect_workspace_git_fallback(mount_point, base_commit, strict)
+}
+
+fn inspect_workspace_git_fallback(
     mount_point: &Path,
     base_commit: &str,
     strict: bool,
@@ -356,41 +461,12 @@ pub fn inspect_workspace_git(
         dirty_files += count_dirty_hidden_index_entries(mount_point)?;
     }
 
-    // Count all commits reachable from HEAD or ANY non-remote, non-stash ref (branches, tags,
-    // git notes, custom refs) that are not in base_commit and not recorded on any remote tracking ref.
-    let commits_ahead_of_base = git_text(
-        mount_point,
-        &[
-            "rev-list",
-            "--count",
-            "HEAD",
-            "--exclude=refs/remotes/*",
-            "--exclude=refs/stash",
-            "--all",
-            "--not",
-            base_commit,
-            "--remotes",
-        ],
-    )?
-    .parse()
-    .map_err(|error| BayouError::Git(format!("invalid commit count: {error}")))?;
-
-    let commits_outside_head = git_text(
-        mount_point,
-        &[
-            "rev-list",
-            "--count",
-            "--exclude=refs/remotes/*",
-            "--exclude=refs/stash",
-            "--all",
-            "--not",
-            "HEAD",
-            base_commit,
-            "--remotes",
-        ],
-    )?
-    .parse()
-    .map_err(|error| BayouError::Git(format!("invalid commit count: {error}")))?;
+    // Count all commits reachable from HEAD or ANY non-remote, non-bookkeeping ref (branches,
+    // tags, git notes, custom refs) that are not in base_commit and not recorded on any remote ref.
+    let commits_ahead_of_base =
+        fast_git::rev_list_count_unpushed(mount_point, base_commit, false, git)?;
+    let commits_outside_head =
+        fast_git::rev_list_count_unpushed(mount_point, base_commit, true, git)?;
 
     let stash_exists = run(
         git(mount_point).args(["show-ref", "--verify", "--quiet", "refs/stash"]),
@@ -644,27 +720,43 @@ pub fn push_workspace_head(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn sync_mount_to_commit(
     mount_point: &Path,
     host_objects_dir: &Path,
     object_format: &str,
+    host_exclude_path: Option<&Path>,
     prev_index_path: &Path,
     prev_commit: &str,
     new_commit: &str,
     new_index_dest: &Path,
-) -> Result<()> {
+) -> Result<BaseIndexMetadata> {
     let git_dir = GitDir::create(mount_point)?;
     initialize_git_dir(
         &git_dir.0,
         host_objects_dir,
         object_format,
-        None,
+        host_exclude_path,
         prev_commit,
     )?;
-    install_index(mount_point, &git_dir.0, prev_index_path, prev_commit)?;
+    let in_image_index = mount_point.join(BASE_INDEX_IN_IMAGE);
+    if in_image_index.is_file() {
+        fast_git::clone_or_copy_file(&in_image_index, &git_dir.0.join("index"))?;
+    } else {
+        install_index(mount_point, &git_dir.0, prev_index_path, prev_commit)?;
+    }
     checkout(mount_point, new_commit)?;
     refresh_index(mount_point)?;
-    save_index(&git_dir.0.join("index"), new_index_dest)
+    let index_in_git = git_dir.0.join("index");
+    let _ = fs::remove_file(&in_image_index);
+    fast_git::clone_or_copy_file(&index_in_git, &in_image_index)?;
+    save_index(&index_in_git, new_index_dest)?;
+
+    let tree_oid = resolve_tree_oid(mount_point, new_commit);
+    let is_clean =
+        inspect_workspace_git_with_tree(mount_point, new_commit, tree_oid.as_deref(), false)
+            .is_ok_and(|st| !st.has_unsaved_work());
+    Ok(BaseIndexMetadata { tree_oid, is_clean })
 }
 
 pub fn github_pr_command_hint(
@@ -957,6 +1049,33 @@ fn initialize_git_dir(
     host_exclude_path: Option<&Path>,
     commit: &str,
 ) -> Result<()> {
+    initialize_git_dir_with_config(
+        path,
+        host_objects_dir,
+        object_format,
+        host_exclude_path,
+        commit,
+        "origin",
+        None,
+        &[],
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn initialize_git_dir_with_config(
+    path: &Path,
+    host_objects_dir: &Path,
+    object_format: &str,
+    host_exclude_path: Option<&Path>,
+    commit: &str,
+    remote_name: &str,
+    remote_url: Option<&str>,
+    remote_push_urls: &[String],
+    user_name: Option<&str>,
+    user_email: Option<&str>,
+) -> Result<()> {
     let host_objects_dir = std::path::absolute(host_objects_dir)?;
     let mut alternates = host_objects_dir.as_os_str().as_bytes().to_vec();
     alternates.push(b'\n');
@@ -974,30 +1093,84 @@ fn initialize_git_dir(
     }
     fs::write(path.join("info/exclude"), excludes)?;
     fs::write(path.join("HEAD"), format!("{commit}\n"))?;
-    let config_body = if object_format == "sha1" || object_format.is_empty() {
+    let mut config_body = if object_format == "sha1" || object_format.is_empty() {
         "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n".to_string()
     } else {
         format!(
             "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n[extensions]\n\tobjectformat = {object_format}\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"
         )
     };
+    if remote_url.is_some() || !remote_push_urls.is_empty() {
+        let escaped_remote = escape_git_config_subsection(remote_name);
+        config_body.push_str(&format!("[remote \"{escaped_remote}\"]\n"));
+        if let Some(url) = remote_url {
+            config_body.push_str(&format!(
+                "\turl = {}\n",
+                fast_git::escape_git_config_value(url)
+            ));
+            let fetch = format!("+refs/heads/*:refs/remotes/{remote_name}/*");
+            config_body.push_str(&format!(
+                "\tfetch = {}\n",
+                fast_git::escape_git_config_value(&fetch)
+            ));
+        }
+        for push_url in remote_push_urls {
+            config_body.push_str(&format!(
+                "\tpushurl = {}\n",
+                fast_git::escape_git_config_value(push_url)
+            ));
+        }
+    }
+    if user_name.is_some() || user_email.is_some() {
+        config_body.push_str("[user]\n");
+        if let Some(name) = user_name {
+            config_body.push_str(&format!(
+                "\tname = {}\n",
+                fast_git::escape_git_config_value(name)
+            ));
+        }
+        if let Some(email) = user_email {
+            config_body.push_str(&format!(
+                "\temail = {}\n",
+                fast_git::escape_git_config_value(email)
+            ));
+        }
+    }
     fs::write(path.join("config"), config_body)?;
     Ok(())
+}
+
+fn escape_git_config_subsection(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => {}
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn resolve_tree_oid(repo_path: &Path, commit_sha: &str) -> Option<String> {
+    git_text(
+        repo_path,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{commit_sha}^{{tree}}"),
+        ],
+    )
+    .ok()
+    .filter(|s| !s.is_empty())
 }
 
 fn write_config(git_dir: &Path, key: &str, value: &str) -> Result<()> {
     let mount = git_dir.parent().expect(".git has a parent");
     run(
         git(mount).args(["config", "--file", ".git/config", "--", key, value]),
-        &[0],
-    )?;
-    Ok(())
-}
-
-fn add_config(git_dir: &Path, key: &str, value: &str) -> Result<()> {
-    let mount = git_dir.parent().expect(".git has a parent");
-    run(
-        git(mount).args(["config", "--file", ".git/config", "--add", "--", key, value]),
         &[0],
     )?;
     Ok(())
@@ -1106,10 +1279,12 @@ mod tests {
         materialize_base_index(
             &info.objects_dir,
             &info.object_format,
+            None,
             &info.index_path,
             &mount,
             &sha1,
             &base_idx,
+            false,
         )
         .unwrap();
         assert_eq!(fs::read_to_string(mount.join("hello.txt")).unwrap(), "v1\n");
@@ -1186,10 +1361,12 @@ mod tests {
         materialize_base_index(
             &info.objects_dir,
             &info.object_format,
+            None,
             &info.index_path,
             &mount,
             &sha1,
             &idx1,
+            false,
         )
         .unwrap();
 
@@ -1204,6 +1381,7 @@ mod tests {
             &mount,
             &info.objects_dir,
             &info.object_format,
+            None,
             &idx1,
             &sha1,
             &sha2,
@@ -1237,5 +1415,203 @@ mod tests {
         assert_eq!(resolve_ref(&host, "refs/bayou/mono/gen-1").unwrap(), sha1);
         unpin_all_repo_refs(&host, "mono");
         assert!(resolve_ref(&host, "refs/bayou/mono/gen-1").is_err());
+    }
+
+    #[test]
+    fn kite_internal_refs_do_not_block_burn_while_user_refs_still_do() {
+        let tmp = TempDir::new().unwrap();
+        let remote = tmp.path().join("origin.git");
+        fs::create_dir_all(&remote).unwrap();
+        run(git(&remote).args(["init", "--bare", "-b", "main"]), &[0]).unwrap();
+
+        let host = tmp.path().join("host");
+        fs::create_dir_all(&host).unwrap();
+        let base_sha = init_test_repo(&host);
+        run(
+            git(&host).args(["remote", "add", "origin"]).arg(&remote),
+            &[0],
+        )
+        .unwrap();
+        run(
+            git(&host).args(["push", "-q", "-u", "origin", "main"]),
+            &[0],
+        )
+        .unwrap();
+
+        // Simulate a Kite quicksave commit + landed commit + published branch + refs/kite/* undo refs.
+        run(git(&host).args(["checkout", "-q", "-b", "feat/kite"]), &[0]).unwrap();
+        fs::write(host.join("hello.txt"), "v2 from kite\n").unwrap();
+        run(git(&host).args(["add", "hello.txt"]), &[0]).unwrap();
+        run(git(&host).args(["commit", "-q", "-m", "[kite] save"]), &[0]).unwrap();
+        let pre_land_sha = resolve_ref(&host, "HEAD").unwrap();
+
+        // Record Kite's internal bookkeeping refs pointing to the pre-land save commit.
+        run(
+            git(&host).args(["update-ref", "refs/kite/pre_land", &pre_land_sha]),
+            &[0],
+        )
+        .unwrap();
+        run(
+            git(&host).args(["update-ref", "refs/kite/land_state", &pre_land_sha]),
+            &[0],
+        )
+        .unwrap();
+        run(
+            git(&host).args([
+                "update-ref",
+                "refs/kite/keepalive/1796640000",
+                &pre_land_sha,
+            ]),
+            &[0],
+        )
+        .unwrap();
+
+        // Rewrite commit (as `kt land` does) and push the landed branch to origin.
+        run(
+            git(&host).args(["commit", "--amend", "-q", "-m", "feat: polished commit"]),
+            &[0],
+        )
+        .unwrap();
+        run(
+            git(&host).args(["push", "-q", "-u", "origin", "feat/kite"]),
+            &[0],
+        )
+        .unwrap();
+
+        let fast_status = inspect_workspace_git(&host, &base_sha, true).unwrap();
+        assert_eq!(fast_status.commits_ahead_of_base, 0);
+        assert_eq!(fast_status.commits_outside_head, 0);
+        assert!(!fast_status.has_unsaved_work());
+
+        let fallback_status = inspect_workspace_git_fallback(&host, &base_sha, true).unwrap();
+        assert_eq!(fallback_status.commits_ahead_of_base, 0);
+        assert_eq!(fallback_status.commits_outside_head, 0);
+        assert!(!fallback_status.has_unsaved_work());
+
+        // Real user notes / side refs MUST still block burn!
+        run(
+            git(&host).args(["notes", "add", "-m", "important note"]),
+            &[0],
+        )
+        .unwrap();
+        let fast_with_note = inspect_workspace_git(&host, &base_sha, true).unwrap();
+        assert!(fast_with_note.commits_ahead_of_base >= 1);
+        assert!(fast_with_note.has_unsaved_work());
+        let fallback_with_note = inspect_workspace_git_fallback(&host, &base_sha, true).unwrap();
+        assert!(fallback_with_note.commits_ahead_of_base >= 1);
+        assert!(fallback_with_note.has_unsaved_work());
+    }
+
+    #[test]
+    fn fast_git_detects_deleted_tracked_dir_symlinks_exec_and_stamp_index() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let host = tmp.path().join("host");
+        fs::create_dir_all(host.join("pkg/sub")).unwrap();
+        run(git(&host).args(["init", "-b", "main"]), &[0]).unwrap();
+        run(git(&host).args(["config", "user.name", "Test User"]), &[0]).unwrap();
+        run(
+            git(&host).args(["config", "user.email", "test@bayou.local"]),
+            &[0],
+        )
+        .unwrap();
+        fs::write(host.join("pkg/sub/a.txt"), "hello\n").unwrap();
+        fs::write(host.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(host.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("pkg/sub/a.txt", host.join("a_link")).unwrap();
+        run(git(&host).args(["add", "."]), &[0]).unwrap();
+        run(git(&host).args(["commit", "-q", "-m", "init"]), &[0]).unwrap();
+        let sha = resolve_ref(&host, "HEAD").unwrap();
+
+        let info = inspect_host_repo(&host, "origin").unwrap();
+        assert!(host_tracked_tree_is_clean(&info));
+
+        // Seed into a fresh mount via AsifShadowBackend::seed_directory? Use manual copy with mtimes
+        // or test directly on host + copy. Let's copy via materialize_base_index on a fresh dir
+        // seeded with our real copier on macOS.
+        let mount = tmp.path().join("mount");
+        fs::create_dir_all(&mount).unwrap();
+        #[cfg(target_os = "macos")]
+        {
+            use crate::backend::{StorageBackend, macos_asif::AsifShadowBackend};
+            AsifShadowBackend::new()
+                .seed_directory(&host, &mount, &[])
+                .unwrap();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::create_dir_all(mount.join("pkg/sub")).unwrap();
+            fs::copy(host.join("pkg/sub/a.txt"), mount.join("pkg/sub/a.txt")).unwrap();
+            fs::copy(host.join("run.sh"), mount.join("run.sh")).unwrap();
+            symlink("pkg/sub/a.txt", mount.join("a_link")).unwrap();
+        }
+
+        let base_idx = tmp.path().join("base.index");
+        let meta = materialize_base_index(
+            &info.objects_dir,
+            &info.object_format,
+            None,
+            &info.index_path,
+            &mount,
+            &sha,
+            &base_idx,
+            true,
+        )
+        .unwrap();
+        assert!(meta.is_clean);
+        assert!(meta.tree_oid.is_some());
+        assert!(mount.join(BASE_INDEX_IN_IMAGE).is_file());
+
+        setup_workspace_git(
+            &mount,
+            &info.objects_dir,
+            &info.object_format,
+            None,
+            &base_idx,
+            &sha,
+            &sha,
+            Some("feat/test"),
+            "origin",
+            None,
+            &[],
+            Some("Test User"),
+            Some("test@bayou.local"),
+        )
+        .unwrap();
+
+        // 1. Clean immediately after setup.
+        let st =
+            inspect_workspace_git_with_tree(&mount, &sha, meta.tree_oid.as_deref(), true).unwrap();
+        assert!(!st.has_unsaved_work(), "expected clean, got {st:?}");
+
+        // 2. Exec bit flip caught.
+        fs::set_permissions(mount.join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+        let st_mode =
+            inspect_workspace_git_with_tree(&mount, &sha, meta.tree_oid.as_deref(), true).unwrap();
+        assert_eq!(st_mode.dirty_files, 1);
+        fs::set_permissions(mount.join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 3. Symlink target change caught.
+        fs::remove_file(mount.join("a_link")).unwrap();
+        symlink("run.sh", mount.join("a_link")).unwrap();
+        let st_link =
+            inspect_workspace_git_with_tree(&mount, &sha, meta.tree_oid.as_deref(), true).unwrap();
+        assert_eq!(st_link.dirty_files, 1);
+        fs::remove_file(mount.join("a_link")).unwrap();
+        symlink("pkg/sub/a.txt", mount.join("a_link")).unwrap();
+
+        // 4. Deleting an entire tracked directory caught.
+        fs::remove_dir_all(mount.join("pkg")).unwrap();
+        let st_rmdir =
+            inspect_workspace_git_with_tree(&mount, &sha, meta.tree_oid.as_deref(), true).unwrap();
+        assert_eq!(st_rmdir.dirty_files, 1);
+
+        // 5. Replacing deleted tracked directory with a regular file caught.
+        fs::write(mount.join("pkg"), "file where dir was\n").unwrap();
+        let st_d2f =
+            inspect_workspace_git_with_tree(&mount, &sha, meta.tree_oid.as_deref(), true).unwrap();
+        assert!(st_d2f.dirty_files >= 1);
+        assert!(st_d2f.untracked_files >= 1);
     }
 }
