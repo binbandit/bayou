@@ -331,7 +331,12 @@ impl StorageBackend for AsifShadowBackend {
         // `diskutil unmount` (which asks system daemons to release without detaching `/dev/diskN`).
         if let Err(err) = unmount_path(mount_point, false) {
             if err.raw_os_error() == Some(libc::EBUSY) {
-                let busy = list_non_ancestor_open_pids(mount_point);
+                // Check both fast libproc (cwd/open FDs) and lsof (which also detects mmap'd
+                // regions and executing binaries with closed FDs) on the EBUSY path.
+                let mut busy = list_non_ancestor_open_pids(mount_point);
+                if busy.is_empty() {
+                    busy = list_non_ancestor_lsof_pids(mount_point);
+                }
                 if !busy.is_empty() {
                     return Err(BayouError::BusyWorkspace {
                         name: mount_point.display().to_string(),
@@ -1053,8 +1058,33 @@ fn list_non_ancestor_open_pids(mount_point: &Path) -> Vec<libc::pid_t> {
     matched
 }
 
+fn list_non_ancestor_lsof_pids(mount_point: &Path) -> Vec<libc::pid_t> {
+    let Ok(output) = Command::new("/usr/sbin/lsof")
+        .args(["-t", "+f", "--"])
+        .arg(mount_point)
+        .output()
+    else {
+        return Vec::new();
+    };
+    let ancestors = ancestor_pids();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut pids: Vec<libc::pid_t> = stdout
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .filter(|&pid| pid > 1 && !ancestors.contains(&pid))
+        .collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
 fn terminate_open_processes(mount_point: &Path) {
     let mut pids = list_non_ancestor_open_pids(mount_point);
+    // Also query `lsof` on the rare busy-detach path so processes holding executing binaries or
+    // mmap regions without open FDs still receive SIGTERM before a forced detach.
+    pids.extend(list_non_ancestor_lsof_pids(mount_point));
+    pids.sort_unstable();
+    pids.dedup();
     for &pid in &pids {
         signal(pid, libc::SIGTERM);
     }

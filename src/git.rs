@@ -291,9 +291,15 @@ pub fn materialize_base_index(
     )?;
     install_index(mount_point, &git_dir.0, host_index_source, head_sha)?;
 
+    let tree_oid = resolve_tree_oid(mount_point, head_sha);
     let hash_len = if object_format == "sha256" { 32 } else { 20 };
     let stamped_in_place = if host_tracked_clean && host_index_source.is_file() {
-        fast_git::stamp_index_stats(mount_point, &git_dir.0.join("index"), hash_len)?
+        fast_git::stamp_index_stats(
+            mount_point,
+            &git_dir.0.join("index"),
+            hash_len,
+            tree_oid.as_deref(),
+        )?
     } else {
         false
     };
@@ -310,7 +316,6 @@ pub fn materialize_base_index(
     fast_git::clone_or_copy_file(&index_in_git, &in_image_index)?;
     save_index(&index_in_git, dest_index_path)?;
 
-    let tree_oid = resolve_tree_oid(mount_point, head_sha);
     let is_clean =
         inspect_workspace_git_with_tree(mount_point, head_sha, tree_oid.as_deref(), false)
             .is_ok_and(|st| !st.has_unsaved_work());
@@ -1100,43 +1105,70 @@ fn initialize_git_dir_with_config(
             "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n[extensions]\n\tobjectformat = {object_format}\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"
         )
     };
+    let mut deferred_sets: Vec<(String, String, bool)> = Vec::new();
+    let remote_subsection_safe = !remote_name.contains(['\r', '\n']);
     if remote_url.is_some() || !remote_push_urls.is_empty() {
-        let escaped_remote = escape_git_config_subsection(remote_name);
-        config_body.push_str(&format!("[remote \"{escaped_remote}\"]\n"));
+        let mut remote_lines = String::new();
         if let Some(url) = remote_url {
-            config_body.push_str(&format!(
-                "\turl = {}\n",
-                fast_git::escape_git_config_value(url)
-            ));
             let fetch = format!("+refs/heads/*:refs/remotes/{remote_name}/*");
-            config_body.push_str(&format!(
-                "\tfetch = {}\n",
-                fast_git::escape_git_config_value(&fetch)
-            ));
+            if remote_subsection_safe
+                && let (Some(e_url), Some(e_fetch)) = (
+                    fast_git::escape_git_config_value(url),
+                    fast_git::escape_git_config_value(&fetch),
+                )
+            {
+                remote_lines.push_str(&format!("\turl = {e_url}\n\tfetch = {e_fetch}\n"));
+            } else {
+                deferred_sets.push((format!("remote.{remote_name}.url"), url.to_string(), false));
+                deferred_sets.push((format!("remote.{remote_name}.fetch"), fetch, false));
+            }
         }
         for push_url in remote_push_urls {
-            config_body.push_str(&format!(
-                "\tpushurl = {}\n",
-                fast_git::escape_git_config_value(push_url)
-            ));
+            if remote_subsection_safe
+                && let Some(e_push) = fast_git::escape_git_config_value(push_url)
+            {
+                remote_lines.push_str(&format!("\tpushurl = {e_push}\n"));
+            } else {
+                deferred_sets.push((
+                    format!("remote.{remote_name}.pushurl"),
+                    push_url.clone(),
+                    true,
+                ));
+            }
+        }
+        if !remote_lines.is_empty() {
+            let escaped_remote = escape_git_config_subsection(remote_name);
+            config_body.push_str(&format!("[remote \"{escaped_remote}\"]\n{remote_lines}"));
         }
     }
     if user_name.is_some() || user_email.is_some() {
-        config_body.push_str("[user]\n");
+        let mut user_lines = String::new();
         if let Some(name) = user_name {
-            config_body.push_str(&format!(
-                "\tname = {}\n",
-                fast_git::escape_git_config_value(name)
-            ));
+            if let Some(e_name) = fast_git::escape_git_config_value(name) {
+                user_lines.push_str(&format!("\tname = {e_name}\n"));
+            } else {
+                deferred_sets.push(("user.name".to_string(), name.to_string(), false));
+            }
         }
         if let Some(email) = user_email {
-            config_body.push_str(&format!(
-                "\temail = {}\n",
-                fast_git::escape_git_config_value(email)
-            ));
+            if let Some(e_email) = fast_git::escape_git_config_value(email) {
+                user_lines.push_str(&format!("\temail = {e_email}\n"));
+            } else {
+                deferred_sets.push(("user.email".to_string(), email.to_string(), false));
+            }
+        }
+        if !user_lines.is_empty() {
+            config_body.push_str(&format!("[user]\n{user_lines}"));
         }
     }
     fs::write(path.join("config"), config_body)?;
+    for (key, value, is_add) in deferred_sets {
+        if is_add {
+            add_config(path, &key, &value)?;
+        } else {
+            write_config(path, &key, &value)?;
+        }
+    }
     Ok(())
 }
 
@@ -1171,6 +1203,15 @@ fn write_config(git_dir: &Path, key: &str, value: &str) -> Result<()> {
     let mount = git_dir.parent().expect(".git has a parent");
     run(
         git(mount).args(["config", "--file", ".git/config", "--", key, value]),
+        &[0],
+    )?;
+    Ok(())
+}
+
+fn add_config(git_dir: &Path, key: &str, value: &str) -> Result<()> {
+    let mount = git_dir.parent().expect(".git has a parent");
+    run(
+        git(mount).args(["config", "--file", ".git/config", "--add", "--", key, value]),
         &[0],
     )?;
     Ok(())
@@ -1613,5 +1654,146 @@ mod tests {
             inspect_workspace_git_with_tree(&mount, &sha, meta.tree_oid.as_deref(), true).unwrap();
         assert!(st_d2f.dirty_files >= 1);
         assert!(st_d2f.untracked_files >= 1);
+    }
+
+    #[test]
+    fn review_regressions_gitlink_typechange_ignore_pipe_stamp_toctou_and_cr_config() {
+        let tmp = TempDir::new().unwrap();
+
+        // 1. Uninitialized gitlink replaced by regular file or populated with untracked file MUST be caught!
+        let repo = tmp.path().join("gitlink-repo");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        run(git(&repo).args(["init", "-b", "main"]), &[0]).unwrap();
+        run(git(&repo).args(["config", "user.name", "Test User"]), &[0]).unwrap();
+        run(
+            git(&repo).args(["config", "user.email", "test@bayou.local"]),
+            &[0],
+        )
+        .unwrap();
+        fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        let dummy_commit = {
+            let sub = tmp.path().join("dummy-sub");
+            fs::create_dir_all(&sub).unwrap();
+            init_test_repo(&sub)
+        };
+        run(git(&repo).args(["add", "a.txt"]), &[0]).unwrap();
+        run(
+            git(&repo).args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{dummy_commit},sub"),
+            ]),
+            &[0],
+        )
+        .unwrap();
+        run(git(&repo).args(["commit", "-q", "-m", "add gitlink"]), &[0]).unwrap();
+        let base_sha = resolve_ref(&repo, "HEAD").unwrap();
+
+        // Clean uninitialized gitlink (empty `sub/` dir) is clean.
+        let st_clean = inspect_workspace_git(&repo, &base_sha, true).unwrap();
+        assert!(
+            !st_clean.has_unsaved_work(),
+            "empty gitlink dir should be clean: {st_clean:?}"
+        );
+
+        // Untracked file placed inside uninitialized gitlink dir MUST be caught.
+        fs::write(repo.join("sub/notes.txt"), "secret\n").unwrap();
+        let st_inner = inspect_workspace_git(&repo, &base_sha, true).unwrap();
+        assert!(
+            st_inner.has_unsaved_work(),
+            "file inside gitlink dir must block burn: {st_inner:?}"
+        );
+        fs::remove_file(repo.join("sub/notes.txt")).unwrap();
+
+        // Replacing uninitialized gitlink dir with a regular file (` T sub`) MUST be caught.
+        fs::remove_dir(repo.join("sub")).unwrap();
+        fs::write(repo.join("sub"), "replaced gitlink with file\n").unwrap();
+        let st_type = inspect_workspace_git(&repo, &base_sha, true).unwrap();
+        assert!(
+            st_type.dirty_files >= 1,
+            "gitlink replaced by file must be dirty: {st_type:?}"
+        );
+        assert!(st_type.has_unsaved_work());
+
+        // 2. Large ignored-file batch (9,000 ignored files in root) MUST NOT deadlock `batch_check_ignore`.
+        let pipe_repo = tmp.path().join("pipe-repo");
+        fs::create_dir_all(&pipe_repo).unwrap();
+        let pipe_sha = init_test_repo(&pipe_repo);
+        fs::write(pipe_repo.join(".gitignore"), "node_modules/\n*.tmp\n").unwrap();
+        run(git(&pipe_repo).args(["add", ".gitignore"]), &[0]).unwrap();
+        run(
+            git(&pipe_repo).args(["commit", "-q", "-m", "ignore tmp"]),
+            &[0],
+        )
+        .unwrap();
+        let pipe_sha2 = resolve_ref(&pipe_repo, "HEAD").unwrap();
+        let _ = pipe_sha;
+        for i in 0..9_000 {
+            fs::write(
+                pipe_repo.join(format!("ignored-artifact-file-name-{i:05}.tmp")),
+                "",
+            )
+            .unwrap();
+        }
+        let st_pipe = inspect_workspace_git(&pipe_repo, &pipe_sha2, true).unwrap();
+        assert!(
+            !st_pipe.has_unsaved_work(),
+            "9,000 ignored files must complete cleanly: {st_pipe:?}"
+        );
+
+        // 3. `stamp_index_stats` MUST refuse when copied index tree OID differs from `head_sha^{tree}`
+        // (e.g. concurrent `git add` on host mid-seeding).
+        let host = tmp.path().join("toctou-host");
+        fs::create_dir_all(&host).unwrap();
+        let sha1 = init_test_repo(&host);
+        let info = inspect_host_repo(&host, "origin").unwrap();
+        let mount = tmp.path().join("toctou-mount");
+        fs::create_dir_all(&mount).unwrap();
+        fs::write(host.join("hello.txt"), "mid-seed staged edit\n").unwrap();
+        run(git(&host).args(["add", "hello.txt"]), &[0]).unwrap();
+        // Copy mutated host file into mount, then run materialize_base_index with host_tracked_clean=true
+        // simulating the TOCTOU window: base MUST be reset back to pristine v1!
+        fs::copy(host.join("hello.txt"), mount.join("hello.txt")).unwrap();
+        fs::copy(host.join(".gitignore"), mount.join(".gitignore")).unwrap();
+        let idx = tmp.path().join("toctou.index");
+        materialize_base_index(
+            &info.objects_dir,
+            &info.object_format,
+            None,
+            &info.index_path,
+            &mount,
+            &sha1,
+            &idx,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(mount.join("hello.txt")).unwrap(),
+            "v1\n",
+            "mid-seed host git add must NEVER leak into base image"
+        );
+
+        // 4. `setup_workspace_git` round-trips a `user.name` containing trailing `\r` via git config fallback!
+        setup_workspace_git(
+            &mount,
+            &info.objects_dir,
+            &info.object_format,
+            None,
+            &idx,
+            &sha1,
+            &sha1,
+            Some("feat/cr"),
+            "origin",
+            None,
+            &[],
+            Some("Jane Doe\r"),
+            Some("jane@bayou.local"),
+        )
+        .unwrap();
+        assert_eq!(
+            git_config(&mount, "user.name").unwrap().as_deref(),
+            Some("Jane Doe\r")
+        );
     }
 }

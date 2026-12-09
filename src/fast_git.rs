@@ -163,6 +163,9 @@ pub fn parse_git_index<'a>(bytes: &'a [u8], hash_len: usize) -> Option<ParsedInd
         let path = if version == 4 {
             let strip = read_git_varint(bytes, &mut pos, body_end)?;
             let keep = prev_path.len().checked_sub(strip)?;
+            if pos >= body_end {
+                return None;
+            }
             let nul_rel = bytes[pos..body_end].iter().position(|&b| b == 0)?;
             let suffix = &bytes[pos..pos + nul_rel];
             pos += nul_rel + 1;
@@ -172,6 +175,9 @@ pub fn parse_git_index<'a>(bytes: &'a [u8], hash_len: usize) -> Option<ParsedInd
             prev_path.clone_from(&full);
             Cow::Owned(full)
         } else {
+            if pos >= body_end {
+                return None;
+            }
             let nul_rel = bytes[pos..body_end].iter().position(|&b| b == 0)?;
             let name = &bytes[pos..pos + nul_rel];
             let raw_len = (pos + nul_rel + 1) - entry_start;
@@ -269,6 +275,9 @@ fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
 }
 
 fn read_git_varint(bytes: &[u8], pos: &mut usize, limit: usize) -> Option<usize> {
+    if *pos >= limit {
+        return None;
+    }
     let mut b = *bytes.get(*pos)?;
     *pos += 1;
     let mut val = (b & 0x7f) as usize;
@@ -722,9 +731,19 @@ fn build_dir_index<'a>(entries: &'a [IndexEntry<'a>]) -> DirIndex<'a> {
 
 /// Stamp exact current APFS `(ctime, mtime, dev, ino, uid, gid, size)` into a pristine base index
 /// in parallel across CPU cores, avoiding a full-tree `git update-index --refresh` re-hash.
+/// Requires `expected_tree_oid` to match the index's validated `TREE` root cache-tree OID so a
+/// concurrent `git add` or `git commit` on the host during seeding can never leak into the base.
 /// Returns `Ok(true)` if every entry matched on disk and the index was atomically updated, or
 /// `Ok(false)` if any entry is missing/mismatched or unsupported (caller falls back to `git`).
-pub fn stamp_index_stats(mount_point: &Path, index_path: &Path, hash_len: usize) -> Result<bool> {
+pub fn stamp_index_stats(
+    mount_point: &Path,
+    index_path: &Path,
+    hash_len: usize,
+    expected_tree_oid: Option<&str>,
+) -> Result<bool> {
+    let Some(expected_tree) = expected_tree_oid else {
+        return Ok(false);
+    };
     let mut bytes = fs::read(index_path)?;
     let Some(body_len) = bytes.len().checked_sub(hash_len) else {
         return Ok(false);
@@ -742,6 +761,13 @@ pub fn stamp_index_stats(mount_point: &Path, index_path: &Path, hash_len: usize)
         let Some(parsed) = parse_git_index(&bytes, hash_len) else {
             return Ok(false);
         };
+        let tree_matches = parsed
+            .root_tree
+            .as_ref()
+            .is_some_and(|(cnt, rt)| *cnt == parsed.entries.len() && rt == expected_tree);
+        if !tree_matches {
+            return Ok(false);
+        }
         if parsed.entries.iter().any(|e| {
             e.stage != 0
                 || e.mode == 0o160000
@@ -1045,7 +1071,22 @@ pub fn inspect_workspace_fast(
                         {
                             seen_count += 1;
                             if entry.mode == 0o160000 {
-                                // Gitlink handled in submodule check below.
+                                // A gitlink must remain an empty directory (initialized submodules
+                                // are checked via `count_submodules_fast`). Replacing it with a
+                                // regular file/symlink is a typechange (` T`), and placing files
+                                // inside an uninitialized gitlink dir is untracked work.
+                                if d.obj_type != ObjType::Dir || d.dev != mount_dev {
+                                    local_dirty.push(DirtyCandidate {
+                                        path: entry.path.to_vec(),
+                                        mode: entry.mode,
+                                        oid_hex: hex_encode(&entry.oid[..hash_len]),
+                                    });
+                                } else {
+                                    local_untracked.push(UntrackedCandidate {
+                                        path: entry.path.to_vec(),
+                                        is_dir: true,
+                                    });
+                                }
                                 return;
                             }
                             if d.dev != mount_dev
@@ -1395,16 +1436,34 @@ fn batch_check_ignore(
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        for item in items {
-            stdin.write_all(&item.path)?;
-            if item.is_dir {
-                stdin.write_all(b"/")?;
+    let stdin_pipe = child.stdin.take();
+    // Write stdin on a dedicated thread while draining stdout/stderr concurrently so large
+    // batches (>8,000 ignored paths) never deadlock when the OS stdout pipe buffer fills.
+    let (write_res, wait_res) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> io::Result<()> {
+            if let Some(mut stdin) = stdin_pipe {
+                let mut writer = io::BufWriter::with_capacity(64 * 1024, &mut stdin);
+                for item in items {
+                    writer.write_all(&item.path)?;
+                    if item.is_dir {
+                        writer.write_all(b"/")?;
+                    }
+                    writer.write_all(b"\0")?;
+                }
+                writer.flush()?;
             }
-            stdin.write_all(b"\0")?;
-        }
+            Ok(())
+        });
+        let wait_res = child.wait_with_output();
+        let write_res = writer.join().unwrap_or(Ok(()));
+        (write_res, wait_res)
+    });
+    let output = wait_res?;
+    if let Err(err) = write_res
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(err.into());
     }
-    let output = child.wait_with_output()?;
     // `git check-ignore` exits 0 if at least one path is ignored, 1 if none are ignored.
     if !matches!(output.status.code(), Some(0 | 1)) {
         return Err(BayouError::CommandFailed {
@@ -1738,13 +1797,18 @@ fn count_linked_worktrees(git_dir: &Path) -> Result<usize> {
 }
 
 /// Format a value safely for a Git `.git/config` entry.
-pub fn escape_git_config_value(value: &str) -> String {
+/// Returns `None` for values containing `\r` or control bytes (which Git's config syntax cannot
+/// represent via backslash escapes), letting callers fall back to `git config --file`.
+pub fn escape_git_config_value(value: &str) -> Option<String> {
+    if value.contains('\r') || value.bytes().any(|b| b < 0x20 && b != b'\t' && b != b'\n') {
+        return None;
+    }
     let needs_quotes = value.is_empty()
         || value.starts_with(char::is_whitespace)
         || value.ends_with(char::is_whitespace)
-        || value.contains(['#', ';', '"', '\\', '\n', '\t', '\r']);
+        || value.contains(['#', ';', '"', '\\', '\n', '\t']);
     if !needs_quotes {
-        return value.to_string();
+        return Some(value.to_string());
     }
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -1754,12 +1818,11 @@ pub fn escape_git_config_value(value: &str) -> String {
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
             _ => out.push(ch),
         }
     }
     out.push('"');
-    out
+    Some(out)
 }
 
 #[cfg(test)]
@@ -1794,5 +1857,34 @@ mod tests {
         assert!(!is_ignored_bookkeeping_ref("refs/tags/v1.0"));
         assert!(!is_ignored_bookkeeping_ref("refs/notes/commits"));
         assert!(!is_ignored_bookkeeping_ref("refs/custom/exp"));
+    }
+
+    #[test]
+    fn truncated_v4_index_returns_none_without_panicking() {
+        // Header: DIRC, version 4, 1 entry, fixed 62 bytes ending right at body_end, plus 20-byte checksum.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"DIRC");
+        bytes.extend_from_slice(&4u32.to_be_bytes());
+        bytes.extend_from_slice(&1u32.to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 62]); // exact fixed entry size, zero bytes left for varint/path
+        bytes.extend_from_slice(&[0u8; 20]); // trailing checksum
+        assert!(parse_git_index(&bytes, 20).is_none());
+
+        // Same for v2 truncated right before path NUL terminator.
+        bytes[7] = 2;
+        assert!(parse_git_index(&bytes, 20).is_none());
+    }
+
+    #[test]
+    fn escape_git_config_value_rejects_carriage_return_for_fallback() {
+        assert_eq!(
+            escape_git_config_value("Jane Doe").as_deref(),
+            Some("Jane Doe")
+        );
+        assert_eq!(
+            escape_git_config_value("a # b").as_deref(),
+            Some("\"a # b\"")
+        );
+        assert!(escape_git_config_value("Jane Doe\r").is_none());
     }
 }

@@ -1252,13 +1252,24 @@ impl<B: StorageBackend> BayouEngine<B> {
             opts.repo.as_deref(),
             &opts.cwd,
         )?;
-        let res = self.burn_workspace_locked(
+        let prev_device = guard.state.workspaces.get(&key).map(|ws| ws.device.clone());
+        let res = match self.burn_workspace_locked(
             &mut guard.state,
             &key,
             opts.force,
             opts.save_branch,
             opts.expected_instance_id.as_deref(),
-        )?;
+        ) {
+            Ok(pending) => pending,
+            Err(err) => {
+                // Persist updated device identifier if a failed burn had to re-attach the mount.
+                let new_device = guard.state.workspaces.get(&key).map(|ws| ws.device.clone());
+                if new_device != prev_device {
+                    let _ = guard.save();
+                }
+                return Err(err);
+            }
+        };
 
         // Durable publish FIRST, while STILL holding the exclusive flock so a concurrent same-name
         // `bayou new` cannot reuse `shadow_to_delete` or `ws-<id>` before cleanup completes!
@@ -1436,7 +1447,11 @@ impl<B: StorageBackend> BayouEngine<B> {
                                 self.backend.finalize_frozen_mount(frozen)?;
                                 verified_frozen_in_place = true;
                             }
-                            Err(err @ BayouError::DirtyWorkspace { .. }) => {
+                            Err(BayouError::DirtyWorkspace {
+                                name,
+                                reason,
+                                mut hint,
+                            }) => {
                                 let restore_spec = AttachSpec {
                                     base_image: ws.base_image.clone(),
                                     readonly_shadows: ws.readonly_shadows.clone(),
@@ -1444,13 +1459,20 @@ impl<B: StorageBackend> BayouEngine<B> {
                                     mount_point: ws.mount_point.clone(),
                                     read_only: false,
                                 };
-                                if let Ok(Some(new_dev)) =
-                                    self.backend.restore_frozen_mount(frozen, &restore_spec)
-                                    && let Some(ws_mut) = state.workspaces.get_mut(key)
-                                {
-                                    ws_mut.device = new_dev;
+                                match self.backend.restore_frozen_mount(frozen, &restore_spec) {
+                                    Ok(Some(new_dev)) => {
+                                        if let Some(ws_mut) = state.workspaces.get_mut(key) {
+                                            ws_mut.device = new_dev;
+                                        }
+                                    }
+                                    Ok(None) => {}
+                                    Err(restore_err) => {
+                                        hint = format!(
+                                            "{hint} (note: workspace could not be remounted automatically: {restore_err}; run `bayou resume {key}` first)"
+                                        );
+                                    }
                                 }
-                                return Err(err);
+                                return Err(BayouError::DirtyWorkspace { name, reason, hint });
                             }
                             Err(_) => {
                                 // Non-dirty error on read-only mount (e.g. a custom Git clean
@@ -1488,16 +1510,27 @@ impl<B: StorageBackend> BayouEngine<B> {
                                     saved_commit = Some(sha);
                                 }
                             }
-                            Err(err) => {
-                                if let Ok(restored) = self.backend.attach(&AttachSpec {
+                            Err(mut err) => {
+                                match self.backend.attach(&AttachSpec {
                                     base_image: ws.base_image.clone(),
                                     readonly_shadows: ws.readonly_shadows.clone(),
                                     writable_shadow: Some(ws.shadow_path.clone()),
                                     mount_point: ws.mount_point.clone(),
                                     read_only: false,
-                                }) && let Some(ws_mut) = state.workspaces.get_mut(key)
-                                {
-                                    ws_mut.device = restored.device;
+                                }) {
+                                    Ok(restored) => {
+                                        if let Some(ws_mut) = state.workspaces.get_mut(key) {
+                                            ws_mut.device = restored.device;
+                                        }
+                                    }
+                                    Err(restore_err) => {
+                                        if let BayouError::DirtyWorkspace { ref mut hint, .. } = err
+                                        {
+                                            *hint = format!(
+                                                "{hint} (note: workspace could not be remounted automatically: {restore_err}; run `bayou resume {key}` first)"
+                                            );
+                                        }
+                                    }
                                 }
                                 return Err(err);
                             }
