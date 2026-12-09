@@ -11,7 +11,7 @@ Before `bayou burn` (or automatic teardown in `bayou run` and `bayou hook claude
 
 - **Staged or unstaged modifications** to tracked files
 - **Untracked non-ignored files**
-- **Unpushed commits** ahead of base on `HEAD` or reachable from other local branches
+- **Unpushed commits** ahead of base on `HEAD` or reachable from other local branches, tags, or `refs/notes/*` (internal tool bookkeeping namespaces such as Kite's `refs/kite/*`, `refs/original/*`, `refs/bisect/*`, `refs/prefetch/*`, and `refs/bayou/*` are ignored so workflows like `kt ship` leave a workspace cleanly burnable)
 - **Git stashes** (`refs/stash`)
 - **Local tags** created inside the workspace (`refs/tags/*`)
 - **Initialized Git submodules** inside the workspace that may contain unpublished commits

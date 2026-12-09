@@ -698,9 +698,9 @@
   justify-content: space-between;
 }
 
-/* to scale against the git bar: 0.65s against 70.6s */
+/* to scale against the git bar: 0.59s against 70.6s */
 .landing .bar-fill.bayou-bar {
-  width: calc(95% * 0.65 / 70.6);
+  width: calc(95% * 0.59 / 70.6);
   min-width: 3px;
   padding: 0;
   background-color: var(--teal-brand);

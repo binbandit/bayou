@@ -16,43 +16,47 @@ Every number on this page was measured, on one machine, against `git worktree` o
 
 | Files | `git worktree add` | `bayou new` |
 | ---: | ---: | ---: |
-| 10 | 0.02s | 0.61s |
-| 1,000 | 0.10s | 0.58s |
+| 10 | 0.02s | 0.57s |
+| 1,000 | 0.10s | 0.57s |
 | 10,000 | 0.73s | 0.60s |
-| 100,000 | 7.0s | 0.62s |
-| 1,000,000 | 70.6s | 0.65s |
+| 100,000 | 7.0s | 0.54s |
+| 1,000,000 | 70.6s | 0.59s |
 
-`bayou new` stays flat: attaching a shadow over the base image costs the same whatever the image holds. `git worktree add` checks out every file, so it grows with the repository. Below about 10,000 files `git worktree` is faster; above that `bayou` pulls ahead, 11x faster at 100,000 files and 109x at a million.
+`bayou new` stays flat: attaching a shadow over the base image and APFS-cloning the pre-built Git index via `clonefile(2)` costs the same whatever the image holds. `git worktree add` checks out every file, so it grows with the repository. Below about 10,000 files `git worktree` is faster; above that `bayou` pulls ahead, 13x faster at 100,000 files and 119x faster at a million.
 
 `git worktree` here only checks out files. A real workspace also needs its dependencies and build caches, which a `bayou` base image already holds.
 
 ## Tearing it down
 
-| Files | `git worktree remove` | `bayou burn` |
-| ---: | ---: | ---: |
-| 10 | 0.01s | 1.6s |
-| 1,000 | 0.08s | 1.8s |
-| 10,000 | 0.60s | 2.9s |
-| 100,000 | 4.6s | 14.0s |
-| 1,000,000 | 44.5s | 137s |
+| Files | `git worktree remove` | `bayou burn` (untouched) | `bayou burn` (after edit + commit + push) |
+| ---: | ---: | ---: | ---: |
+| 10 | 0.01s | 0.47s | 0.46s |
+| 1,000 | 0.08s | 0.49s | 0.41s |
+| 10,000 | 0.60s | 0.46s | 0.42s |
+| 100,000 | 4.6s | 0.46s | 1.28s |
+| 1,000,000 | 44.5s | 1.90s | 10.6s |
 
-Burning is not O(1). Unlinking the shadow file is instant, but first `bayou burn` proves the workspace holds no unsaved work: a strict `git status` on the live mount, an eject, then a second strict `git status` against the frozen shadow, so an edit that lands between the two can never be lost (see [Safety & Burn Guarantees](/docs/safety)). Both checks read every file, so on large repositories a burn takes about three times as long as `git worktree remove`.
+Before deleting a shadow file, `bayou burn` proves the workspace holds no unsaved work with zero TOCTOU window: it checks open file descriptors via native `libproc`, checks the APFS volume modification timestamp, unmounts the live mount in place, remounts the exact same attached block device strictly read-only, verifies no late write landed during unmount, and detaches once (see [Safety & Burn Guarantees](/docs/safety)).
+
+- **Untouched workspaces** skip the full working-tree walk using APFS's strictly monotonic `volume_modtime`: 0.46s up to 100,000 files (10x faster than `git worktree remove`) and 1.90s at a million files (23x faster than `git worktree remove`, and 72x faster than running two `git status` passes).
+- **Edited workspaces** parse `.git/index` directly in Rust and scan directories across up to 16 cores with macOS `getattrlistbulk(2)`, keeping `bayou burn` 3.6x faster than `git worktree remove` at 100,000 files (1.28s vs 4.6s) and 4.2x faster at a million files (10.6s vs 44.5s).
+- **`bayou ls`** on an untouched workspace takes 13ms flat from 10 files to a million.
 
 ## One-time setup
 
-`bayou init` seeds the base image from your checkout once per repository (single runs):
+`bayou init` seeds the base image in parallel across CPU cores, stamps APFS stat metadata straight into the base index when the host checkout is clean, and sets the native Time Machine exclusion xattr directly (single runs):
 
 | Files | `bayou init` |
 | ---: | ---: |
-| 10 | 13s |
-| 1,000 | 13s |
-| 10,000 | 16s |
-| 100,000 | 39s |
-| 1,000,000 | 5.3 min |
+| 10 | 2.4s |
+| 1,000 | 1.6s |
+| 10,000 | 2.3s |
+| 100,000 | 6.7s |
+| 1,000,000 | 86s |
 
 ## Workspace size
 
-A fresh workspace's shadow delta starts at about 14 MiB and grows with the Git index it writes: 15 MiB at 10,000 files, 23 MiB at 100,000, and 107 MiB at a million.
+Because `bayou new` clones `.bayou-base-index` into `.git/index` with APFS `clonefile(2)` (0 shadow bytes written), a fresh workspace's shadow delta stays flat at **14 to 15 MiB** across every repository size from 10 files to a million.
 
 ## Write speed
 

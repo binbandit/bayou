@@ -151,16 +151,16 @@ export default function HomePage() {
             <div className="stat-cell">
               <div className="stat-label">workspace spawn</div>
               <div className="stat-figure">
-                ~600<span className="stat-unit">ms</span>
+                ~590<span className="stat-unit">ms</span>
               </div>
               <div className="stat-subtitle">flat from 10 to 1M files</div>
             </div>
             <div className="stat-cell">
               <div className="stat-label">vs git worktree, 1M files</div>
               <div className="stat-figure">
-                109<span className="stat-unit">x faster</span>
+                119<span className="stat-unit">x faster</span>
               </div>
-              <div className="stat-subtitle">0.65s vs 70.6s</div>
+              <div className="stat-subtitle">0.59s vs 70.6s</div>
             </div>
             <div className="stat-cell">
               <div className="stat-label">writes in a fresh workspace</div>
@@ -280,10 +280,10 @@ export default function HomePage() {
                 </span>
               </h2>
               <p className="benchmarks-intro">
-                Measured on an M4 Max. bayou spawns a workspace in about 0.6s
-                whether the repo holds 10 files or a million. git worktree
-                checks out every file, so it takes 7s at 100k files and 71s at a
-                million.
+                Measured on an M4 Max. bayou spawns a workspace in under 0.6s
+                and burns it in 0.46s up to 100k files (1.9s at a million). git
+                worktree checks out every file, taking 7s at 100k files and 71s
+                at a million.
               </p>
             </div>
 
@@ -303,7 +303,7 @@ export default function HomePage() {
                     <div className="bar-row">
                       <div className="bar-track">
                         <div className="bar-fill bayou-bar" />
-                        <span className="bar-meta-outside">bayou 0.65s</span>
+                        <span className="bar-meta-outside">bayou 0.59s</span>
                       </div>
                     </div>
                   </div>
@@ -315,7 +315,7 @@ export default function HomePage() {
                     className="line-chart-svg"
                     viewBox="0 0 440 150"
                     role="img"
-                    aria-label="Line chart, log scales: git worktree add climbs from 0.02s at 10 files to 70.6s at a million, while bayou new stays between 0.58s and 0.65s"
+                    aria-label="Line chart, log scales: git worktree add climbs from 0.02s at 10 files to 70.6s at a million, while bayou new stays between 0.54s and 0.60s"
                   >
                     <g stroke="#3b4341" strokeWidth="1">
                       <line x1="40" y1="15" x2="390" y2="15" />
@@ -366,7 +366,7 @@ export default function HomePage() {
                     <path
                       className="chart-curve"
                       stroke="#58b79f"
-                      d="M 40 81.5 L 180 82.1 L 250 81.6 L 320 81.3 L 390 80.7"
+                      d="M 40 82.4 L 180 82.4 L 250 81.7 L 320 83.0 L 390 81.9"
                     />
                     <g className="chart-dots" fill="#394642">
                       <circle cx="40" cy="126.6" r="2.5" />
@@ -376,11 +376,11 @@ export default function HomePage() {
                       <circle cx="390" cy="19.5" r="2.5" />
                     </g>
                     <g className="chart-dots" fill="#58b79f">
-                      <circle cx="40" cy="81.5" r="2.5" />
-                      <circle cx="180" cy="82.1" r="2.5" />
-                      <circle cx="250" cy="81.6" r="2.5" />
-                      <circle cx="320" cy="81.3" r="2.5" />
-                      <circle cx="390" cy="80.7" r="2.5" />
+                      <circle cx="40" cy="82.4" r="2.5" />
+                      <circle cx="180" cy="82.4" r="2.5" />
+                      <circle cx="250" cy="81.7" r="2.5" />
+                      <circle cx="320" cy="83.0" r="2.5" />
+                      <circle cx="390" cy="81.9" r="2.5" />
                     </g>
                     <text
                       x="398"

@@ -22,13 +22,13 @@ Every workspace spawn (`bayou new`, `bayou go`, `bayou run`, `bayou hook claude-
 ```
 
 Because APFS resolves reads straight through the kernel block layer and redirects writes copy-on-write into the workspace's `.shadow` file:
-- **Spawning is O(1)** (~0.6s) regardless of whether the base image holds 10 files or a million.
+- **Spawning is O(1)** (~0.59s, 14 to 15 MiB delta) regardless of whether the base image holds 10 files or a million, because `.git/index` is zero-copy cloned from `.bayou-base-index` via `clonefile(2)`.
 - **File I/O and FSEvents run at native kernel APFS speed** (~1.4 GB/s into a fresh workspace).
-- **Burning ends with an instant `unlink`** of the `.shadow` file, after Git safety checks on the live and frozen shadow that read every file, so burn time grows with the repo ([benchmarks](/docs/benchmarks)).
+- **Burning verifies zero unsaved work and unlinks the shadow** in ~0.46s up to 100k files (1.9s at a million) by combining APFS `volume_modtime` checks, in-place read-only APFS freeze verification, native `libproc` open-handle detection, and a 16-core `getattrlistbulk(2)` binary index scanner ([benchmarks](/docs/benchmarks)).
 
 ## Filesystem Layout
 
-By default `bayou` stores all data under `~/Library/Application Support/bayou` (override with `BAYOU_HOME`). Using `Application Support` instead of `~/Library/Caches` guarantees macOS never auto-purges active workspace shadow deltas under storage pressure, and `bayou` excludes the directory from Time Machine via `tmutil addexclusion`.
+By default `bayou` stores all data under `~/Library/Application Support/bayou` (override with `BAYOU_HOME`). Using `Application Support` instead of `~/Library/Caches` guarantees macOS never auto-purges active workspace shadow deltas under storage pressure, and `bayou` excludes the directory from Time Machine via the native `com.apple.metadata:com_apple_backup_excludeItem` xattr.
 
 <Files>
   <Folder name="~/Library/Application Support/bayou" defaultOpen>
