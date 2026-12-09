@@ -326,12 +326,35 @@ impl StorageBackend for AsifShadowBackend {
 
         // Cleanly unmount the live APFS volume WITHOUT detaching the underlying ASIF disk device.
         // Never use MNT_FORCE here so any process holding an open FD causes a clean EBUSY failure.
-        unmount_path(mount_point, false).map_err(|err| {
-            BayouError::Backend(format!(
-                "could not cleanly unmount {} for frozen verification: {err}",
-                mount_point.display()
-            ))
-        })?;
+        // If raw `unmount(2)` reports transient EBUSY right after attach (e.g. macOS `fseventsd`
+        // probing `.metadata_never_index`), check user PIDs first and then coordinate cleanly via
+        // `diskutil unmount` (which asks system daemons to release without detaching `/dev/diskN`).
+        if let Err(err) = unmount_path(mount_point, false) {
+            if err.raw_os_error() == Some(libc::EBUSY) {
+                let busy = list_non_ancestor_open_pids(mount_point);
+                if !busy.is_empty() {
+                    return Err(BayouError::BusyWorkspace {
+                        name: mount_point.display().to_string(),
+                        detail: format!(
+                            "active process(es) {:?} still have open files in {}",
+                            busy,
+                            mount_point.display()
+                        ),
+                    });
+                }
+                run(Command::new(DISKUTIL).arg("unmount").arg(mount_point)).map_err(|e| {
+                    BayouError::Backend(format!(
+                        "could not cleanly unmount {} for frozen verification: {e}",
+                        mount_point.display()
+                    ))
+                })?;
+            } else {
+                return Err(BayouError::Backend(format!(
+                    "could not cleanly unmount {} for frozen verification: {err}",
+                    mount_point.display()
+                )));
+            }
+        }
 
         if let Err(err) = fs::create_dir_all(inspect_mount) {
             let _ = mount_apfs_device(&slice_dev, mount_point, false);
