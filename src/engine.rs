@@ -289,7 +289,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         let mut created_base = false;
         let mut created_index = false;
 
-        let setup_res = (|| -> Result<bool> {
+        let setup_res = (|| -> Result<(bool, git::BaseIndexMetadata)> {
+            let host_tracked_clean = git::host_tracked_tree_is_clean(&host_info);
+            let host_exclude = host_info.common_dir.join("info/exclude");
+
             self.backend.create_blank_image(
                 &base_image,
                 &logical_size,
@@ -312,33 +315,34 @@ impl<B: StorageBackend> BayouEngine<B> {
                 &effective.exclude_seed_paths,
             )?;
 
-            // Reset tracked files to pristine HEAD and materialize canonical base index before warm_cmd
-            // (or re-materialize after warm_cmd if warm_cmd modifies tracked files? Running warm_cmd
-            // before materialize_base_index keeps warm deps/caches while ensuring tracked files match HEAD).
+            // Reset tracked files to pristine HEAD and materialize canonical base index after warm_cmd
+            // so warm deps/caches stay intact while tracked files always match HEAD.
             let mut ran_warm = false;
             if let Some(ref cmd) = warm_cmd {
                 run_shell_command(cmd, &vol.mount_point)?;
                 ran_warm = true;
             }
 
-            git::materialize_base_index(
+            let base_meta = git::materialize_base_index(
                 &host_info.objects_dir,
                 &host_info.object_format,
+                Some(&host_exclude),
                 &host_info.index_path,
                 &vol.mount_point,
                 &host_info.head_sha,
                 &index_path,
+                host_tracked_clean && !ran_warm,
             )?;
             created_index = true;
 
             self.backend
                 .detach(&seed_backing, &vol.mount_point, true, true)?;
             attached_seed = false;
-            Ok(ran_warm)
+            Ok((ran_warm, base_meta))
         })();
 
-        let warm_cmd_ran = match setup_res {
-            Ok(ran) => ran,
+        let (warm_cmd_ran, base_meta) = match setup_res {
+            Ok(res) => res,
             Err(err) => {
                 if attached_seed {
                     let _ = self.backend.detach(&seed_backing, &seed_mount, true, true);
@@ -373,6 +377,8 @@ impl<B: StorageBackend> BayouEngine<B> {
             base_image: base_image.clone(),
             sync_layers: Vec::new(),
             head_commit: host_info.head_sha,
+            base_tree_oid: base_meta.tree_oid,
+            base_is_clean: base_meta.is_clean,
             index_path,
             logical_size,
             created_at_epoch: now,
@@ -423,7 +429,6 @@ impl<B: StorageBackend> BayouEngine<B> {
             &repo_name,
             &repo_snapshot.host_path,
         )?;
-        let (user_name, user_email) = git::read_host_user_identity(&repo_snapshot.host_path);
 
         let target_commit = match opts.git_ref {
             Some(ref r) => git::resolve_ref(&repo_snapshot.host_path, r)?,
@@ -465,21 +470,52 @@ impl<B: StorageBackend> BayouEngine<B> {
             return Err(BayouError::WorkspaceAlreadyExists(key));
         }
 
-        let vol = self.backend.attach(&AttachSpec {
+        let pin_suffix = format!("{repo_name}/ws-{ws_id}");
+        let attach_spec = AttachSpec {
             base_image: active_gen.base_image.clone(),
             readonly_shadows: readonly_shadows.clone(),
             writable_shadow: Some(shadow_path.clone()),
             mount_point: mount_point.clone(),
             read_only: false,
-        })?;
+        };
+        // Overlap host Git config lookup & commit pinning with `diskutil image attach`.
+        let (attach_res, (user_name, user_email), pin_res) = std::thread::scope(|scope| {
+            let host_handle = scope.spawn(|| {
+                let identity = git::read_host_user_identity(&repo_snapshot.host_path);
+                let pin =
+                    git::pin_host_commit(&repo_snapshot.host_path, &pin_suffix, &target_commit);
+                (identity, pin)
+            });
+            let attach_res = self.backend.attach(&attach_spec);
+            let (identity, pin_res) = host_handle.join().unwrap();
+            (attach_res, identity, pin_res)
+        });
+
+        let vol = match attach_res {
+            Ok(v) => v,
+            Err(err) => {
+                if pin_res.is_ok() {
+                    git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
+                }
+                return Err(err);
+            }
+        };
+
+        let ws_backing =
+            ExpectedBacking::workspace(active_gen.base_image.clone(), shadow_path.clone());
+        if let Err(err) = pin_res {
+            let _ = self
+                .backend
+                .detach(&ws_backing, &vol.mount_point, true, true);
+            let _ = fs::remove_file(&shadow_path);
+            return Err(err);
+        }
 
         let host_exclude = repo_snapshot
             .git_objects_dir
             .parent()
             .map(|common| common.join("info/exclude"));
 
-        let ws_backing =
-            ExpectedBacking::workspace(active_gen.base_image.clone(), shadow_path.clone());
         if let Err(err) = git::setup_workspace_git(
             &vol.mount_point,
             &repo_snapshot.git_objects_dir,
@@ -495,6 +531,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             user_name.as_deref(),
             user_email.as_deref(),
         ) {
+            git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
             let _ = self
                 .backend
                 .detach(&ws_backing, &vol.mount_point, true, true);
@@ -502,19 +539,14 @@ impl<B: StorageBackend> BayouEngine<B> {
             return Err(err);
         }
 
-        // Pin target_commit per workspace so host `git gc` never prunes alternate objects even
-        // after generations advance or parent branches are deleted.
-        if let Err(err) = git::pin_host_commit(
-            &repo_snapshot.host_path,
-            &format!("{repo_name}/ws-{ws_id}"),
-            &target_commit,
-        ) {
-            let _ = self
-                .backend
-                .detach(&ws_backing, &vol.mount_point, true, true);
-            let _ = fs::remove_file(&shadow_path);
-            return Err(err);
-        }
+        // Only record `clean_vol_modtime` when the base image itself was verified clean and
+        // `target_commit == head_commit`, guaranteeing untouched volumes have zero unsaved work.
+        let clean_vol_modtime =
+            if active_gen.base_is_clean && target_commit == active_gen.head_commit {
+                self.backend.volume_modtime(&vol.mount_point)
+            } else {
+                None
+            };
 
         let env = config::build_slot_env(&effective, &repo_name, &ws_id, slot, &vol.mount_point);
         let instance_id = generate_instance_id();
@@ -532,6 +564,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             pending_shadows: Vec::new(),
             generation_id: active_gen.id,
             base_commit: target_commit,
+            clean_vol_modtime,
             owner_pid: opts.owner_pid,
             created_at_epoch: now_epoch(),
         };
@@ -703,13 +736,18 @@ impl<B: StorageBackend> BayouEngine<B> {
             read_only: false,
         })?;
 
+        let host_exclude = repo_snapshot
+            .git_objects_dir
+            .parent()
+            .map(|common| common.join("info/exclude"));
         let sync_backing =
             ExpectedBacking::workspace(active_gen.base_image.clone(), layer_shadow.clone());
-        let sync_res = (|| -> Result<()> {
-            git::sync_mount_to_commit(
+        let sync_res = (|| -> Result<git::BaseIndexMetadata> {
+            let sync_meta = git::sync_mount_to_commit(
                 &vol.mount_point,
                 &repo_snapshot.git_objects_dir,
                 &repo_snapshot.object_format,
+                host_exclude.as_deref(),
                 &active_gen.index_path,
                 &prev_commit,
                 &new_commit,
@@ -720,17 +758,21 @@ impl<B: StorageBackend> BayouEngine<B> {
             }
             self.backend
                 .detach(&sync_backing, &vol.mount_point, true, true)?;
-            Ok(())
+            Ok(sync_meta)
         })();
 
-        if let Err(err) = sync_res {
-            let _ = self
-                .backend
-                .detach(&sync_backing, &vol.mount_point, true, true);
-            let _ = fs::remove_file(&layer_shadow);
-            let _ = fs::remove_file(&new_index);
-            return Err(err);
-        }
+        let sync_meta = match sync_res {
+            Ok(meta) => meta,
+            Err(err) => {
+                let _ = self
+                    .backend
+                    .detach(&sync_backing, &vol.mount_point, true, true);
+                let _ = fs::remove_file(&layer_shadow);
+                let _ = fs::remove_file(&new_index);
+                return Err(err);
+            }
+        };
+        let sync_is_clean = sync_meta.is_clean && warm_cmd.is_none();
 
         // Optional compaction outside global lock!
         let next_depth = active_gen.depth() + 1;
@@ -791,6 +833,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                         base_image: new_base_image,
                         sync_layers: Vec::new(),
                         head_commit: new_commit.clone(),
+                        base_tree_oid: sync_meta.tree_oid.clone(),
+                        base_is_clean: sync_is_clean,
                         index_path: compacted_index,
                         logical_size,
                         created_at_epoch: now,
@@ -810,6 +854,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                         created_at_epoch: now,
                     });
                     gen_mut.head_commit = new_commit.clone();
+                    gen_mut.base_tree_oid = sync_meta.tree_oid.clone();
+                    gen_mut.base_is_clean = sync_is_clean;
                     gen_mut.index_path = new_index;
                     (false, gen_mut.depth())
                 };
@@ -1040,6 +1086,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             ws_mut.device = src_vol.device;
             ws_mut.readonly_shadows = new_readonly_chain.clone();
             ws_mut.shadow_path = new_src_shadow;
+            ws_mut.clean_vol_modtime = None;
             ws_mut.pending_shadows.clear();
         }
         guard.save()?;
@@ -1109,6 +1156,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             pending_shadows: Vec::new(),
             generation_id: src_ws.generation_id,
             base_commit: src_ws.base_commit,
+            clean_vol_modtime: None,
             owner_pid: None,
             created_at_epoch: now_epoch(),
         };
@@ -1274,6 +1322,12 @@ impl<B: StorageBackend> BayouEngine<B> {
             .cloned()
             .ok_or_else(|| BayouError::RepoNotFound(ws.repo.clone()))?;
 
+        let base_tree_oid = repo
+            .generations
+            .iter()
+            .find(|g| g.id == ws.generation_id && g.head_commit == ws.base_commit)
+            .and_then(|g| g.base_tree_oid.clone());
+
         let mut saved_branch = None;
         let mut saved_commit = None;
         let ws_backing = ExpectedBacking::workspace(ws.base_image.clone(), ws.shadow_path.clone());
@@ -1303,66 +1357,150 @@ impl<B: StorageBackend> BayouEngine<B> {
                     }
                 }
 
+                // Capture APFS volume_modtime BEFORE running live Git inspection so any write that
+                // lands during or after inspection strictly advances `frozen_vol_modtime` and
+                // forces a full re-scan on the frozen mount!
+                let live_vol_modtime = self.backend.volume_modtime(&ws.mount_point);
+
                 // Fast pre-check while mounted so already-dirty workspaces fail immediately
                 // without disturbing the user's mount.
                 if !force {
-                    let status =
-                        git::inspect_workspace_git(&ws.mount_point, &ws.base_commit, true)?;
-                    if let Some(ref branch) = save_branch {
-                        if status.has_work_outside_head() {
-                            let reason = status
-                                .work_outside_head_reason()
-                                .unwrap_or_else(|| "unsaved work outside HEAD".to_string());
+                    let untouched_clean = save_branch.is_none()
+                        && ws.clean_vol_modtime.is_some()
+                        && live_vol_modtime == ws.clean_vol_modtime;
+                    if !untouched_clean {
+                        let status = git::inspect_workspace_git_with_tree(
+                            &ws.mount_point,
+                            &ws.base_commit,
+                            base_tree_oid.as_deref(),
+                            true,
+                        )?;
+                        if let Some(ref branch) = save_branch {
+                            if status.has_work_outside_head() {
+                                let reason = status
+                                    .work_outside_head_reason()
+                                    .unwrap_or_else(|| "unsaved work outside HEAD".to_string());
+                                return Err(BayouError::DirtyWorkspace {
+                                    name: key.to_string(),
+                                    reason,
+                                    hint: format!(
+                                        "saving HEAD to '{branch}' would discard this work; resolve it first or pass `--force` to save HEAD anyway"
+                                    ),
+                                });
+                            }
+                        } else if let Some(reason) = status.unsaved_reason() {
                             return Err(BayouError::DirtyWorkspace {
                                 name: key.to_string(),
                                 reason,
-                                hint: format!(
-                                    "saving HEAD to '{branch}' would discard this work; resolve it first or pass `--force` to save HEAD anyway"
-                                ),
+                                hint: status.actionable_hint(key),
                             });
                         }
-                    } else if let Some(reason) = status.unsaved_reason() {
-                        return Err(BayouError::DirtyWorkspace {
-                            name: key.to_string(),
-                            reason,
-                            hint: status.actionable_hint(key),
-                        });
                     }
                 }
 
-                // Detach mount first to freeze all writes to `ws.shadow_path` permanently.
-                self.backend
-                    .detach(&ws_backing, &ws.mount_point, force, force)?;
-
-                // Re-verify (and perform `--save`) against the frozen read-only shadow so a late
-                // edit arriving between the mounted check and eject can never be silently lost!
-                if !force || save_branch.is_some() {
-                    match self.verify_frozen_shadow(
-                        &ws,
-                        &repo,
-                        key,
-                        force,
-                        save_branch.as_deref(),
-                        false,
-                    ) {
-                        Ok(saved) => {
-                            if let Some((br, sha)) = saved {
-                                saved_branch = Some(br);
-                                saved_commit = Some(sha);
+                // Fast freeze-in-place for non-forced, non-`--save` burns: unmount the live mount
+                // and remount the exact same attached APFS slice strictly read-only (~70ms total)
+                // instead of detaching and re-attaching DiskImages2 (~600ms).
+                let mut verified_frozen_in_place = false;
+                let mut fallback_vol_modtime = live_vol_modtime;
+                if !force && save_branch.is_none() {
+                    self.paths.ensure_repo_dirs(&ws.repo)?;
+                    let inspect_mount = self.paths.seed_mount_point(
+                        &ws.repo,
+                        &format!("inspect-{}-{}", ws.id, std::process::id()),
+                    );
+                    if let Some(frozen) = self.backend.freeze_mount_readonly(
+                        &ws_backing,
+                        &ws.mount_point,
+                        &inspect_mount,
+                    )? {
+                        let frozen_vol_modtime = self.backend.volume_modtime(&frozen.inspect_mount);
+                        let check_res = if live_vol_modtime.is_some()
+                            && frozen_vol_modtime == live_vol_modtime
+                        {
+                            Ok(None)
+                        } else {
+                            self.inspect_and_save_frozen_mount(
+                                &frozen.inspect_mount,
+                                &ws,
+                                &repo,
+                                key,
+                                false,
+                                None,
+                                false,
+                                base_tree_oid.as_deref(),
+                            )
+                        };
+                        match check_res {
+                            Ok(_) => {
+                                self.backend.finalize_frozen_mount(frozen)?;
+                                verified_frozen_in_place = true;
+                            }
+                            Err(err @ BayouError::DirtyWorkspace { .. }) => {
+                                let restore_spec = AttachSpec {
+                                    base_image: ws.base_image.clone(),
+                                    readonly_shadows: ws.readonly_shadows.clone(),
+                                    writable_shadow: Some(ws.shadow_path.clone()),
+                                    mount_point: ws.mount_point.clone(),
+                                    read_only: false,
+                                };
+                                if let Ok(Some(new_dev)) =
+                                    self.backend.restore_frozen_mount(frozen, &restore_spec)
+                                    && let Some(ws_mut) = state.workspaces.get_mut(key)
+                                {
+                                    ws_mut.device = new_dev;
+                                }
+                                return Err(err);
+                            }
+                            Err(_) => {
+                                // Non-dirty error on read-only mount (e.g. a custom Git clean
+                                // filter hitting EROFS): finalize detach and force full scratch
+                                // verification below.
+                                self.backend.finalize_frozen_mount(frozen)?;
+                                fallback_vol_modtime = None;
                             }
                         }
-                        Err(err) => {
-                            if let Ok(restored) = self.backend.attach(&AttachSpec {
-                                base_image: ws.base_image.clone(),
-                                readonly_shadows: ws.readonly_shadows.clone(),
-                                writable_shadow: Some(ws.shadow_path.clone()),
-                                mount_point: ws.mount_point.clone(),
-                                read_only: false,
-                            }) && let Some(ws_mut) = state.workspaces.get_mut(key)
-                            {
-                                ws_mut.device = restored.device;
+                    }
+                }
+
+                if !verified_frozen_in_place {
+                    // Detach mount first to freeze all writes to `ws.shadow_path` permanently
+                    // (no-op if already detached by the read-only fallback path above).
+                    self.backend
+                        .detach(&ws_backing, &ws.mount_point, force, force)?;
+
+                    // Re-verify (and perform `--save`) against the frozen read-only shadow so a
+                    // late edit arriving between the mounted check and eject can never be lost!
+                    if !force || save_branch.is_some() {
+                        match self.verify_frozen_shadow(
+                            &ws,
+                            &repo,
+                            key,
+                            force,
+                            save_branch.as_deref(),
+                            false,
+                            fallback_vol_modtime,
+                            base_tree_oid.as_deref(),
+                        ) {
+                            Ok(saved) => {
+                                if let Some((br, sha)) = saved {
+                                    saved_branch = Some(br);
+                                    saved_commit = Some(sha);
+                                }
                             }
-                            return Err(err);
+                            Err(err) => {
+                                if let Ok(restored) = self.backend.attach(&AttachSpec {
+                                    base_image: ws.base_image.clone(),
+                                    readonly_shadows: ws.readonly_shadows.clone(),
+                                    writable_shadow: Some(ws.shadow_path.clone()),
+                                    mount_point: ws.mount_point.clone(),
+                                    read_only: false,
+                                }) && let Some(ws_mut) = state.workspaces.get_mut(key)
+                                {
+                                    ws_mut.device = restored.device;
+                                }
+                                return Err(err);
+                            }
                         }
                     }
                 }
@@ -1381,6 +1519,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                             force,
                             save_branch.as_deref(),
                             true,
+                            None,
+                            base_tree_oid.as_deref(),
                         )?
                     {
                         saved_branch = Some(br);
@@ -1413,6 +1553,7 @@ impl<B: StorageBackend> BayouEngine<B> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn verify_frozen_shadow(
         &self,
         ws: &WorkspaceRecord,
@@ -1421,6 +1562,8 @@ impl<B: StorageBackend> BayouEngine<B> {
         force: bool,
         save_branch: Option<&str>,
         was_unmounted: bool,
+        live_vol_modtime: Option<(i64, i64)>,
+        base_tree_oid: Option<&str>,
     ) -> Result<Option<(String, String)>> {
         if !ws.base_image.exists() {
             return Err(BayouError::UnmountedWorkspace {
@@ -1433,6 +1576,62 @@ impl<B: StorageBackend> BayouEngine<B> {
             .seed_mount_point(&ws.repo, &format!("inspect-{}", ws.id));
         let mut ro_chain = ws.readonly_shadows.clone();
         ro_chain.push(ws.shadow_path.clone());
+
+        // Fast zero-scratch read-only verification when not performing `--save`.
+        if save_branch.is_none() {
+            let ro_spec = AttachSpec {
+                base_image: ws.base_image.clone(),
+                readonly_shadows: ro_chain.clone(),
+                writable_shadow: None,
+                mount_point: inspect_mount.clone(),
+                read_only: true,
+            };
+            let ro_backing = ExpectedBacking::from_attach_spec(&ro_spec);
+            let vol = self.backend.attach(&ro_spec).map_err(|err| {
+                if was_unmounted {
+                    BayouError::UnmountedWorkspace {
+                        name: key.to_string(),
+                    }
+                } else {
+                    err
+                }
+            })?;
+
+            let frozen_vol_modtime = self.backend.volume_modtime(&vol.mount_point);
+            let ro_res = if !was_unmounted
+                && !force
+                && live_vol_modtime.is_some()
+                && frozen_vol_modtime == live_vol_modtime
+            {
+                // Volume modification time is bit-for-bit identical before live check and after
+                // detach: zero bytes or metadata were written in the race window.
+                Ok(None)
+            } else {
+                self.inspect_and_save_frozen_mount(
+                    &vol.mount_point,
+                    ws,
+                    repo,
+                    key,
+                    force,
+                    None,
+                    was_unmounted,
+                    base_tree_oid,
+                )
+            };
+
+            let _ = self
+                .backend
+                .detach(&ro_backing, &vol.mount_point, false, true);
+            match ro_res {
+                Ok(saved) => return Ok(saved),
+                Err(err @ BayouError::DirtyWorkspace { .. }) => return Err(err),
+                Err(_) => {
+                    // Fall back to a throwaway writable scratch shadow in case a custom Git clean
+                    // filter or LFS hook requires writing temporary files under `.git/`.
+                }
+            }
+        }
+
         // Stack a throwaway writable scratch shadow ON TOP of the frozen `ws.shadow_path` so
         // `ws.shadow_path` remains 100% immutable while Git LFS / clean filters that create
         // temporary files under `.git/` still work without failing with EROFS.
@@ -1456,59 +1655,86 @@ impl<B: StorageBackend> BayouEngine<B> {
             }
         })?;
 
-        let inspect_res = (|| -> Result<Option<(String, String)>> {
-            let status = git::inspect_workspace_git(&vol.mount_point, &ws.base_commit, true)?;
-            if let Some(branch) = save_branch {
-                if status.has_work_outside_head() && !force {
-                    let reason = status
-                        .work_outside_head_reason()
-                        .unwrap_or_else(|| "unsaved work outside HEAD".to_string());
-                    let hint = if was_unmounted {
-                        format!(
-                            "saving HEAD to '{branch}' would discard this work; run `bayou resume {key}` first or pass `--force` to save HEAD anyway"
-                        )
-                    } else {
-                        format!(
-                            "saving HEAD to '{branch}' would discard this work; resolve it first or pass `--force` to save HEAD anyway"
-                        )
-                    };
-                    return Err(BayouError::DirtyWorkspace {
-                        name: key.to_string(),
-                        reason,
-                        hint,
-                    });
-                }
-                let sha = git::save_workspace_head_to_host(
-                    &vol.mount_point,
-                    Some(&ws.mount_point),
-                    &repo.host_path,
-                    branch,
-                )?;
-                return Ok(Some((branch.to_string(), sha)));
-            }
-            if !force && let Some(reason) = status.unsaved_reason() {
-                if was_unmounted {
-                    return Err(BayouError::DirtyWorkspace {
-                        name: key.to_string(),
-                        reason: format!("{reason} (workspace was unmounted)"),
-                        hint: format!(
-                            "run `bayou resume {key}` to inspect/push, `bayou burn {key} --save <branch>`, or `--force` to discard"
-                        ),
-                    });
-                }
-                return Err(BayouError::DirtyWorkspace {
-                    name: key.to_string(),
-                    reason,
-                    hint: status.actionable_hint(key),
-                });
-            }
-            Ok(None)
-        })();
+        let inspect_res = self.inspect_and_save_frozen_mount(
+            &vol.mount_point,
+            ws,
+            repo,
+            key,
+            force,
+            save_branch,
+            was_unmounted,
+            base_tree_oid,
+        );
 
         let _ = self
             .backend
             .detach(&inspect_backing, &vol.mount_point, false, true);
         inspect_res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_and_save_frozen_mount(
+        &self,
+        mount_point: &Path,
+        ws: &WorkspaceRecord,
+        repo: &RepoRecord,
+        key: &str,
+        force: bool,
+        save_branch: Option<&str>,
+        was_unmounted: bool,
+        base_tree_oid: Option<&str>,
+    ) -> Result<Option<(String, String)>> {
+        let status = git::inspect_workspace_git_with_tree(
+            mount_point,
+            &ws.base_commit,
+            base_tree_oid,
+            true,
+        )?;
+        if let Some(branch) = save_branch {
+            if status.has_work_outside_head() && !force {
+                let reason = status
+                    .work_outside_head_reason()
+                    .unwrap_or_else(|| "unsaved work outside HEAD".to_string());
+                let hint = if was_unmounted {
+                    format!(
+                        "saving HEAD to '{branch}' would discard this work; run `bayou resume {key}` first or pass `--force` to save HEAD anyway"
+                    )
+                } else {
+                    format!(
+                        "saving HEAD to '{branch}' would discard this work; resolve it first or pass `--force` to save HEAD anyway"
+                    )
+                };
+                return Err(BayouError::DirtyWorkspace {
+                    name: key.to_string(),
+                    reason,
+                    hint,
+                });
+            }
+            let sha = git::save_workspace_head_to_host(
+                mount_point,
+                Some(&ws.mount_point),
+                &repo.host_path,
+                branch,
+            )?;
+            return Ok(Some((branch.to_string(), sha)));
+        }
+        if !force && let Some(reason) = status.unsaved_reason() {
+            if was_unmounted {
+                return Err(BayouError::DirtyWorkspace {
+                    name: key.to_string(),
+                    reason: format!("{reason} (workspace was unmounted)"),
+                    hint: format!(
+                        "run `bayou resume {key}` to inspect/push, `bayou burn {key} --save <branch>`, or `--force` to discard"
+                    ),
+                });
+            }
+            return Err(BayouError::DirtyWorkspace {
+                name: key.to_string(),
+                reason,
+                hint: status.actionable_hint(key),
+            });
+        }
+        Ok(None)
     }
 
     pub fn burn_all(&self, repo_filter: Option<&str>, force: bool) -> Result<BurnAllResult> {
@@ -1708,9 +1934,43 @@ impl<B: StorageBackend> BayouEngine<B> {
             let shadow_bytes = self.backend.physical_bytes(&ws.shadow_path);
             let (git_status, git_error) = match mount_res {
                 Ok(MountStatus::MountedExpected) if !fast => {
-                    match git::inspect_workspace_git(&ws.mount_point, &ws.base_commit, false) {
-                        Ok(st) => (Some(st), None),
-                        Err(e) => (None, Some(e.to_string())),
+                    if ws.clean_vol_modtime.is_some()
+                        && self.backend.volume_modtime(&ws.mount_point) == ws.clean_vol_modtime
+                    {
+                        (
+                            Some(WorkspaceGitStatus {
+                                head_sha: ws.base_commit.clone(),
+                                current_branch: ws.branch.clone(),
+                                dirty_files: 0,
+                                untracked_files: 0,
+                                commits_ahead_of_base: 0,
+                                commits_outside_head: 0,
+                                stash_count: 0,
+                                local_tags: 0,
+                                initialized_submodules: 0,
+                                in_progress_git_op: false,
+                                linked_worktrees: 0,
+                            }),
+                            None,
+                        )
+                    } else {
+                        let base_tree_oid = state.repos.get(&ws.repo).and_then(|r| {
+                            r.generations
+                                .iter()
+                                .find(|g| {
+                                    g.id == ws.generation_id && g.head_commit == ws.base_commit
+                                })
+                                .and_then(|g| g.base_tree_oid.as_deref())
+                        });
+                        match git::inspect_workspace_git_with_tree(
+                            &ws.mount_point,
+                            &ws.base_commit,
+                            base_tree_oid,
+                            false,
+                        ) {
+                            Ok(st) => (Some(st), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        }
                     }
                 }
                 Ok(MountStatus::MountedForeign) => {

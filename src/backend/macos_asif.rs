@@ -1,21 +1,27 @@
-use std::ffi::OsString;
+use std::collections::VecDeque;
+use std::ffi::{CString, OsString};
 use std::fs;
-use std::io::ErrorKind;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::io::{self, ErrorKind, Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use plist::Value;
 
-use crate::backend::{AttachSpec, AttachedVolume, ExpectedBacking, MountStatus, StorageBackend};
+use crate::backend::{
+    AttachSpec, AttachedVolume, ExpectedBacking, FrozenMountHandle, MountStatus, StorageBackend,
+};
 use crate::error::{BayouError, Result};
+use crate::fast_git;
 
 const DISKUTIL: &str = "/usr/sbin/diskutil";
 const HDIUTIL: &str = "/usr/bin/hdiutil";
-const CP: &str = "/bin/cp";
+const MOUNT: &str = "/sbin/mount";
 
 #[derive(Debug, Default, Clone)]
 pub struct AsifShadowBackend;
@@ -28,9 +34,8 @@ impl AsifShadowBackend {
 
 impl StorageBackend for AsifShadowBackend {
     fn check_support(&self) -> Result<()> {
-        let output = run(Command::new("/usr/bin/sw_vers").arg("-productVersion"))
+        let version = read_macos_product_version()
             .map_err(|error| BayouError::UnsupportedPlatform(error.to_string()))?;
-        let version = String::from_utf8_lossy(&output.stdout);
         if !matches!(parse_macos_major_version(&version), Some(16..)) {
             return Err(BayouError::UnsupportedPlatform(format!(
                 "ASIF shadow storage requires macOS 26 (Tahoe) or later (found {:?})",
@@ -144,8 +149,29 @@ impl StorageBackend for AsifShadowBackend {
 
         let target = verify_expected_mounted_disk(mount_point, expected)?;
 
+        // Try fast `hdiutil detach` first (~100ms vs ~400ms for `diskutil eject`). Only scan and
+        // signal open processes if the initial clean detach reports busy.
+        if run(Command::new(HDIUTIL).arg("detach").arg(&target)).is_ok() {
+            let _ = fs::remove_dir(mount_point);
+            return Ok(());
+        }
+
         if kill_open_processes {
             terminate_open_processes(mount_point);
+            if run(Command::new(HDIUTIL).arg("detach").arg(&target)).is_ok() {
+                let _ = fs::remove_dir(mount_point);
+                return Ok(());
+            }
+        }
+
+        if force
+            && run(Command::new(HDIUTIL)
+                .args(["detach", "-force"])
+                .arg(&target))
+            .is_ok()
+        {
+            let _ = fs::remove_dir(mount_point);
+            return Ok(());
         }
 
         match run(Command::new(DISKUTIL).arg("eject").arg(&target)) {
@@ -185,14 +211,7 @@ impl StorageBackend for AsifShadowBackend {
         let mut current = base_image.to_path_buf();
         if shadows.is_empty() {
             current = scratch.0.join("copy.asif");
-            if run(Command::new(CP)
-                .args(["-c", "--"])
-                .arg(base_image)
-                .arg(&current))
-            .is_err()
-            {
-                fs::copy(base_image, &current)?;
-            }
+            fast_git::clone_or_copy_file(base_image, &current)?;
         } else {
             for (index, shadow) in shadows.iter().enumerate() {
                 let next = scratch.0.join(format!("{index}.asif"));
@@ -213,9 +232,7 @@ impl StorageBackend for AsifShadowBackend {
 
     fn clone_backing_file(&self, src: &Path, dst: &Path) -> Result<()> {
         fs::create_dir_all(parent_dir(dst))?;
-        if run(Command::new(CP).args(["-c", "--"]).arg(src).arg(dst)).is_err() {
-            fs::copy(src, dst)?;
-        }
+        fast_git::clone_or_copy_file(src, dst)?;
         Ok(())
     }
 
@@ -236,8 +253,7 @@ impl StorageBackend for AsifShadowBackend {
         if !check_mount_boundary(mount_point)? {
             return Ok(MountStatus::NotMounted);
         }
-        let output = run(Command::new(HDIUTIL).args(["info", "-plist"]))?;
-        match find_attached_image_for_mount(&output.stdout, mount_point)? {
+        match lookup_attached_image_for_mount(mount_point)? {
             Some(info) if info.matches(expected) => Ok(MountStatus::MountedExpected),
             _ => Ok(MountStatus::MountedForeign),
         }
@@ -258,11 +274,162 @@ impl StorageBackend for AsifShadowBackend {
     }
 
     fn exclude_from_backups(&self, root: &Path) {
+        // Set the native Time Machine exclusion xattr directly (~0.1ms vs ~11s for `tmutil`).
+        let mut plist_bytes = Vec::new();
+        if plist::to_writer_binary(&mut plist_bytes, &Value::String("com.apple.backupd".into()))
+            .is_ok()
+            && let Ok(c_path) = CString::new(root.as_os_str().as_bytes())
+        {
+            const XATTR_NAME: &std::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
+            // SAFETY: Valid NUL-terminated path, xattr name, and initialized byte buffer.
+            let rc = unsafe {
+                libc::setxattr(
+                    c_path.as_ptr(),
+                    XATTR_NAME.as_ptr(),
+                    plist_bytes.as_ptr().cast(),
+                    plist_bytes.len(),
+                    0,
+                    0,
+                )
+            };
+            if rc == 0 {
+                return;
+            }
+        }
         let _ = Command::new("/usr/bin/tmutil")
             .arg("addexclusion")
             .arg(root)
             .output();
     }
+
+    fn volume_modtime(&self, mount_point: &Path) -> Option<(i64, i64)> {
+        read_volume_modtime(mount_point)
+    }
+
+    fn freeze_mount_readonly(
+        &self,
+        expected: &ExpectedBacking,
+        mount_point: &Path,
+        inspect_mount: &Path,
+    ) -> Result<Option<FrozenMountHandle>> {
+        if !check_mount_boundary(mount_point)? {
+            return Ok(None);
+        }
+        let Some(slice_dev) = statfs_mount_device(mount_point) else {
+            return Ok(None);
+        };
+        let target = verify_expected_mounted_disk(mount_point, expected)?;
+        let Some(whole_disk) = target.to_str().filter(|s| s.starts_with("/dev/disk")) else {
+            return Ok(None);
+        };
+        let whole_disk = whole_disk.to_string();
+
+        // Cleanly unmount the live APFS volume WITHOUT detaching the underlying ASIF disk device.
+        // Never use MNT_FORCE here so any process holding an open FD causes a clean EBUSY failure.
+        unmount_path(mount_point, false).map_err(|err| {
+            BayouError::Backend(format!(
+                "could not cleanly unmount {} for frozen verification: {err}",
+                mount_point.display()
+            ))
+        })?;
+
+        if let Err(err) = fs::create_dir_all(inspect_mount) {
+            let _ = mount_apfs_device(&slice_dev, mount_point, false);
+            return Err(err.into());
+        }
+
+        if let Err(err) = mount_apfs_device(&slice_dev, inspect_mount, true) {
+            let _ = fs::remove_dir(inspect_mount);
+            if mount_apfs_device(&slice_dev, mount_point, false).is_err() {
+                let _ = detach_whole_disk(&whole_disk, true);
+                let _ = fs::remove_dir(mount_point);
+            }
+            return Err(err);
+        }
+
+        Ok(Some(FrozenMountHandle {
+            whole_disk,
+            slice_dev,
+            original_mount: mount_point.to_path_buf(),
+            inspect_mount: inspect_mount.to_path_buf(),
+        }))
+    }
+
+    fn finalize_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
+        if unmount_path(&handle.inspect_mount, false).is_err() {
+            let _ = unmount_path(&handle.inspect_mount, true);
+        }
+        let _ = fs::remove_dir(&handle.inspect_mount);
+        detach_whole_disk(&handle.whole_disk, true)?;
+        let _ = fs::remove_dir(&handle.original_mount);
+        Ok(())
+    }
+
+    fn restore_frozen_mount(
+        &self,
+        handle: FrozenMountHandle,
+        restore_spec: &AttachSpec,
+    ) -> Result<Option<String>> {
+        if unmount_path(&handle.inspect_mount, false).is_err() {
+            let _ = unmount_path(&handle.inspect_mount, true);
+        }
+        let _ = fs::remove_dir(&handle.inspect_mount);
+        let _ = fs::create_dir_all(&handle.original_mount);
+        if mount_apfs_device(&handle.slice_dev, &handle.original_mount, false).is_ok() {
+            return Ok(None);
+        }
+        let _ = detach_whole_disk(&handle.whole_disk, true);
+        let restored = self.attach(restore_spec)?;
+        Ok(Some(restored.device))
+    }
+}
+
+fn unmount_path(mount_point: &Path, force: bool) -> io::Result<()> {
+    let c_path = CString::new(mount_point.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "NUL byte in mount path"))?;
+    let flags = if force { libc::MNT_FORCE } else { 0 };
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    if unsafe { libc::unmount(c_path.as_ptr(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn mount_apfs_device(slice_dev: &str, mount_point: &Path, read_only: bool) -> Result<()> {
+    let opts = if read_only {
+        "rdonly,nodev,nosuid,noowners,noatime,nobrowse"
+    } else {
+        "nodev,nosuid,noowners,noatime,nobrowse"
+    };
+    run(Command::new(MOUNT)
+        .args(["-t", "apfs", "-o", opts, slice_dev])
+        .arg(mount_point))?;
+    Ok(())
+}
+
+fn detach_whole_disk(whole_disk: &str, force: bool) -> Result<()> {
+    if run(Command::new(HDIUTIL).arg("detach").arg(whole_disk)).is_ok() {
+        return Ok(());
+    }
+    if force
+        && run(Command::new(HDIUTIL)
+            .args(["detach", "-force"])
+            .arg(whole_disk))
+        .is_ok()
+    {
+        return Ok(());
+    }
+    match run(Command::new(DISKUTIL).arg("eject").arg(whole_disk)) {
+        Err(_) if force => {
+            run(Command::new(DISKUTIL)
+                .args(["eject", "force"])
+                .arg(whole_disk))?;
+        }
+        result => {
+            result?;
+        }
+    }
+    Ok(())
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -310,9 +477,17 @@ fn parse_macos_major_version(version: &str) -> Option<u32> {
 }
 
 fn build_attach_args(spec: &AttachSpec) -> Vec<OsString> {
-    let mut args = ["image", "--plist", "attach", "--nobrowse", "--mountPoint"]
-        .map(OsString::from)
-        .to_vec();
+    let mut args = [
+        "image",
+        "--plist",
+        "attach",
+        "--nobrowse",
+        "--mountOptions",
+        "noatime",
+        "--mountPoint",
+    ]
+    .map(OsString::from)
+    .to_vec();
     args.push(spec.mount_point.as_os_str().to_owned());
     if spec.read_only {
         args.push("--readOnly".into());
@@ -422,9 +597,40 @@ fn same_path(a: &Path, b: &Path) -> bool {
     normalize_path(a) == normalize_path(b)
 }
 
+fn statfs_mount_device(mount_point: &Path) -> Option<String> {
+    let c_path = CString::new(mount_point.as_os_str().as_bytes()).ok()?;
+    let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c_path` is a valid NUL-terminated path and `sfs` is valid writable memory.
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } != 0 {
+        return None;
+    }
+    // SAFETY: Kernel always NUL-terminates `f_mntonname` and `f_mntfromname`.
+    let mnt_on = unsafe { std::ffi::CStr::from_ptr(sfs.f_mntonname.as_ptr()) }
+        .to_str()
+        .ok()?;
+    if normalize_path(Path::new(mnt_on)) != normalize_path(mount_point) {
+        return None;
+    }
+    let mnt_from = unsafe { std::ffi::CStr::from_ptr(sfs.f_mntfromname.as_ptr()) }
+        .to_str()
+        .ok()?;
+    mnt_from
+        .starts_with("/dev/disk")
+        .then(|| mnt_from.to_string())
+}
+
+#[cfg(test)]
 fn find_attached_image_for_mount(
     plist_bytes: &[u8],
     mount_point: &Path,
+) -> Result<Option<AttachedImageInfo>> {
+    find_attached_image_for_mount_with_dev(plist_bytes, mount_point, None)
+}
+
+fn find_attached_image_for_mount_with_dev(
+    plist_bytes: &[u8],
+    mount_point: &Path,
+    mounted_dev: Option<&str>,
 ) -> Result<Option<AttachedImageInfo>> {
     let plist = Value::from_reader_xml(plist_bytes)
         .map_err(|e| BayouError::Backend(format!("invalid hdiutil info plist: {e}")))?;
@@ -445,10 +651,19 @@ fn find_attached_image_for_mount(
             continue;
         };
         let mounts_target = entities.iter().any(|ent| {
-            ent.as_dictionary()
-                .and_then(|d| d.get("mount-point"))
+            let Some(d) = ent.as_dictionary() else {
+                return false;
+            };
+            let by_mount = d
+                .get("mount-point")
                 .and_then(Value::as_string)
-                .is_some_and(|mp| normalize_path(Path::new(mp)) == target_mount)
+                .is_some_and(|mp| normalize_path(Path::new(mp)) == target_mount);
+            let by_dev = mounted_dev.is_some_and(|dev| {
+                d.get("dev-entry")
+                    .and_then(Value::as_string)
+                    .is_some_and(|e| e == dev)
+            });
+            by_mount || by_dev
         });
         if !mounts_target {
             continue;
@@ -476,12 +691,32 @@ fn find_attached_image_for_mount(
     Ok(None)
 }
 
+/// Query `hdiutil info -plist` to identify the disk image mounted at `mount_point`, matching by
+/// either `mount-point` or the kernel's `statfs` device node and briefly retrying on transient
+/// IOKit/DiskArbitration registry lag during concurrent attach/detach activity.
+fn lookup_attached_image_for_mount(mount_point: &Path) -> Result<Option<AttachedImageInfo>> {
+    let mounted_dev = statfs_mount_device(mount_point);
+    for attempt in 0..4 {
+        let output = run(Command::new(HDIUTIL).args(["info", "-plist"]))?;
+        if let Some(info) = find_attached_image_for_mount_with_dev(
+            &output.stdout,
+            mount_point,
+            mounted_dev.as_deref(),
+        )? {
+            return Ok(Some(info));
+        }
+        if attempt < 3 {
+            thread::sleep(Duration::from_millis(50 * (attempt + 1) as u64));
+        }
+    }
+    Ok(None)
+}
+
 fn verify_expected_mounted_disk(
     mount_point: &Path,
     expected: &ExpectedBacking,
 ) -> Result<OsString> {
-    let output = run(Command::new(HDIUTIL).args(["info", "-plist"]))?;
-    let Some(info) = find_attached_image_for_mount(&output.stdout, mount_point)? else {
+    let Some(info) = lookup_attached_image_for_mount(mount_point)? else {
         return Err(BayouError::Backend(format!(
             "refusing to detach {}: mounted volume is not a tracked bayou disk image",
             mount_point.display()
@@ -503,6 +738,142 @@ fn verify_expected_mounted_disk(
         .unwrap_or_else(|| mount_point.as_os_str().to_owned()))
 }
 
+fn read_macos_product_version() -> io::Result<String> {
+    const NAME: &std::ffi::CStr = c"kern.osproductversion";
+    let mut buf = [0u8; 64];
+    let mut len = buf.len();
+    // SAFETY: Valid NUL-terminated sysctl name and initialized mutable output buffer.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            NAME.as_ptr(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let slice = &buf[..len];
+    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    Ok(String::from_utf8_lossy(&slice[..end]).into_owned())
+}
+
+fn read_volume_modtime(mount_point: &Path) -> Option<(i64, i64)> {
+    const ATTR_BIT_MAP_COUNT: u16 = 5;
+    const ATTR_CMN_MODTIME: u32 = 0x0000_0400;
+    const ATTR_VOL_INFO: u32 = 0x8000_0000;
+    const FSOPT_NOFOLLOW: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    struct AttrList {
+        bitmapcount: u16,
+        reserved: u16,
+        commonattr: u32,
+        volattr: u32,
+        dirattr: u32,
+        fileattr: u32,
+        forkattr: u32,
+    }
+
+    unsafe extern "C" {
+        fn getattrlist(
+            path: *const libc::c_char,
+            alist: *mut AttrList,
+            attribute_buffer: *mut libc::c_void,
+            buffer_size: libc::size_t,
+            options: libc::c_uint,
+        ) -> libc::c_int;
+    }
+
+    let c_path = CString::new(mount_point.as_os_str().as_bytes()).ok()?;
+    let mut al = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: ATTR_CMN_MODTIME,
+        volattr: ATTR_VOL_INFO,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // Returned buffer layout is 4-byte aligned: [len: u32 (0..4), tv_sec: i64 (4..12), tv_nsec: i64 (12..20)].
+    let mut buf = [0u8; 32];
+    // SAFETY: `c_path`, `al`, and `buf` are valid for the duration of the syscall.
+    let rc = unsafe {
+        getattrlist(
+            c_path.as_ptr(),
+            &mut al,
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            FSOPT_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let len = u32::from_ne_bytes(buf[0..4].try_into().ok()?) as usize;
+    if len < 20 {
+        return None;
+    }
+    let tv_sec = i64::from_ne_bytes(buf[4..12].try_into().ok()?);
+    let tv_nsec = i64::from_ne_bytes(buf[12..20].try_into().ok()?);
+    Some((tv_sec, tv_nsec))
+}
+
+unsafe extern "C" {
+    fn proc_listallpids(buffer: *mut libc::c_void, buffersize: libc::c_int) -> libc::c_int;
+    fn proc_pidinfo(
+        pid: libc::c_int,
+        flavor: libc::c_int,
+        arg: u64,
+        buffer: *mut libc::c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
+    fn proc_pidfdinfo(
+        pid: libc::c_int,
+        fd: libc::c_int,
+        flavor: libc::c_int,
+        buffer: *mut libc::c_void,
+        buffersize: libc::c_int,
+    ) -> libc::c_int;
+}
+
+const PROC_PIDLISTFDS: libc::c_int = 1;
+const PROC_PIDTBSDINFO: libc::c_int = 3;
+const PROC_PIDVNODEPATHINFO: libc::c_int = 9;
+const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+const PROX_FDTYPE_VNODE: u32 = 1;
+const SIZEOF_PROC_BSDINFO: usize = 136;
+const OFF_BSD_PPID: usize = 16;
+const OFF_BSD_UID: usize = 20;
+const SIZEOF_PROC_VNODEPATHINFO: usize = 2352;
+const OFF_VPI_CDIR_DEV: usize = 0;
+const OFF_VPI_RDIR_DEV: usize = 1176;
+const SIZEOF_VNODE_FDINFOWITHPATH: usize = 1200;
+const OFF_FDVPI_DEV: usize = 24;
+
+fn read_pid_bsd_info(pid: libc::pid_t) -> Option<(libc::pid_t, u32)> {
+    let mut buf = [0u8; SIZEOF_PROC_BSDINFO];
+    // SAFETY: `buf` matches `sizeof(struct proc_bsdinfo)`.
+    let n = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDTBSDINFO,
+            0,
+            buf.as_mut_ptr().cast(),
+            buf.len() as libc::c_int,
+        )
+    };
+    if n < SIZEOF_PROC_BSDINFO as libc::c_int {
+        return None;
+    }
+    let ppid =
+        u32::from_ne_bytes(buf[OFF_BSD_PPID..OFF_BSD_PPID + 4].try_into().ok()?) as libc::pid_t;
+    let uid = u32::from_ne_bytes(buf[OFF_BSD_UID..OFF_BSD_UID + 4].try_into().ok()?);
+    Some((ppid, uid))
+}
+
 fn ancestor_pids() -> Vec<libc::pid_t> {
     let mut ancestors = Vec::new();
     let mut cur = std::process::id() as libc::pid_t;
@@ -511,17 +882,7 @@ fn ancestor_pids() -> Vec<libc::pid_t> {
             break;
         }
         ancestors.push(cur);
-        let Ok(out) = Command::new("/bin/ps")
-            .args(["-o", "ppid=", "-p", &cur.to_string()])
-            .output()
-        else {
-            break;
-        };
-        let Some(ppid) = String::from_utf8_lossy(&out.stdout)
-            .trim()
-            .parse::<libc::pid_t>()
-            .ok()
-        else {
+        let Some((ppid, _)) = read_pid_bsd_info(cur) else {
             break;
         };
         if ppid == cur {
@@ -532,24 +893,141 @@ fn ancestor_pids() -> Vec<libc::pid_t> {
     ancestors
 }
 
+fn pid_uses_mount_dev(pid: libc::pid_t, target_dev: u32, fd_buf: &mut Vec<u8>) -> bool {
+    // 1. Check process current working directory & root directory vnode devices.
+    let mut vpi = [0u8; SIZEOF_PROC_VNODEPATHINFO];
+    // SAFETY: `vpi` matches `sizeof(struct proc_vnodepathinfo)`.
+    let vn = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDVNODEPATHINFO,
+            0,
+            vpi.as_mut_ptr().cast(),
+            vpi.len() as libc::c_int,
+        )
+    };
+    if vn >= SIZEOF_PROC_VNODEPATHINFO as libc::c_int {
+        let cdir_dev = u32::from_ne_bytes(
+            vpi[OFF_VPI_CDIR_DEV..OFF_VPI_CDIR_DEV + 4]
+                .try_into()
+                .unwrap(),
+        );
+        let rdir_dev = u32::from_ne_bytes(
+            vpi[OFF_VPI_RDIR_DEV..OFF_VPI_RDIR_DEV + 4]
+                .try_into()
+                .unwrap(),
+        );
+        if cdir_dev == target_dev || rdir_dev == target_dev {
+            return true;
+        }
+    }
+
+    // 2. Check open vnode file descriptors.
+    // SAFETY: Passing null buffer queries required byte size.
+    let req = unsafe { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if req <= 0 {
+        return false;
+    }
+    let cap = (req as usize).saturating_add(64);
+    if fd_buf.len() < cap {
+        fd_buf.resize(cap, 0);
+    }
+    // SAFETY: `fd_buf` has at least `cap` writable bytes.
+    let got = unsafe {
+        proc_pidinfo(
+            pid,
+            PROC_PIDLISTFDS,
+            0,
+            fd_buf.as_mut_ptr().cast(),
+            fd_buf.len() as libc::c_int,
+        )
+    };
+    if got <= 0 {
+        return false;
+    }
+    let fd_count = (got as usize) / 8;
+    let mut fdvpi = [0u8; SIZEOF_VNODE_FDINFOWITHPATH];
+    for i in 0..fd_count {
+        let base = i * 8;
+        let fd = i32::from_ne_bytes(fd_buf[base..base + 4].try_into().unwrap());
+        let fdtype = u32::from_ne_bytes(fd_buf[base + 4..base + 8].try_into().unwrap());
+        if fdtype != PROX_FDTYPE_VNODE {
+            continue;
+        }
+        // SAFETY: `fdvpi` matches `sizeof(struct vnode_fdinfowithpath)`.
+        let fn_len = unsafe {
+            proc_pidfdinfo(
+                pid,
+                fd,
+                PROC_PIDFDVNODEPATHINFO,
+                fdvpi.as_mut_ptr().cast(),
+                fdvpi.len() as libc::c_int,
+            )
+        };
+        if fn_len >= SIZEOF_VNODE_FDINFOWITHPATH as libc::c_int {
+            let dev =
+                u32::from_ne_bytes(fdvpi[OFF_FDVPI_DEV..OFF_FDVPI_DEV + 4].try_into().unwrap());
+            if dev == target_dev {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn list_non_ancestor_open_pids(mount_point: &Path) -> Vec<libc::pid_t> {
-    let Ok(output) = Command::new("/usr/sbin/lsof")
-        .args(["-t", "+f", "--"])
-        .arg(mount_point)
-        .output()
-    else {
+    let Ok(meta) = fs::metadata(mount_point) else {
         return Vec::new();
     };
+    let target_dev = meta.dev() as u32;
+    if target_dev == 0 {
+        return Vec::new();
+    }
+
+    // SAFETY: Querying process count with null buffer is documented libproc usage.
+    let est = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
+    if est <= 0 {
+        return Vec::new();
+    }
+    let mut pids_raw = vec![0 as libc::pid_t; (est as usize) + 128];
+    // SAFETY: Buffer size matches `pids_raw` allocation in bytes.
+    let count = unsafe {
+        proc_listallpids(
+            pids_raw.as_mut_ptr().cast(),
+            (pids_raw.len() * std::mem::size_of::<libc::pid_t>()) as libc::c_int,
+        )
+    };
+    if count <= 0 {
+        return Vec::new();
+    }
+    pids_raw.truncate(count as usize);
+
     let ancestors = ancestor_pids();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut pids: Vec<libc::pid_t> = stdout
-        .lines()
-        .filter_map(|line| line.trim().parse().ok())
-        .filter(|&pid| pid > 1 && !ancestors.contains(&pid))
-        .collect();
-    pids.sort_unstable();
-    pids.dedup();
-    pids
+    // SAFETY: `geteuid` is always safe.
+    let my_euid = unsafe { libc::geteuid() };
+    let mut fd_buf = vec![0u8; 4096];
+    let mut matched = Vec::new();
+
+    for pid in pids_raw {
+        if pid <= 1 || ancestors.contains(&pid) {
+            continue;
+        }
+        if my_euid != 0 {
+            let Some((_, uid)) = read_pid_bsd_info(pid) else {
+                continue;
+            };
+            if uid != my_euid {
+                continue;
+            }
+        }
+        if pid_uses_mount_dev(pid, target_dev, &mut fd_buf) {
+            matched.push(pid);
+        }
+    }
+
+    matched.sort_unstable();
+    matched.dedup();
+    matched
 }
 
 fn terminate_open_processes(mount_point: &Path) {
@@ -600,43 +1078,257 @@ impl Drop for CompactDirectory {
     }
 }
 
-/// Copies `src_dir` into `dst_dir`, using fast subtree `cp -pR` unless an exclusion falls inside
-/// a directory, in which case we recurse only along excluded prefixes.
+/// Parallel native directory tree copier preserving permissions, symlinks, and exact nanosecond
+/// timestamps while skipping `.git`, `.metadata_never_index`, `.bayou-base-index`, and excluded paths.
 fn copy_tree_filtered(
-    src_dir: &Path,
-    dst_dir: &Path,
-    rel_prefix: &Path,
+    src_root: &Path,
+    dst_root: &Path,
+    _rel_prefix: &Path,
     excludes: &[PathBuf],
 ) -> Result<()> {
-    for entry in fs::read_dir(src_dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let rel = if rel_prefix.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            rel_prefix.join(&name)
-        };
+    struct CopyJob {
+        src_dir: PathBuf,
+        dst_dir: PathBuf,
+        rel_dir: PathBuf,
+    }
+    struct DirFixup {
+        dst_dir: PathBuf,
+        mode: u32,
+        atime: libc::timespec,
+        mtime: libc::timespec,
+    }
+    struct CopyState {
+        queue: VecDeque<CopyJob>,
+        active_workers: usize,
+        failed: bool,
+    }
 
-        if rel == Path::new(".git")
-            || rel == Path::new(".metadata_never_index")
-            || excludes.iter().any(|ex| ex == &rel)
-        {
-            continue;
+    let state = Mutex::new(CopyState {
+        queue: VecDeque::from([CopyJob {
+            src_dir: src_root.to_path_buf(),
+            dst_dir: dst_root.to_path_buf(),
+            rel_dir: PathBuf::new(),
+        }]),
+        active_workers: 0,
+        failed: false,
+    });
+    let cvar = std::sync::Condvar::new();
+    let dir_fixups: Mutex<Vec<DirFixup>> = Mutex::new(Vec::new());
+    let first_err: Mutex<Option<BayouError>> = Mutex::new(None);
+
+    let worker_count = thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 16))
+        .unwrap_or(4);
+
+    thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| {
+                let mut copy_buf = vec![0u8; 64 * 1024];
+                let mut local_fixups = Vec::new();
+
+                loop {
+                    let job = {
+                        let mut st = state.lock().unwrap();
+                        loop {
+                            if st.failed {
+                                break None;
+                            }
+                            if let Some(j) = st.queue.pop_front() {
+                                st.active_workers += 1;
+                                break Some(j);
+                            }
+                            if st.active_workers == 0 {
+                                break None;
+                            }
+                            st = cvar.wait(st).unwrap();
+                        }
+                    };
+                    let Some(job) = job else {
+                        break;
+                    };
+
+                    let res = (|| -> io::Result<Vec<CopyJob>> {
+                        let mut sub_jobs = Vec::new();
+                        for entry in fs::read_dir(&job.src_dir)? {
+                            let entry = entry?;
+                            let name = entry.file_name();
+                            let rel = if job.rel_dir.as_os_str().is_empty() {
+                                PathBuf::from(&name)
+                            } else {
+                                job.rel_dir.join(&name)
+                            };
+
+                            if rel == Path::new(".git")
+                                || rel == Path::new(".metadata_never_index")
+                                || rel == Path::new(".bayou-base-index")
+                                || excludes.iter().any(|ex| ex == &rel)
+                            {
+                                continue;
+                            }
+
+                            let src_path = entry.path();
+                            let dst_path = job.dst_dir.join(&name);
+                            let meta = fs::symlink_metadata(&src_path)?;
+                            let ft = meta.file_type();
+                            let atime = libc::timespec {
+                                tv_sec: meta.atime(),
+                                tv_nsec: meta.atime_nsec(),
+                            };
+                            let mtime = libc::timespec {
+                                tv_sec: meta.mtime(),
+                                tv_nsec: meta.mtime_nsec(),
+                            };
+
+                            if ft.is_dir() {
+                                // Create writable during copy so read-only source dirs can be populated;
+                                // final permissions and mtime are applied bottom-up after all copies finish.
+                                match fs::DirBuilder::new().mode(0o700).create(&dst_path) {
+                                    Ok(()) => {}
+                                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                                    Err(e) => return Err(e),
+                                }
+                                local_fixups.push(DirFixup {
+                                    dst_dir: dst_path.clone(),
+                                    mode: meta.mode() & 0o7777,
+                                    atime,
+                                    mtime,
+                                });
+                                sub_jobs.push(CopyJob {
+                                    src_dir: src_path,
+                                    dst_dir: dst_path,
+                                    rel_dir: rel,
+                                });
+                            } else if ft.is_file() {
+                                copy_regular_file_preserving(
+                                    &src_path,
+                                    &dst_path,
+                                    meta.mode() & 0o7777,
+                                    atime,
+                                    mtime,
+                                    &mut copy_buf,
+                                )?;
+                            } else if ft.is_symlink() {
+                                let target = fs::read_link(&src_path)?;
+                                symlink(&target, &dst_path)?;
+                                set_path_times_nofollow(&dst_path, atime, mtime)?;
+                            }
+                        }
+                        Ok(sub_jobs)
+                    })();
+
+                    match res {
+                        Ok(sub_jobs) => {
+                            let mut st = state.lock().unwrap();
+                            for sub in sub_jobs {
+                                st.queue.push_back(sub);
+                            }
+                            st.active_workers -= 1;
+                            cvar.notify_all();
+                        }
+                        Err(err) => {
+                            let mut ferr = first_err.lock().unwrap();
+                            if ferr.is_none() {
+                                *ferr = Some(err.into());
+                            }
+                            let mut st = state.lock().unwrap();
+                            st.failed = true;
+                            st.active_workers -= 1;
+                            cvar.notify_all();
+                            break;
+                        }
+                    }
+                }
+
+                if !local_fixups.is_empty() {
+                    dir_fixups.lock().unwrap().extend(local_fixups);
+                }
+            });
         }
+    });
 
-        let src_path = entry.path();
-        let dst_path = dst_dir.join(&name);
-        let has_nested_exclude = excludes.iter().any(|ex| ex.starts_with(&rel) && ex != &rel);
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
 
-        if has_nested_exclude && entry.file_type()?.is_dir() {
-            fs::create_dir_all(&dst_path)?;
-            copy_tree_filtered(&src_path, &dst_path, &rel, excludes)?;
-        } else {
-            run(Command::new(CP)
-                .args(["-pR", "--"])
-                .arg(&src_path)
-                .arg(&dst_path))?;
+    // Apply directory modes and timestamps deepest-first so populating child entries never fails
+    // on read-only source directories and parent directory mtimes stay exact.
+    let mut fixups = dir_fixups.into_inner().unwrap();
+    fixups.sort_by(|a, b| {
+        b.dst_dir
+            .as_os_str()
+            .len()
+            .cmp(&a.dst_dir.as_os_str().len())
+    });
+    for fix in fixups {
+        set_path_times_nofollow(&fix.dst_dir, fix.atime, fix.mtime)?;
+        let c_path = CString::new(fix.dst_dir.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "NUL byte in path"))?;
+        // SAFETY: Valid NUL-terminated directory path.
+        if unsafe { libc::chmod(c_path.as_ptr(), fix.mode as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error().into());
         }
+    }
+
+    Ok(())
+}
+
+fn copy_regular_file_preserving(
+    src: &Path,
+    dst: &Path,
+    mode: u32,
+    atime: libc::timespec,
+    mtime: libc::timespec,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let mut src_file = fs::File::open(src)?;
+    let mut dst_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dst)?;
+
+    loop {
+        let n = src_file.read(buf)?;
+        if n == 0 {
+            break;
+        }
+        dst_file.write_all(&buf[..n])?;
+    }
+
+    let raw_fd = dst_file.as_raw_fd();
+    // SAFETY: `raw_fd` is an open file descriptor owned by `dst_file`.
+    if unsafe { libc::fchmod(raw_fd, mode as libc::mode_t) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let times = [atime, mtime];
+    // SAFETY: `raw_fd` is open and `times` points to two initialized `timespec` structs.
+    if unsafe { libc::futimens(raw_fd, times.as_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn set_path_times_nofollow(
+    path: &Path,
+    atime: libc::timespec,
+    mtime: libc::timespec,
+) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "NUL byte in path"))?;
+    let times = [atime, mtime];
+    // SAFETY: Valid NUL-terminated path and two-element `timespec` array.
+    if unsafe {
+        libc::utimensat(
+            libc::AT_FDCWD,
+            c_path.as_ptr(),
+            times.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -711,6 +1403,8 @@ mod tests {
                 "--plist",
                 "attach",
                 "--nobrowse",
+                "--mountOptions",
+                "noatime",
                 "--mountPoint",
                 "/tmp/mnt/slot-0",
                 "--shadow",
@@ -834,6 +1528,106 @@ mod tests {
         assert!(
             res.is_err(),
             "inaccessible mount path must return Err, not Ok(NotMounted)"
+        );
+    }
+
+    #[test]
+    fn native_os_version_volume_modtime_and_backup_exclusion_work() {
+        let ver = read_macos_product_version().expect("sysctl kern.osproductversion");
+        assert!(
+            matches!(parse_macos_major_version(&ver), Some(16..)),
+            "unexpected macOS version: {ver:?}"
+        );
+
+        let dir = TempDir::new().unwrap();
+        let (sec, nsec) = read_volume_modtime(dir.path()).expect("getattrlist volume_modtime");
+        assert!(sec > 1_700_000_000, "unexpected volume modtime sec={sec}");
+        assert!(
+            (0..1_000_000_000).contains(&nsec),
+            "unexpected volume modtime nsec={nsec}"
+        );
+
+        let backend = AsifShadowBackend::new();
+        backend.exclude_from_backups(dir.path());
+        let out = Command::new("/usr/bin/tmutil")
+            .arg("isexcluded")
+            .arg(dir.path())
+            .output()
+            .expect("run tmutil isexcluded");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("[Excluded]"),
+            "expected [Excluded] from tmutil, got: {text:?}"
+        );
+    }
+
+    #[test]
+    fn seed_directory_preserves_modes_symlinks_readonly_and_mtimes() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+
+        fs::write(src.path().join("exec.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(
+            src.path().join("exec.sh"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+
+        fs::write(src.path().join("readonly.txt"), "immutable\n").unwrap();
+        fs::set_permissions(
+            src.path().join("readonly.txt"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o444),
+        )
+        .unwrap();
+
+        let ro_dir = src.path().join("locked_dir");
+        fs::create_dir(&ro_dir).unwrap();
+        fs::write(ro_dir.join("inner.txt"), "nested\n").unwrap();
+        fs::set_permissions(&ro_dir, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+
+        symlink("exec.sh", src.path().join("link_ok")).unwrap();
+        symlink("nonexistent_target", src.path().join("link_dangling")).unwrap();
+        fs::write(src.path().join(".bayou-base-index"), "skip-me").unwrap();
+
+        let backend = AsifShadowBackend::new();
+        let seed_res = backend.seed_directory(src.path(), dst.path(), &[]);
+
+        // Restore writable perms before assertions so TempDir cleanup always succeeds.
+        let _ = fs::set_permissions(&ro_dir, std::os::unix::fs::PermissionsExt::from_mode(0o755));
+        let _ = fs::set_permissions(
+            dst.path().join("locked_dir"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        );
+        let _ = fs::set_permissions(
+            src.path().join("readonly.txt"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        );
+        let _ = fs::set_permissions(
+            dst.path().join("readonly.txt"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        );
+
+        seed_res.unwrap();
+        assert!(!dst.path().join(".bayou-base-index").exists());
+        assert_eq!(
+            fs::metadata(dst.path().join("exec.sh")).unwrap().mode() & 0o777,
+            0o755
+        );
+        let src_exec = fs::metadata(src.path().join("exec.sh")).unwrap();
+        let dst_exec = fs::metadata(dst.path().join("exec.sh")).unwrap();
+        assert_eq!(src_exec.mtime(), dst_exec.mtime());
+        assert_eq!(src_exec.mtime_nsec(), dst_exec.mtime_nsec());
+        assert_eq!(
+            fs::read_to_string(dst.path().join("locked_dir/inner.txt")).unwrap(),
+            "nested\n"
+        );
+        assert_eq!(
+            fs::read_link(dst.path().join("link_ok")).unwrap(),
+            Path::new("exec.sh")
+        );
+        assert_eq!(
+            fs::read_link(dst.path().join("link_dangling")).unwrap(),
+            Path::new("nonexistent_target")
         );
     }
 }

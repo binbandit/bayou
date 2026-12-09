@@ -620,3 +620,94 @@ test -z "${{BAYOU_EXPORTED_VARS:-}}"
         serde_json::from_str(&h.bayou_ok(&h.host_repo, &["--json", "repos"])).unwrap();
     assert_eq!(repos_after.as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn real_macos_asif_volume_modtime_backdated_edit_kite_refs_and_dirty_base() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::MetadataExt;
+
+    let h = E2eHarness::new();
+    h.bayou_ok(&h.host_repo, &["init"]);
+
+    // 1. Clean untouched workspace uses O(1) volume_modtime fast path in `ls` and `burn`.
+    let ws_clean = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "untouched"]));
+    let ls_json: Value =
+        serde_json::from_str(&h.bayou_ok(&h.host_repo, &["--json", "ls"])).unwrap();
+    assert_eq!(ls_json[0]["git_status"]["dirty_files"], 0);
+    assert_eq!(ls_json[0]["git_status"]["untracked_files"], 0);
+    h.bayou_ok(&h.host_repo, &["burn", "untouched"]);
+    assert!(!ws_clean.exists());
+
+    // 2. Same-size backdated overwrite on a real ASIF workspace MUST still be caught by `bayou burn`!
+    let ws_edit = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "backdated"]));
+    let target = ws_edit.join("packages/billing/index.ts");
+    let orig_meta = fs::metadata(&target).unwrap();
+    let orig_len = orig_meta.len();
+    let replacement = "export const version = 9;\n";
+    assert_eq!(replacement.len() as u64, orig_len);
+    fs::write(&target, replacement).unwrap();
+    // Restore exact original atime & mtime to try to fool mtime+size checks!
+    let c_target = CString::new(target.as_os_str().as_bytes()).unwrap();
+    let times = [
+        libc::timespec {
+            tv_sec: orig_meta.atime(),
+            tv_nsec: orig_meta.atime_nsec(),
+        },
+        libc::timespec {
+            tv_sec: orig_meta.mtime(),
+            tv_nsec: orig_meta.mtime_nsec(),
+        },
+    ];
+    // SAFETY: Valid NUL-terminated path and initialized timespec array.
+    assert_eq!(
+        unsafe { libc::utimensat(libc::AT_FDCWD, c_target.as_ptr(), times.as_ptr(), 0) },
+        0
+    );
+    let refused_backdated = h.bayou(&h.host_repo, &["--json", "burn", "backdated"]);
+    assert_eq!(
+        refused_backdated.status.code(),
+        Some(3),
+        "backdated same-size edit MUST block burn"
+    );
+    h.bayou_ok(&h.host_repo, &["burn", "backdated", "--force"]);
+
+    // 3. Kite `refs/kite/*` undo refs after committing & pushing MUST allow clean `bayou burn`!
+    let ws_kite = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "feat/kite-clean"]));
+    fs::write(
+        ws_kite.join("packages/billing/index.ts"),
+        "export const version = 42;\n",
+    )
+    .unwrap();
+    git(&ws_kite, &["add", "."]);
+    git(&ws_kite, &["commit", "-q", "-m", "[kite] save"]);
+    let save_sha = git(&ws_kite, &["rev-parse", "HEAD"]);
+    git(&ws_kite, &["update-ref", "refs/kite/pre_land", &save_sha]);
+    git(&ws_kite, &["update-ref", "refs/kite/land_state", &save_sha]);
+    git(
+        &ws_kite,
+        &["update-ref", "refs/kite/keepalive/1796640000", &save_sha],
+    );
+    git(
+        &ws_kite,
+        &["commit", "--amend", "-q", "-m", "feat: kite shipped"],
+    );
+    git(&ws_kite, &["push", "-q", "-u", "origin", "feat/kite-clean"]);
+    h.bayou_ok(&h.host_repo, &["burn", "feat/kite-clean"]);
+    assert!(!ws_kite.exists());
+
+    // 4. Pre-existing untracked non-ignored file in host repo during `init` must prevent false
+    // clean burn on untouched workspaces!
+    h.bayou_ok(&h.host_repo, &["repos", "remove", "monorepo"]);
+    fs::write(h.host_repo.join("untracked_note.txt"), "do not ignore\n").unwrap();
+    h.bayou_ok(&h.host_repo, &["init"]);
+    let ws_dirty_base = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "dirty-base"]));
+    let refused_dirty_base = h.bayou(&h.host_repo, &["--json", "burn", "dirty-base"]);
+    assert_eq!(
+        refused_dirty_base.status.code(),
+        Some(3),
+        "untouched workspace from base containing untracked non-ignored file must refuse burn"
+    );
+    assert!(ws_dirty_base.exists());
+    h.bayou_ok(&h.host_repo, &["burn", "dirty-base", "--force"]);
+}
