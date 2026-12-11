@@ -4,6 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::backend::{AttachSpec, ExpectedBacking};
+
 pub const STATE_VERSION: u32 = 1;
 pub const DEFAULT_IMAGE_SIZE: &str = "100g";
 pub const DEFAULT_MAX_SYNC_DEPTH: usize = 4;
@@ -137,6 +139,20 @@ impl WorkspaceRecord {
     pub fn key(&self) -> String {
         workspace_key(&self.repo, &self.id)
     }
+
+    pub fn backing(&self) -> ExpectedBacking {
+        ExpectedBacking::workspace(self.base_image.clone(), self.shadow_path.clone())
+    }
+
+    pub fn attach_spec(&self) -> AttachSpec {
+        AttachSpec {
+            base_image: self.base_image.clone(),
+            readonly_shadows: self.readonly_shadows.clone(),
+            writable_shadow: Some(self.shadow_path.clone()),
+            mount_point: self.mount_point.clone(),
+            read_only: false,
+        }
+    }
 }
 
 pub fn workspace_key(repo: &str, id: &str) -> String {
@@ -242,22 +258,45 @@ pub struct WorkspaceGitStatus {
 }
 
 impl WorkspaceGitStatus {
+    pub fn clean(head_sha: String, current_branch: Option<String>) -> Self {
+        Self {
+            head_sha,
+            current_branch,
+            dirty_files: 0,
+            untracked_files: 0,
+            commits_ahead_of_base: 0,
+            commits_outside_head: 0,
+            stash_count: 0,
+            local_tags: 0,
+            initialized_submodules: 0,
+            in_progress_git_op: false,
+            linked_worktrees: 0,
+        }
+    }
+
     pub fn has_working_tree_changes(&self) -> bool {
         self.dirty_files > 0 || self.untracked_files > 0
     }
 
-    /// True if saving only HEAD (`burn --save <branch>`) would still lose work.
-    pub fn has_work_outside_head(&self) -> bool {
+    fn has_common_unsaved(&self) -> bool {
         self.has_working_tree_changes()
             || self.stash_count > 0
-            || self.commits_outside_head > 0
             || self.local_tags > 0
             || self.initialized_submodules > 0
             || self.in_progress_git_op
             || self.linked_worktrees > 0
     }
 
-    pub fn work_outside_head_reason(&self) -> Option<String> {
+    /// True if saving only HEAD (`burn --save <branch>`) would still lose work.
+    pub fn has_work_outside_head(&self) -> bool {
+        self.has_common_unsaved() || self.commits_outside_head > 0
+    }
+
+    pub fn has_unsaved_work(&self) -> bool {
+        self.has_common_unsaved() || self.commits_ahead_of_base > 0
+    }
+
+    fn format_reasons(&self, outside_head_only: bool) -> Option<String> {
         let mut parts = Vec::new();
         if self.dirty_files > 0 {
             parts.push(format!("{} modified", self.dirty_files));
@@ -265,10 +304,13 @@ impl WorkspaceGitStatus {
         if self.untracked_files > 0 {
             parts.push(format!("{} untracked", self.untracked_files));
         }
+        if !outside_head_only && self.commits_ahead_of_base > 0 {
+            parts.push(format!("{} unpushed commit(s)", self.commits_ahead_of_base));
+        }
         if self.stash_count > 0 {
             parts.push(format!("{} stash(es)", self.stash_count));
         }
-        if self.commits_outside_head > 0 {
+        if outside_head_only && self.commits_outside_head > 0 {
             parts.push(format!(
                 "{} commit(s) on other refs outside HEAD",
                 self.commits_outside_head
@@ -292,81 +334,32 @@ impl WorkspaceGitStatus {
         (!parts.is_empty()).then(|| parts.join(", "))
     }
 
-    pub fn has_unsaved_work(&self) -> bool {
-        self.has_working_tree_changes()
-            || self.commits_ahead_of_base > 0
-            || self.stash_count > 0
-            || self.local_tags > 0
-            || self.initialized_submodules > 0
-            || self.in_progress_git_op
-            || self.linked_worktrees > 0
+    pub fn work_outside_head_reason(&self) -> Option<String> {
+        self.format_reasons(true)
     }
 
     pub fn unsaved_reason(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if self.dirty_files > 0 {
-            parts.push(format!("{} modified", self.dirty_files));
-        }
-        if self.untracked_files > 0 {
-            parts.push(format!("{} untracked", self.untracked_files));
-        }
-        if self.commits_ahead_of_base > 0 {
-            parts.push(format!("{} unpushed commit(s)", self.commits_ahead_of_base));
-        }
-        if self.stash_count > 0 {
-            parts.push(format!("{} stash(es)", self.stash_count));
-        }
-        if self.local_tags > 0 {
-            parts.push(format!("{} local tag(s)", self.local_tags));
-        }
-        if self.initialized_submodules > 0 {
-            parts.push(format!(
-                "{} initialized submodule(s)",
-                self.initialized_submodules
-            ));
-        }
-        if self.in_progress_git_op {
-            parts.push("in-progress git operation".to_string());
-        }
-        if self.linked_worktrees > 0 {
-            parts.push(format!("{} linked git worktree(s)", self.linked_worktrees));
-        }
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join(", "))
-        }
+        self.format_reasons(false)
     }
 
     pub fn actionable_hint(&self, ws_key: &str) -> String {
-        if self.in_progress_git_op {
-            format!(
-                "finish or abort the in-progress git rebase/merge first, or pass `bayou burn {ws_key} --force` to discard"
-            )
+        let prefix = if self.in_progress_git_op {
+            "finish or abort the in-progress git rebase/merge first"
         } else if self.linked_worktrees > 0 {
-            format!(
-                "remove linked git worktree(s) first, or pass `bayou burn {ws_key} --force` to discard"
-            )
+            "remove linked git worktree(s) first"
         } else if self.has_working_tree_changes() {
-            format!(
-                "commit or stash your edits first, or pass `bayou burn {ws_key} --force` to discard"
-            )
+            "commit or stash your edits first"
         } else if self.stash_count > 0 {
-            format!(
-                "apply or drop your stash(es) first, or pass `bayou burn {ws_key} --force` to discard"
-            )
+            "apply or drop your stash(es) first"
         } else if self.initialized_submodules > 0 {
-            format!(
-                "push or clean initialized submodule(s) first, or pass `bayou burn {ws_key} --force` to discard"
-            )
+            "push or clean initialized submodule(s) first"
         } else if self.local_tags > 0 && self.commits_ahead_of_base == 0 {
-            format!(
-                "push and delete local tag(s) first, or pass `bayou burn {ws_key} --force` to discard"
-            )
+            "push and delete local tag(s) first"
         } else {
-            format!(
+            return format!(
                 "run `bayou push {ws_key}` to push, `bayou burn {ws_key} --save <branch>` to keep locally, or `--force` to discard"
-            )
-        }
+            );
+        };
+        format!("{prefix}, or pass `bayou burn {ws_key} --force` to discard")
     }
 }

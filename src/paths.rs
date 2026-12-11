@@ -1,4 +1,8 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{BayouError, Result};
 
@@ -12,17 +16,9 @@ pub struct BayouPaths {
 impl BayouPaths {
     /// Resolve paths from environment (`BAYOU_HOME`, `BAYOU_CONFIG`) or platform defaults.
     pub fn resolve() -> Result<Self> {
-        let root = match std::env::var_os("BAYOU_HOME") {
-            Some(v) if !v.is_empty() => PathBuf::from(v),
-            _ => default_root_dir()?,
-        };
-        let global_config_path = match std::env::var_os("BAYOU_CONFIG") {
-            Some(v) if !v.is_empty() => PathBuf::from(v),
-            _ => default_config_path()?,
-        };
         Ok(Self {
-            root,
-            global_config_path,
+            root: env_path("BAYOU_HOME", default_root_dir)?,
+            global_config_path: env_path("BAYOU_CONFIG", default_config_path)?,
         })
     }
 
@@ -34,12 +30,16 @@ impl BayouPaths {
     }
 
     pub fn ensure_root_dirs(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.root)?;
-        std::fs::create_dir_all(self.locks_root())?;
-        std::fs::create_dir_all(self.bases_root())?;
-        std::fs::create_dir_all(self.shadows_root())?;
-        std::fs::create_dir_all(self.checkpoints_root())?;
-        std::fs::create_dir_all(self.mounts_root())?;
+        for dir in [
+            self.root.clone(),
+            self.locks_root(),
+            self.bases_root(),
+            self.shadows_root(),
+            self.checkpoints_root(),
+            self.mounts_root(),
+        ] {
+            fs::create_dir_all(dir)?;
+        }
         Ok(())
     }
 
@@ -130,12 +130,52 @@ impl BayouPaths {
     }
 
     pub fn ensure_repo_dirs(&self, repo: &str) -> Result<()> {
-        std::fs::create_dir_all(self.locks_root())?;
-        std::fs::create_dir_all(self.repo_bases_dir(repo))?;
-        std::fs::create_dir_all(self.repo_shadows_dir(repo))?;
-        std::fs::create_dir_all(self.repo_checkpoints_dir(repo))?;
-        std::fs::create_dir_all(self.repo_mounts_dir(repo))?;
+        for dir in [
+            self.locks_root(),
+            self.repo_bases_dir(repo),
+            self.repo_shadows_dir(repo),
+            self.repo_checkpoints_dir(repo),
+            self.repo_mounts_dir(repo),
+        ] {
+            fs::create_dir_all(dir)?;
+        }
         Ok(())
+    }
+}
+
+/// Private `0o700` temporary directory under a chosen parent; recursively removed on drop.
+pub struct PrivateTempDir(PathBuf);
+
+impl PrivateTempDir {
+    pub fn new(parent: &Path, label: &str) -> Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        fs::create_dir_all(parent)?;
+        loop {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".bayou-{label}-{}-{id}", std::process::id()));
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn env_path(var: &str, default: fn() -> Result<PathBuf>) -> Result<PathBuf> {
+    match std::env::var_os(var) {
+        Some(v) if !v.is_empty() => Ok(PathBuf::from(v)),
+        _ => default(),
     }
 }
 

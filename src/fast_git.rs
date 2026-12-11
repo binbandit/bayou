@@ -64,40 +64,30 @@ pub struct ParsedIndex<'a> {
     pub root_tree: Option<(usize, String)>,
 }
 
+/// Return true if an index entry uses a special flag or gitlink mode that requires falling back
+/// from fast stat-stamping to standard `git`.
+pub fn has_special_index_flags(e: &IndexEntry<'_>) -> bool {
+    e.stage != 0 || e.mode == 0o160000 || e.assume_unchanged || e.skip_worktree || e.intent_to_add
+}
+
 /// Pure-Rust implementation of `git check-ref-format --branch <name>` (validating `refs/heads/<name>`).
 pub fn is_valid_branch_name_fast(name: &str) -> bool {
     if name.is_empty()
-        || name == "@"
-        || name == "HEAD"
-        || name.starts_with('-')
-        || name.starts_with('/')
-        || name.ends_with('/')
-        || name.ends_with('.')
-        || name.contains("..")
-        || name.contains("//")
-        || name.contains("@{")
+        || matches!(name, "@" | "HEAD")
+        || name.starts_with(['-', '/'])
+        || name.ends_with(['/', '.'])
+        || ["..", "//", "@{"].iter().any(|bad| name.contains(bad))
+        || name.bytes().any(|b| {
+            b < 0x20
+                || b == 0x7f
+                || matches!(b, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
     {
         return false;
     }
-    for byte in name.bytes() {
-        if byte < 0x20
-            || byte == 0x7f
-            || matches!(byte, b' ' | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
-        {
-            return false;
-        }
-    }
-    for component in name.split('/') {
-        if component.is_empty()
-            || component.starts_with('.')
-            || component.ends_with(".lock")
-            || component == "."
-            || component == ".."
-        {
-            return false;
-        }
-    }
-    true
+    name.split('/').all(|c| {
+        !c.is_empty() && !c.starts_with('.') && !c.ends_with(".lock") && !matches!(c, "." | "..")
+    })
 }
 
 /// Parse Git's binary index file (versions 2, 3, and 4; SHA-1 and SHA-256).
@@ -265,13 +255,35 @@ fn parse_cache_tree_root(data: &[u8], hash_len: usize) -> Option<(usize, String)
 }
 
 fn read_be_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
-    Some(u32::from_be_bytes(slice))
+    Some(u32::from_be_bytes(
+        bytes.get(offset..offset + 4)?.try_into().ok()?,
+    ))
 }
 
 fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
-    let slice: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
-    Some(u16::from_be_bytes(slice))
+    Some(u16::from_be_bytes(
+        bytes.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn ne_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_ne_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+#[cfg(target_os = "macos")]
+fn ne_i32(b: &[u8], o: usize) -> i32 {
+    i32::from_ne_bytes(b[o..o + 4].try_into().unwrap())
+}
+
+#[cfg(target_os = "macos")]
+fn ne_u64(b: &[u8], o: usize) -> u64 {
+    u64::from_ne_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+#[cfg(target_os = "macos")]
+fn ne_i64(b: &[u8], o: usize) -> i64 {
+    i64::from_ne_bytes(b[o..o + 8].try_into().unwrap())
 }
 
 fn read_git_varint(bytes: &[u8], pos: &mut usize, limit: usize) -> Option<usize> {
@@ -306,13 +318,9 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(target_os = "macos")]
 fn compute_hash(data: &[u8], hash_len: usize) -> Option<Vec<u8>> {
     #[repr(C)]
-    struct CcSha1Ctx {
-        opaque: [u8; 96],
-    }
+    struct CcSha1Ctx([u8; 96]);
     #[repr(C)]
-    struct CcSha256Ctx {
-        opaque: [u8; 104],
-    }
+    struct CcSha256Ctx([u8; 104]);
 
     unsafe extern "C" {
         fn CC_SHA1_Init(c: *mut CcSha1Ctx) -> libc::c_int;
@@ -328,33 +336,36 @@ fn compute_hash(data: &[u8], hash_len: usize) -> Option<Vec<u8>> {
     }
 
     const CHUNK: usize = 1 << 30; // 1 GiB safe chunks for CC_LONG (u32)
+    macro_rules! cc_digest {
+        ($ctx:expr, $len:expr, $init:ident, $update:ident, $final:ident) => {{
+            let mut ctx = $ctx;
+            let mut out = vec![0u8; $len];
+            // SAFETY: Valid initialized CommonCrypto context and output buffer.
+            unsafe {
+                $init(&mut ctx);
+                for chunk in data.chunks(CHUNK) {
+                    $update(&mut ctx, chunk.as_ptr().cast(), chunk.len() as u32);
+                }
+                $final(out.as_mut_ptr(), &mut ctx);
+            }
+            Some(out)
+        }};
+    }
     match hash_len {
-        20 => {
-            let mut ctx = CcSha1Ctx { opaque: [0u8; 96] };
-            let mut out = vec![0u8; 20];
-            // SAFETY: Valid initialized CommonCrypto SHA-1 context and output buffer.
-            unsafe {
-                CC_SHA1_Init(&mut ctx);
-                for chunk in data.chunks(CHUNK) {
-                    CC_SHA1_Update(&mut ctx, chunk.as_ptr().cast(), chunk.len() as u32);
-                }
-                CC_SHA1_Final(out.as_mut_ptr(), &mut ctx);
-            }
-            Some(out)
-        }
-        32 => {
-            let mut ctx = CcSha256Ctx { opaque: [0u8; 104] };
-            let mut out = vec![0u8; 32];
-            // SAFETY: Valid initialized CommonCrypto SHA-256 context and output buffer.
-            unsafe {
-                CC_SHA256_Init(&mut ctx);
-                for chunk in data.chunks(CHUNK) {
-                    CC_SHA256_Update(&mut ctx, chunk.as_ptr().cast(), chunk.len() as u32);
-                }
-                CC_SHA256_Final(out.as_mut_ptr(), &mut ctx);
-            }
-            Some(out)
-        }
+        20 => cc_digest!(
+            CcSha1Ctx([0; 96]),
+            20,
+            CC_SHA1_Init,
+            CC_SHA1_Update,
+            CC_SHA1_Final
+        ),
+        32 => cc_digest!(
+            CcSha256Ctx([0; 104]),
+            32,
+            CC_SHA256_Init,
+            CC_SHA256_Update,
+            CC_SHA256_Final
+        ),
         _ => None,
     }
 }
@@ -407,6 +418,18 @@ enum ObjType {
 }
 
 #[cfg(target_os = "macos")]
+#[repr(C)]
+pub(crate) struct AttrList {
+    pub bitmapcount: u16,
+    pub reserved: u16,
+    pub commonattr: u32,
+    pub volattr: u32,
+    pub dirattr: u32,
+    pub fileattr: u32,
+    pub forkattr: u32,
+}
+
+#[cfg(target_os = "macos")]
 fn for_each_dir_entry(
     dir_path: &Path,
     buf: &mut [u8],
@@ -429,17 +452,6 @@ fn for_each_dir_entry(
     const VREG: u32 = 1;
     const VDIR: u32 = 2;
     const VLNK: u32 = 5;
-
-    #[repr(C)]
-    struct AttrList {
-        bitmapcount: u16,
-        reserved: u16,
-        commonattr: u32,
-        volattr: u32,
-        dirattr: u32,
-        fileattr: u32,
-        forkattr: u32,
-    }
 
     unsafe extern "C" {
         fn getattrlistbulk(
@@ -517,53 +529,51 @@ fn for_each_dir_entry(
             if offset + 4 > buf.len() {
                 break;
             }
-            let entry_len =
-                u32::from_ne_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+            let entry_len = ne_u32(buf, offset) as usize;
             if entry_len < 24 || offset + entry_len > buf.len() {
                 break;
             }
             let entry = &buf[offset..offset + entry_len];
             offset += entry_len;
 
-            let mut cur = 4usize;
-            let ret_common = u32::from_ne_bytes(entry[cur..cur + 4].try_into().unwrap());
-            let ret_file = u32::from_ne_bytes(entry[cur + 12..cur + 16].try_into().unwrap());
-            cur += 20; // attribute_set_t = 5 x u32
+            let ret_common = ne_u32(entry, 4);
+            let ret_file = ne_u32(entry, 16);
+            let mut cur = 24usize; // 4-byte len + 20-byte attribute_set_t
 
-            let mut name: &[u8] = b"";
-            let mut dev = 0u64;
-            let mut obj_type = ObjType::Other;
-            let mut mtime_s = 0i64;
-            let mut mtime_ns = 0i64;
-            let mut ctime_s = 0i64;
-            let mut ctime_ns = 0i64;
-            let mut uid = 0u32;
-            let mut gid = 0u32;
-            let mut mode_bits = 0u32;
-            let mut ino = 0u64;
-            let mut size = 0u64;
+            let mut stat = DirEntryStat {
+                name: b"",
+                obj_type: ObjType::Other,
+                dev: 0,
+                ino: 0,
+                mtime_s: 0,
+                mtime_ns: 0,
+                ctime_s: 0,
+                ctime_ns: 0,
+                uid: 0,
+                gid: 0,
+                mode_bits: 0,
+                size: 0,
+            };
 
             if (ret_common & ATTR_CMN_NAME) != 0 && cur + 8 <= entry.len() {
-                let data_off = i32::from_ne_bytes(entry[cur..cur + 4].try_into().unwrap());
-                let data_len =
-                    u32::from_ne_bytes(entry[cur + 4..cur + 8].try_into().unwrap()) as usize;
-                let name_start = (cur as isize + data_off as isize) as usize;
-                if data_off >= 0 && name_start + data_len <= entry.len() {
-                    let raw = &entry[name_start..name_start + data_len];
-                    name = match raw.iter().position(|&b| b == 0) {
-                        Some(nul) => &raw[..nul],
-                        None => raw,
-                    };
+                let data_off = ne_i32(entry, cur);
+                let data_len = ne_u32(entry, cur + 4) as usize;
+                let start = (cur as isize + data_off as isize) as usize;
+                if data_off >= 0 && start + data_len <= entry.len() {
+                    let raw = &entry[start..start + data_len];
+                    stat.name = raw
+                        .iter()
+                        .position(|&b| b == 0)
+                        .map_or(raw, |nul| &raw[..nul]);
                 }
                 cur += 8;
             }
             if (ret_common & ATTR_CMN_DEVID) != 0 && cur + 4 <= entry.len() {
-                dev = i32::from_ne_bytes(entry[cur..cur + 4].try_into().unwrap()) as u64;
+                stat.dev = ne_i32(entry, cur) as u64;
                 cur += 4;
             }
             if (ret_common & ATTR_CMN_OBJTYPE) != 0 && cur + 4 <= entry.len() {
-                let raw_t = u32::from_ne_bytes(entry[cur..cur + 4].try_into().unwrap());
-                obj_type = match raw_t {
+                stat.obj_type = match ne_u32(entry, cur) {
                     VREG => ObjType::Reg,
                     VDIR => ObjType::Dir,
                     VLNK => ObjType::Link,
@@ -572,57 +582,43 @@ fn for_each_dir_entry(
                 cur += 4;
             }
             if (ret_common & ATTR_CMN_MODTIME) != 0 && cur + 16 <= entry.len() {
-                mtime_s = i64::from_ne_bytes(entry[cur..cur + 8].try_into().unwrap());
-                mtime_ns = i64::from_ne_bytes(entry[cur + 8..cur + 16].try_into().unwrap());
+                stat.mtime_s = ne_i64(entry, cur);
+                stat.mtime_ns = ne_i64(entry, cur + 8);
                 cur += 16;
             }
             if (ret_common & ATTR_CMN_CHGTIME) != 0 && cur + 16 <= entry.len() {
-                ctime_s = i64::from_ne_bytes(entry[cur..cur + 8].try_into().unwrap());
-                ctime_ns = i64::from_ne_bytes(entry[cur + 8..cur + 16].try_into().unwrap());
+                stat.ctime_s = ne_i64(entry, cur);
+                stat.ctime_ns = ne_i64(entry, cur + 8);
                 cur += 16;
             }
             if (ret_common & ATTR_CMN_OWNERID) != 0 && cur + 4 <= entry.len() {
-                uid = u32::from_ne_bytes(entry[cur..cur + 4].try_into().unwrap());
+                stat.uid = ne_u32(entry, cur);
                 cur += 4;
             }
             if (ret_common & ATTR_CMN_GRPID) != 0 && cur + 4 <= entry.len() {
-                gid = u32::from_ne_bytes(entry[cur..cur + 4].try_into().unwrap());
+                stat.gid = ne_u32(entry, cur);
                 cur += 4;
             }
             if (ret_common & ATTR_CMN_ACCESSMASK) != 0 && cur + 4 <= entry.len() {
-                mode_bits = u32::from_ne_bytes(entry[cur..cur + 4].try_into().unwrap());
+                stat.mode_bits = ne_u32(entry, cur);
                 cur += 4;
             }
             if (ret_common & ATTR_CMN_FILEID) != 0 && cur + 8 <= entry.len() {
-                ino = u64::from_ne_bytes(entry[cur..cur + 8].try_into().unwrap());
+                stat.ino = ne_u64(entry, cur);
                 cur += 8;
             }
             if (ret_file & ATTR_FILE_DATALENGTH) != 0 && cur + 8 <= entry.len() {
-                let raw_sz = i64::from_ne_bytes(entry[cur..cur + 8].try_into().unwrap());
-                size = raw_sz.max(0) as u64;
-            } else if obj_type == ObjType::Link && !name.is_empty() {
+                stat.size = ne_i64(entry, cur).max(0) as u64;
+            } else if stat.obj_type == ObjType::Link
+                && !stat.name.is_empty()
+                && let Ok(meta) = fs::symlink_metadata(dir_path.join(OsStr::from_bytes(stat.name)))
+            {
                 // `ATTR_FILE_DATALENGTH` is only populated for regular files; fetch symlink length via lstat.
-                let link_path = dir_path.join(OsStr::from_bytes(name));
-                if let Ok(meta) = fs::symlink_metadata(&link_path) {
-                    size = meta.size();
-                }
+                stat.size = meta.size();
             }
 
-            if !name.is_empty() && name != b"." && name != b".." {
-                f(DirEntryStat {
-                    name,
-                    obj_type,
-                    dev,
-                    ino,
-                    mtime_s,
-                    mtime_ns,
-                    ctime_s,
-                    ctime_ns,
-                    uid,
-                    gid,
-                    mode_bits,
-                    size,
-                });
+            if !stat.name.is_empty() && stat.name != b"." && stat.name != b".." {
+                f(stat);
             }
         }
     }
@@ -768,13 +764,7 @@ pub fn stamp_index_stats(
         if !tree_matches {
             return Ok(false);
         }
-        if parsed.entries.iter().any(|e| {
-            e.stage != 0
-                || e.mode == 0o160000
-                || e.assume_unchanged
-                || e.skip_worktree
-                || e.intent_to_add
-        }) {
+        if parsed.entries.iter().any(has_special_index_flags) {
             return Ok(false);
         }
 
@@ -820,37 +810,35 @@ pub fn stamp_index_stats(
                             let Some(entry) = lookup_sorted_entry(expected_list, d.name) else {
                                 return;
                             };
-                            let type_ok = match entry.mode {
-                                0o100644 => {
-                                    d.obj_type == ObjType::Reg && (d.mode_bits & 0o111) == 0
-                                }
-                                0o100755 => {
-                                    d.obj_type == ObjType::Reg && (d.mode_bits & 0o111) != 0
-                                }
-                                0o120000 => d.obj_type == ObjType::Link,
-                                _ => false,
-                            };
-                            // Verify size and mtime still match the clean host index entry so a
-                            // concurrent edit during seeding falls back to `git checkout`.
-                            let meta_matches_host = (d.size as u32) == entry.size
-                                && (d.mtime_s as u32) == entry.mtime_s
-                                && (d.mtime_ns as u32) == entry.mtime_ns;
-                            if !type_ok || !meta_matches_host {
+                            // Verify type, size, and mtime still match the clean host index entry
+                            // so a concurrent edit during seeding falls back to `git checkout`.
+                            if !mode_matches_stat(entry.mode, &d)
+                                || (d.size as u32) != entry.size
+                                || (d.mtime_s as u32) != entry.mtime_s
+                                || (d.mtime_ns as u32) != entry.mtime_ns
+                            {
                                 failed = true;
                                 return;
                             }
                             seen += 1;
                             let mut stat_buf = [0u8; 40];
-                            stat_buf[0..4].copy_from_slice(&(d.ctime_s as u32).to_be_bytes());
-                            stat_buf[4..8].copy_from_slice(&(d.ctime_ns as u32).to_be_bytes());
-                            stat_buf[8..12].copy_from_slice(&(d.mtime_s as u32).to_be_bytes());
-                            stat_buf[12..16].copy_from_slice(&(d.mtime_ns as u32).to_be_bytes());
-                            stat_buf[16..20].copy_from_slice(&(d.dev as u32).to_be_bytes());
-                            stat_buf[20..24].copy_from_slice(&(d.ino as u32).to_be_bytes());
-                            stat_buf[24..28].copy_from_slice(&entry.mode.to_be_bytes());
-                            stat_buf[28..32].copy_from_slice(&d.uid.to_be_bytes());
-                            stat_buf[32..36].copy_from_slice(&d.gid.to_be_bytes());
-                            stat_buf[36..40].copy_from_slice(&(d.size as u32).to_be_bytes());
+                            let fields = [
+                                d.ctime_s as u32,
+                                d.ctime_ns as u32,
+                                d.mtime_s as u32,
+                                d.mtime_ns as u32,
+                                d.dev as u32,
+                                d.ino as u32,
+                                entry.mode,
+                                d.uid,
+                                d.gid,
+                                d.size as u32,
+                            ];
+                            for (chunk, val) in
+                                stat_buf.as_chunks_mut::<4>().0.iter_mut().zip(fields)
+                            {
+                                *chunk = val.to_be_bytes();
+                            }
                             local_updates.push((entry.stat_offset, stat_buf));
                         });
                         if res.is_err() || failed || seen != expected_list.len() {
@@ -1217,7 +1205,7 @@ pub fn inspect_workspace_fast(
     )?;
 
     let initialized_submodules =
-        count_submodules_fast(mount_point, &git_dir, &gitlink_paths, git_cmd_builder)?;
+        count_initialized_submodules(mount_point, &git_dir, &gitlink_paths, git_cmd_builder)?;
     let in_progress_git_op = has_in_progress_git_operation(&git_dir);
     let linked_worktrees = count_linked_worktrees(&git_dir)?;
 
@@ -1236,25 +1224,27 @@ pub fn inspect_workspace_fast(
     }))
 }
 
+fn mode_matches_stat(mode: u32, d: &DirEntryStat) -> bool {
+    match mode {
+        0o100644 => d.obj_type == ObjType::Reg && (d.mode_bits & 0o111) == 0,
+        0o100755 => d.obj_type == ObjType::Reg && (d.mode_bits & 0o111) != 0,
+        0o120000 => d.obj_type == ObjType::Link,
+        _ => false,
+    }
+}
+
 fn stat_matches_index_entry(
     d: &DirEntryStat,
     entry: &IndexEntry,
     index_mtime: (i64, i64),
     strict: bool,
 ) -> bool {
-    let type_ok = match entry.mode {
-        0o100644 => d.obj_type == ObjType::Reg && (d.mode_bits & 0o111) == 0,
-        0o100755 => d.obj_type == ObjType::Reg && (d.mode_bits & 0o111) != 0,
-        0o120000 => d.obj_type == ObjType::Link,
-        _ => return false,
-    };
-    if !type_ok {
-        return false;
-    }
-    if (d.size as u32) != entry.size || (d.ino as u32) != entry.ino {
-        return false;
-    }
-    if (d.mtime_s as u32) != entry.mtime_s || (d.mtime_ns as u32) != entry.mtime_ns {
+    if !mode_matches_stat(entry.mode, d)
+        || (d.size as u32) != entry.size
+        || (d.ino as u32) != entry.ino
+        || (d.mtime_s as u32) != entry.mtime_s
+        || (d.mtime_ns as u32) != entry.mtime_ns
+    {
         return false;
     }
     if strict {
@@ -1285,61 +1275,64 @@ fn join_rel(dir: &[u8], name: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Verify whether a worktree path matches the expected Git index mode and blob/symlink OID.
+pub fn entry_matches_worktree(
+    mount_point: &Path,
+    path_bytes: &[u8],
+    mode: u32,
+    oid_hex: &str,
+    git_cmd_builder: fn(&Path) -> Command,
+) -> bool {
+    let rel = PathBuf::from(OsString::from_vec(path_bytes.to_vec()));
+    let full = mount_point.join(&rel);
+    let Ok(meta) = fs::symlink_metadata(&full) else {
+        return false;
+    };
+    match mode {
+        0o120000 => {
+            meta.file_type().is_symlink()
+                && fs::read_link(&full).is_ok_and(|target| {
+                    git_cmd_builder(mount_point)
+                        .args(["cat-file", "blob", oid_hex])
+                        .output()
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .is_some_and(|o| target.as_os_str().as_bytes() == o.stdout.as_slice())
+                })
+        }
+        0o100644 | 0o100755 => {
+            let want_exec = mode == 0o100755;
+            let is_exec = (meta.permissions().mode() & 0o111) != 0;
+            meta.file_type().is_file()
+                && want_exec == is_exec
+                && git_cmd_builder(mount_point)
+                    .args(["hash-object", "--path"])
+                    .arg(&rel)
+                    .arg("--")
+                    .arg(&full)
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .is_some_and(|o| {
+                        let s = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
+                        String::from_utf8_lossy(s) == oid_hex
+                    })
+        }
+        _ => false,
+    }
+}
+
 fn verify_dirty_candidates(
     mount_point: &Path,
     candidates: &[DirtyCandidate],
     git_cmd_builder: fn(&Path) -> Command,
 ) -> Result<usize> {
-    let check_one = |cand: &DirtyCandidate| -> bool {
-        let rel = PathBuf::from(OsString::from_vec(cand.path.clone()));
-        let full = mount_point.join(&rel);
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            return true;
-        };
-        let matches = match cand.mode {
-            0o120000 => {
-                if !meta.file_type().is_symlink() {
-                    false
-                } else if let Ok(target) = fs::read_link(&full)
-                    && let Ok(out) = git_cmd_builder(mount_point)
-                        .args(["cat-file", "blob", &cand.oid_hex])
-                        .output()
-                    && out.status.success()
-                {
-                    target.as_os_str().as_bytes() == out.stdout.as_slice()
-                } else {
-                    false
-                }
-            }
-            0o100644 | 0o100755 => {
-                let want_exec = cand.mode == 0o100755;
-                let is_exec = (meta.permissions().mode() & 0o111) != 0;
-                if !meta.file_type().is_file() || want_exec != is_exec {
-                    false
-                } else {
-                    git_cmd_builder(mount_point)
-                        .args(["hash-object", "--path"])
-                        .arg(&rel)
-                        .arg("--")
-                        .arg(&full)
-                        .output()
-                        .ok()
-                        .filter(|o| o.status.success())
-                        .is_some_and(|o| {
-                            let s = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
-                            String::from_utf8_lossy(s) == cand.oid_hex
-                        })
-                }
-            }
-            _ => false,
-        };
-        !matches
+    let is_dirty = |c: &DirtyCandidate| {
+        !entry_matches_worktree(mount_point, &c.path, c.mode, &c.oid_hex, git_cmd_builder)
     };
-
     if candidates.len() <= 4 {
-        return Ok(candidates.iter().filter(|c| check_one(c)).count());
+        return Ok(candidates.iter().filter(|c| is_dirty(c)).count());
     }
-
     let worker_count = std::thread::available_parallelism()
         .map(|n| n.get().clamp(1, 8))
         .unwrap_or(4)
@@ -1355,7 +1348,7 @@ fn verify_dirty_candidates(
                     if i >= candidates.len() {
                         break;
                     }
-                    if check_one(&candidates[i]) {
+                    if is_dirty(&candidates[i]) {
                         local += 1;
                     }
                 }
@@ -1528,6 +1521,20 @@ fn read_head_fast(git_dir: &Path) -> Option<(String, Option<String>)> {
     }
 }
 
+fn for_each_packed_ref(git_dir: &Path, mut f: impl FnMut(&str, &str)) {
+    let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) else {
+        return;
+    };
+    for line in packed.lines() {
+        if !line.starts_with(['#', '^'])
+            && let Some((oid, name)) = line.split_once(' ')
+            && is_hex_oid(oid)
+        {
+            f(name, oid);
+        }
+    }
+}
+
 fn resolve_ref_file(git_dir: &Path, ref_name: &str, depth: usize) -> Option<String> {
     if depth == 0 {
         return None;
@@ -1541,20 +1548,13 @@ fn resolve_ref_file(git_dir: &Path, ref_name: &str, depth: usize) -> Option<Stri
             return resolve_ref_file(git_dir, sym.trim(), depth - 1);
         }
     }
-    if let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) {
-        for line in packed.lines() {
-            if line.starts_with('#') || line.starts_with('^') {
-                continue;
-            }
-            if let Some((oid, name)) = line.split_once(' ')
-                && name == ref_name
-                && is_hex_oid(oid)
-            {
-                return Some(oid.to_string());
-            }
+    let mut found = None;
+    for_each_packed_ref(git_dir, |name, oid| {
+        if name == ref_name {
+            found = Some(oid.to_string());
         }
-    }
-    None
+    });
+    found
 }
 
 fn is_hex_oid(s: &str) -> bool {
@@ -1572,18 +1572,9 @@ fn collect_all_refs(git_dir: &Path) -> (HashMap<String, String>, bool) {
     let mut refs = HashMap::new();
     let mut saw_unparseable_user_ref = false;
     // Packed refs first (loose refs override packed refs).
-    if let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) {
-        for line in packed.lines() {
-            if line.starts_with('#') || line.starts_with('^') {
-                continue;
-            }
-            if let Some((oid, name)) = line.split_once(' ')
-                && is_hex_oid(oid)
-            {
-                refs.insert(name.to_string(), oid.to_string());
-            }
-        }
-    }
+    for_each_packed_ref(git_dir, |name, oid| {
+        refs.insert(name.to_string(), oid.to_string());
+    });
     walk_loose_refs(
         git_dir,
         &git_dir.join("refs"),
@@ -1738,7 +1729,9 @@ pub fn rev_list_count_unpushed(
         .map_err(|error| BayouError::Git(format!("invalid commit count: {error}")))
 }
 
-fn count_submodules_fast(
+/// Count initialized submodules and populated embedded Git repositories (`160000` gitlinks with
+/// their own inner `.git` directory/file) inside a workspace.
+pub fn count_initialized_submodules(
     mount_point: &Path,
     git_dir: &Path,
     gitlink_paths: &[Vec<u8>],
@@ -1763,17 +1756,20 @@ fn count_submodules_fast(
             count = count.max(active);
         }
     }
-    let mut populated_gitlinks = 0usize;
-    for raw in gitlink_paths {
-        let rel = PathBuf::from(OsString::from_vec(raw.clone()));
-        if mount_point.join(rel).join(".git").exists() {
-            populated_gitlinks += 1;
-        }
-    }
+    let populated_gitlinks = gitlink_paths
+        .iter()
+        .filter(|raw| {
+            mount_point
+                .join(Path::new(OsStr::from_bytes(raw)))
+                .join(".git")
+                .exists()
+        })
+        .count();
     Ok(count.max(populated_gitlinks))
 }
 
-fn has_in_progress_git_operation(git_dir: &Path) -> bool {
+/// Detect any in-progress Git sequencer/rebase/merge/cherry-pick/revert/bisect operation.
+pub fn has_in_progress_git_operation(git_dir: &Path) -> bool {
     [
         "rebase-merge",
         "rebase-apply",
@@ -1787,7 +1783,8 @@ fn has_in_progress_git_operation(git_dir: &Path) -> bool {
     .any(|marker| git_dir.join(marker).exists())
 }
 
-fn count_linked_worktrees(git_dir: &Path) -> Result<usize> {
+/// Count linked Git worktrees registered under `.git/worktrees/*`.
+pub fn count_linked_worktrees(git_dir: &Path) -> Result<usize> {
     let wt_dir = git_dir.join("worktrees");
     match fs::read_dir(&wt_dir) {
         Ok(entries) => Ok(entries.filter_map(std::result::Result::ok).count()),
