@@ -1445,22 +1445,21 @@ mod tests {
     #[test]
     fn seed_directory_preserves_modes_symlinks_readonly_and_mtimes() {
         use std::os::unix::fs::PermissionsExt;
-        let chmod = |p: &Path, mode: u32| {
-            let _ = fs::set_permissions(p, fs::Permissions::from_mode(mode));
-        };
+        let set_mode =
+            |p: &Path, mode: u32| fs::set_permissions(p, fs::Permissions::from_mode(mode));
 
         let src = TempDir::new().unwrap();
         let dst = TempDir::new().unwrap();
 
         fs::write(src.path().join("exec.sh"), "#!/bin/sh\necho hi\n").unwrap();
-        chmod(&src.path().join("exec.sh"), 0o755);
+        set_mode(&src.path().join("exec.sh"), 0o755).unwrap();
         fs::write(src.path().join("readonly.txt"), "immutable\n").unwrap();
-        chmod(&src.path().join("readonly.txt"), 0o444);
+        set_mode(&src.path().join("readonly.txt"), 0o444).unwrap();
 
         let ro_dir = src.path().join("locked_dir");
         fs::create_dir(&ro_dir).unwrap();
         fs::write(ro_dir.join("inner.txt"), "nested\n").unwrap();
-        chmod(&ro_dir, 0o555);
+        set_mode(&ro_dir, 0o555).unwrap();
 
         symlink("exec.sh", src.path().join("link_ok")).unwrap();
         symlink("nonexistent_target", src.path().join("link_dangling")).unwrap();
@@ -1469,10 +1468,10 @@ mod tests {
         let seed_res = AsifShadowBackend::new().seed_directory(src.path(), dst.path(), &[]);
 
         // Restore writable perms before assertions so TempDir cleanup always succeeds.
-        chmod(&ro_dir, 0o755);
-        chmod(&dst.path().join("locked_dir"), 0o755);
-        chmod(&src.path().join("readonly.txt"), 0o644);
-        chmod(&dst.path().join("readonly.txt"), 0o644);
+        let _ = set_mode(&ro_dir, 0o755);
+        let _ = set_mode(&dst.path().join("locked_dir"), 0o755);
+        let _ = set_mode(&src.path().join("readonly.txt"), 0o644);
+        let _ = set_mode(&dst.path().join("readonly.txt"), 0o644);
 
         seed_res.unwrap();
         assert!(!dst.path().join(".bayou-base-index").exists());

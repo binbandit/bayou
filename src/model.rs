@@ -297,6 +297,8 @@ impl WorkspaceGitStatus {
     }
 
     fn format_reasons(&self, outside_head_only: bool) -> Option<String> {
+        let p =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
         let mut parts = Vec::new();
         if self.dirty_files > 0 {
             parts.push(format!("{} modified", self.dirty_files));
@@ -305,31 +307,40 @@ impl WorkspaceGitStatus {
             parts.push(format!("{} untracked", self.untracked_files));
         }
         if !outside_head_only && self.commits_ahead_of_base > 0 {
-            parts.push(format!("{} unpushed commit(s)", self.commits_ahead_of_base));
+            parts.push(p(
+                self.commits_ahead_of_base,
+                "unpushed commit",
+                "unpushed commits",
+            ));
         }
         if self.stash_count > 0 {
-            parts.push(format!("{} stash(es)", self.stash_count));
+            parts.push(p(self.stash_count, "stash", "stashes"));
         }
         if outside_head_only && self.commits_outside_head > 0 {
             parts.push(format!(
-                "{} commit(s) on other refs outside HEAD",
-                self.commits_outside_head
+                "{} on other refs outside HEAD",
+                p(self.commits_outside_head, "commit", "commits")
             ));
         }
         if self.local_tags > 0 {
-            parts.push(format!("{} local tag(s)", self.local_tags));
+            parts.push(p(self.local_tags, "local tag", "local tags"));
         }
         if self.initialized_submodules > 0 {
-            parts.push(format!(
-                "{} initialized submodule(s)",
-                self.initialized_submodules
+            parts.push(p(
+                self.initialized_submodules,
+                "initialized submodule",
+                "initialized submodules",
             ));
         }
         if self.in_progress_git_op {
             parts.push("in-progress git operation".to_string());
         }
         if self.linked_worktrees > 0 {
-            parts.push(format!("{} linked git worktree(s)", self.linked_worktrees));
+            parts.push(p(
+                self.linked_worktrees,
+                "linked git worktree",
+                "linked git worktrees",
+            ));
         }
         (!parts.is_empty()).then(|| parts.join(", "))
     }

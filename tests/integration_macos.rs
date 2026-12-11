@@ -570,6 +570,15 @@ bayou burn other-ws-{shell_name}
 # Must still be inside shell-ws with env intact!
 test "$PWD" = "$(bayou path shell-ws-{shell_name})"
 test "$APP_PORT" = "4100"
+# Failed dirty burn must restore PWD and preserve slot env!
+touch dirty-shell-check.txt
+if bayou burn >/dev/null 2>&1; then
+  echo "expected dirty burn to fail" >&2
+  exit 1
+fi
+test "$PWD" = "$(bayou path shell-ws-{shell_name})"
+test "$APP_PORT" = "4100"
+rm dirty-shell-check.txt
 bayou burn
 # Burning current workspace must land back in host_repo AND unset slot exports!
 test "$PWD" = "{host}"

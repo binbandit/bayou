@@ -13,11 +13,25 @@ use crate::engine::{
 };
 use crate::error::BayouError;
 use crate::paths::BayouPaths;
+use crate::ui::{self, Align, Palette, Table, plural};
+
+fn cli_styles() -> clap::builder::styling::Styles {
+    use clap::builder::styling::{AnsiColor, Effects, Styles};
+    Styles::styled()
+        .header(AnsiColor::Green.on_default() | Effects::BOLD)
+        .usage(AnsiColor::Green.on_default() | Effects::BOLD)
+        .literal(AnsiColor::Cyan.on_default() | Effects::BOLD)
+        .placeholder(AnsiColor::BrightBlack.on_default())
+        .valid(AnsiColor::Green.on_default())
+        .invalid(AnsiColor::Red.on_default() | Effects::BOLD)
+        .error(AnsiColor::Red.on_default() | Effects::BOLD)
+}
 
 #[derive(Debug, Parser)]
 #[command(
     name = "bayou",
     version,
+    styles = cli_styles(),
     about = "O(1) copy-on-write ephemeral Git workspaces powered by macOS ASIF shadow layers",
     long_about = "Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents.\n\nKeep 1 warm base image per repo, spawn isolated native-APFS shadow workspaces in ~0.6s, push straight to a PR branch, and burn cleanly in ~0.4s."
 )]
@@ -389,10 +403,62 @@ pub fn run() -> ExitCode {
             if json {
                 emit_error_json(kind, &err.to_string());
             } else {
-                eprintln!("error: {err}");
+                print_error(&err, &Palette::stderr());
             }
             code
         }
+    }
+}
+
+fn print_error(err: &anyhow::Error, ui: &Palette) {
+    match err.downcast_ref::<BayouError>() {
+        Some(BayouError::DirtyWorkspace { name, reason, hint }) => {
+            eprintln!(
+                "{} {} has unsaved work ({})",
+                ui.err(),
+                ui.ws_key(name),
+                ui.yellow(reason)
+            );
+            eprintln!("  {} {}", ui.branch(), ui.hint(hint));
+        }
+        Some(BayouError::BusyWorkspace { name, detail }) => {
+            eprintln!("{} {} is busy ({detail})", ui.err(), ui.ws_key(name));
+            eprintln!(
+                "  {} close open shells/editors or pass {}",
+                ui.branch(),
+                ui.cyan("--force")
+            );
+        }
+        Some(BayouError::UnmountedWorkspace { name }) => {
+            eprintln!("{} {} is currently unmounted", ui.err(), ui.ws_key(name));
+            eprintln!(
+                "  {} run {}, {}, or {}",
+                ui.branch(),
+                ui.cyan(&format!("bayou resume {name}")),
+                ui.cyan(&format!("bayou burn {name} --save <branch>")),
+                ui.cyan("--force")
+            );
+        }
+        Some(BayouError::RepoNotFound(name)) => {
+            eprintln!(
+                "{} repository {} is not initialized",
+                ui.err(),
+                ui.bold(name)
+            );
+            eprintln!(
+                "  {} run {} inside the repo first",
+                ui.branch(),
+                ui.cyan("bayou init")
+            );
+        }
+        Some(BayouError::CommandFailed { cmd, code, stderr }) => {
+            let status = code.map_or_else(|| "signal".into(), |c| format!("exit {c}"));
+            eprintln!("{} command failed ({status}): {}", ui.err(), ui.dim(cmd));
+            if !stderr.is_empty() {
+                eprintln!("  {} {stderr}", ui.branch());
+            }
+        }
+        _ => eprintln!("{} {err}", ui.err()),
     }
 }
 
@@ -407,6 +473,8 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
     let cwd = std::env::current_dir()?;
     let engine = BayouEngine::new(BayouPaths::resolve()?, backend::default_backend());
     let (json, quiet) = (cli.json, cli.quiet);
+    let out_ui = Palette::stdout();
+    let err_ui = Palette::stderr();
 
     match cli.command {
         Commands::Init {
@@ -429,11 +497,14 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     .active_generation()
                     .map_or("", |g| g.head_commit.as_str());
                 eprintln!(
-                    "Initialized '{}' ({} base, HEAD {}, branch {})",
-                    res.repo.name,
+                    "{} Initialized {}{}{} base{}{} @ {}",
+                    err_ui.ok(),
+                    err_ui.bold(&res.repo.name),
+                    err_ui.sep(),
                     format_bytes(res.base_bytes),
-                    short_sha(head),
-                    res.repo.base_branch
+                    err_ui.sep(),
+                    err_ui.cyan(&res.repo.base_branch),
+                    err_ui.sha(head)
                 );
             })
         }
@@ -451,12 +522,15 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     .workspace
                     .branch
                     .as_deref()
-                    .map(|b| format!(", branch {b}"))
+                    .map(|b| format!("{}{}", err_ui.sep(), err_ui.cyan(b)))
                     .unwrap_or_default();
                 format!(
-                    "Spawned {} (slot {}, port {}{branch})",
-                    res.workspace.key(),
+                    "{} Spawned {}{}slot {}{}:{}{branch}",
+                    err_ui.ok(),
+                    err_ui.ws_key(&res.workspace.key()),
+                    err_ui.sep(),
                     res.workspace.slot,
+                    err_ui.sep(),
                     res.env.port
                 )
             })
@@ -485,11 +559,17 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 && let Some(reason) = &res.kept_reason
             {
                 eprintln!(
-                    "Kept {} at {} ({reason}). Run `bayou push {}` or `bayou burn {} --force` when done.",
-                    res.workspace_key,
-                    res.mount_point.display(),
-                    res.workspace_key,
-                    res.workspace_key
+                    "{} Kept {} at {}",
+                    err_ui.warn(),
+                    err_ui.ws_key(&res.workspace_key),
+                    err_ui.path(&res.mount_point)
+                );
+                eprintln!(
+                    "  {} {} - run {} or {}",
+                    err_ui.branch(),
+                    err_ui.yellow(reason),
+                    err_ui.cyan(&format!("bayou push {}", res.workspace_key)),
+                    err_ui.cyan(&format!("bayou burn {} --force", res.workspace_key))
                 );
             }
             Ok(ExitCode::from(
@@ -501,9 +581,11 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             let res = engine.resume_workspace(ws.target.as_deref(), ws.repo.as_deref(), &cwd)?;
             emit_workspace_result(&res, json, quiet, || {
                 format!(
-                    "Resumed {} at {}",
-                    res.workspace.key(),
-                    res.workspace.mount_point.display()
+                    "{} Resumed {}{}{}",
+                    err_ui.ok(),
+                    err_ui.ws_key(&res.workspace.key()),
+                    err_ui.sep(),
+                    err_ui.path(&res.workspace.mount_point)
                 )
             })
         }
@@ -517,9 +599,12 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             })?;
             emit_workspace_result(&res, json, quiet, || {
                 format!(
-                    "Forked {} (slot {}, port {})",
-                    res.workspace.key(),
+                    "{} Forked {}{}slot {}{}:{}",
+                    err_ui.ok(),
+                    err_ui.ws_key(&res.workspace.key()),
+                    err_ui.sep(),
                     res.workspace.slot,
+                    err_ui.sep(),
                     res.env.port
                 )
             })
@@ -540,14 +625,16 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             })?;
             finish(&res, json, quiet, || {
                 eprintln!(
-                    "Pushed {} -> {}/{} ({})",
-                    res.workspace_key,
-                    res.remote,
-                    res.branch,
-                    short_sha(&res.commit_sha)
+                    "{} Pushed {}{}{}/{} ({})",
+                    err_ui.ok(),
+                    err_ui.ws_key(&res.workspace_key),
+                    err_ui.arrow(),
+                    err_ui.dim(&res.remote),
+                    err_ui.cyan(&res.branch),
+                    err_ui.sha(&res.commit_sha)
                 );
                 if let Some(ref hint) = res.pr_hint {
-                    eprintln!("  PR: {hint}");
+                    eprintln!("  {} {}", err_ui.branch(), err_ui.cyan(hint));
                 }
             })
         }
@@ -569,14 +656,43 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 };
                 let res = engine.burn_all(repo_scope.as_deref(), force)?;
                 let _ = finish(&res, json, quiet, || {
+                    if res.burned.is_empty() && res.skipped.is_empty() {
+                        eprintln!("{} No active workspaces to burn", err_ui.dot());
+                        return;
+                    }
+                    if res.burned.is_empty() {
+                        eprintln!(
+                            "{} Kept {} (nothing burned)",
+                            err_ui.warn(),
+                            plural(res.skipped.len(), "workspace", "workspaces")
+                        );
+                        for s in &res.skipped {
+                            eprintln!(
+                                "  {} {}{}{}",
+                                err_ui.branch(),
+                                err_ui.ws_key(&s.workspace_key),
+                                err_ui.sep(),
+                                err_ui.yellow(&s.reason)
+                            );
+                        }
+                        return;
+                    }
                     let reclaimed: u64 = res.burned.iter().map(|b| b.reclaimed_bytes).sum();
                     eprintln!(
-                        "Burned {} workspace(s), reclaimed {}",
-                        res.burned.len(),
-                        format_bytes(reclaimed)
+                        "{} Burned {}{}reclaimed {}",
+                        err_ui.ok(),
+                        plural(res.burned.len(), "workspace", "workspaces"),
+                        err_ui.sep(),
+                        err_ui.bold(&format_bytes(reclaimed))
                     );
                     for s in &res.skipped {
-                        eprintln!("  kept {} ({})", s.workspace_key, s.reason);
+                        eprintln!(
+                            "  {} kept {}{}{}",
+                            err_ui.warn(),
+                            err_ui.ws_key(&s.workspace_key),
+                            err_ui.sep(),
+                            err_ui.yellow(&s.reason)
+                        );
                     }
                 })?;
                 return Ok(if res.skipped.is_empty() {
@@ -598,12 +714,14 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 let saved = res
                     .saved_branch
                     .as_deref()
-                    .map(|b| format!(" (saved to branch '{b}')"))
+                    .map(|b| format!("{}saved to {}", err_ui.sep(), err_ui.cyan(b)))
                     .unwrap_or_default();
                 eprintln!(
-                    "Burned {}{saved} - reclaimed {}",
-                    res.workspace_key,
-                    format_bytes(res.reclaimed_bytes)
+                    "{} Burned {}{saved}{}reclaimed {}",
+                    err_ui.ok(),
+                    err_ui.ws_key(&res.workspace_key),
+                    err_ui.sep(),
+                    err_ui.bold(&format_bytes(res.reclaimed_bytes))
                 );
             })
         }
@@ -618,7 +736,9 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             if all {
                 let results = engine.sync_all(no_compact, force_warm)?;
                 finish(&results, json, quiet, || {
-                    results.iter().for_each(print_sync_summary);
+                    for res in &results {
+                        print_sync_summary(res, &err_ui);
+                    }
                 })
             } else {
                 let res = engine.sync_repo(SyncOptions {
@@ -628,7 +748,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     no_compact,
                     force_warm,
                 })?;
-                finish(&res, json, quiet, || print_sync_summary(&res))
+                finish(&res, json, quiet, || print_sync_summary(&res, &err_ui))
             }
         }
 
@@ -638,36 +758,59 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 emit_json(&views)?;
             } else if views.is_empty() {
                 if !quiet {
-                    eprintln!("No active workspaces. Run `bayou new` inside an initialized repo.");
-                }
-            } else {
-                println!(
-                    "{:<24} {:<16} {:<5} {:<6} {:<10} {:<24} {:<6} MOUNT",
-                    "WORKSPACE", "BRANCH", "SLOT", "PORT", "DELTA", "STATUS", "AGE"
-                );
-                for ws in &views {
-                    let branch = ws.branch.as_deref().unwrap_or("(detached)");
-                    let status = if let Some(ref err) = ws.git_error {
-                        format!("status error: {}", truncate(err, 18))
-                    } else if !ws.mounted {
-                        "unmounted (resume)".to_string()
-                    } else if let Some(ref st) = ws.git_status {
-                        st.unsaved_reason().unwrap_or_else(|| "clean".to_string())
-                    } else {
-                        "mounted".to_string()
-                    };
-                    println!(
-                        "{:<24} {:<16} {:<5} {:<6} {:<10} {:<24} {:<6} {}",
-                        ws.key,
-                        truncate(branch, 16),
-                        ws.slot,
-                        ws.port,
-                        format_bytes(ws.shadow_bytes),
-                        status,
-                        format_age(ws.age_secs),
-                        ws.mount_point.display()
+                    eprintln!(
+                        "{} No active workspaces{}run {} inside an initialized repo",
+                        err_ui.dot(),
+                        err_ui.sep(),
+                        err_ui.cyan("bayou new")
                     );
                 }
+            } else {
+                let mut table = Table::new(vec![
+                    ("WORKSPACE", Align::Left),
+                    ("BRANCH", Align::Left),
+                    ("SLOT", Align::Right),
+                    ("PORT", Align::Right),
+                    ("DELTA", Align::Right),
+                    ("STATUS", Align::Left),
+                    ("AGE", Align::Right),
+                    ("MOUNT", Align::Left),
+                ]);
+                for ws in &views {
+                    let branch = match ws.branch.as_deref() {
+                        Some(b) => out_ui.cyan(&ui::truncate(b, 28)),
+                        None => out_ui.dim("(detached)"),
+                    };
+                    let status = if let Some(ref err) = ws.git_error {
+                        format!(
+                            "{} {}",
+                            out_ui.red("●"),
+                            out_ui.red(&format!("error: {}", ui::truncate(err, 22)))
+                        )
+                    } else if !ws.mounted {
+                        out_ui.dim("○ unmounted")
+                    } else if let Some(ref st) = ws.git_status {
+                        match st.unsaved_reason() {
+                            Some(reason) => {
+                                format!("{} {}", out_ui.yellow("●"), out_ui.yellow(&reason))
+                            }
+                            None => format!("{} {}", out_ui.green("●"), out_ui.green("clean")),
+                        }
+                    } else {
+                        format!("{} mounted", out_ui.green("●"))
+                    };
+                    table.add_row(vec![
+                        out_ui.ws_key(&ws.key),
+                        branch,
+                        out_ui.dim(&format!("#{}", ws.slot)),
+                        format!(":{}", ws.port),
+                        format_bytes(ws.shadow_bytes),
+                        status,
+                        out_ui.dim(&format_age(ws.age_secs)),
+                        out_ui.path(&ws.mount_point),
+                    ]);
+                }
+                print!("{}", table.render(&out_ui));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -680,37 +823,60 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 } else if repos.is_empty() {
                     if !quiet {
                         eprintln!(
-                            "No initialized repositories. Run `bayou init` inside a Git repo."
+                            "{} No initialized repositories{}run {} inside a Git repo",
+                            err_ui.dot(),
+                            err_ui.sep(),
+                            err_ui.cyan("bayou init")
                         );
                     }
                 } else {
-                    println!(
-                        "{:<20} {:<12} {:<9} {:<7} {:<10} {:<7} HOST PATH",
-                        "REPO", "BRANCH", "HEAD", "LAYERS", "BASE", "ACTIVE"
-                    );
+                    let mut table = Table::new(vec![
+                        ("REPO", Align::Left),
+                        ("BRANCH", Align::Left),
+                        ("HEAD", Align::Left),
+                        ("LAYERS", Align::Right),
+                        ("BASE", Align::Right),
+                        ("ACTIVE", Align::Right),
+                        ("PATH", Align::Left),
+                    ]);
                     for r in &repos {
-                        println!(
-                            "{:<20} {:<12} {:<9} {:<7} {:<10} {:<7} {}",
-                            r.name,
-                            r.base_branch,
-                            short_sha(&r.head_commit),
-                            r.sync_depth,
+                        let active = if r.active_workspaces > 0 {
+                            out_ui.bold_green(&r.active_workspaces.to_string())
+                        } else {
+                            out_ui.dim("0")
+                        };
+                        table.add_row(vec![
+                            out_ui.bold(&r.name),
+                            out_ui.cyan(&r.base_branch),
+                            out_ui.sha(&r.head_commit),
+                            out_ui.dim(&r.sync_depth.to_string()),
                             format_bytes(r.base_bytes),
-                            r.active_workspaces,
-                            r.host_path.display()
-                        );
+                            active,
+                            out_ui.path(&r.host_path),
+                        ]);
                     }
+                    print!("{}", table.render(&out_ui));
                 }
                 Ok(ExitCode::SUCCESS)
             }
             ReposAction::Remove { name, force } => {
                 let res = engine.remove_repo(&name, force)?;
                 finish(&res, json, quiet, || {
+                    let burned = if res.burned_workspaces > 0 {
+                        format!(
+                            "{}burned {}",
+                            err_ui.sep(),
+                            plural(res.burned_workspaces, "workspace", "workspaces")
+                        )
+                    } else {
+                        String::new()
+                    };
                     eprintln!(
-                        "Removed repo '{}' (burned {} workspace(s), reclaimed {})",
-                        res.repo,
-                        res.burned_workspaces,
-                        format_bytes(res.reclaimed_bytes)
+                        "{} Removed {}{burned}{}reclaimed {}",
+                        err_ui.ok(),
+                        err_ui.bold(&res.repo),
+                        err_ui.sep(),
+                        err_ui.bold(&format_bytes(res.reclaimed_bytes))
                     );
                 })
             }
@@ -773,19 +939,62 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         } => {
             let res = engine.gc(dry_run, prune_unmounted)?;
             finish(&res, json, quiet, || {
-                let verb = if dry_run { "Would reclaim" } else { "Reclaimed" };
-                eprintln!(
-                    "{verb} {} ({} stale workspace(s), {} old generation(s), {} orphan file(s))",
-                    format_bytes(res.reclaimed_bytes),
-                    res.stale_workspaces_removed.len(),
-                    res.old_generations_removed,
-                    res.orphan_files_removed.len()
-                );
+                let mut parts = Vec::new();
+                if !res.stale_workspaces_removed.is_empty() {
+                    parts.push(plural(
+                        res.stale_workspaces_removed.len(),
+                        "stale workspace",
+                        "stale workspaces",
+                    ));
+                }
+                if res.old_generations_removed > 0 {
+                    parts.push(plural(
+                        res.old_generations_removed,
+                        "old generation",
+                        "old generations",
+                    ));
+                }
+                if !res.orphan_files_removed.is_empty() {
+                    parts.push(plural(
+                        res.orphan_files_removed.len(),
+                        "orphan file",
+                        "orphan files",
+                    ));
+                }
+                if parts.is_empty() && res.reclaimed_bytes == 0 {
+                    eprintln!("{} Nothing to reclaim", err_ui.dot());
+                } else {
+                    let (icon, verb) = if dry_run {
+                        (err_ui.dot(), "Would reclaim")
+                    } else {
+                        (err_ui.ok(), "Reclaimed")
+                    };
+                    let detail = if parts.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}{}", err_ui.sep(), parts.join(&err_ui.sep()))
+                    };
+                    eprintln!(
+                        "{icon} {verb} {}{detail}",
+                        err_ui.bold(&format_bytes(res.reclaimed_bytes))
+                    );
+                }
                 if !res.unmounted_workspaces_preserved.is_empty() {
                     eprintln!(
-                        "Preserved {} unmounted workspace(s) with shadow data intact: {} (run `bayou resume <ws>` or `bayou gc --prune-unmounted`)",
-                        res.unmounted_workspaces_preserved.len(),
+                        "  {} preserved {}: {}",
+                        err_ui.warn(),
+                        plural(
+                            res.unmounted_workspaces_preserved.len(),
+                            "unmounted workspace",
+                            "unmounted workspaces"
+                        ),
                         res.unmounted_workspaces_preserved.join(", ")
+                    );
+                    eprintln!(
+                        "    {} run {} or {}",
+                        err_ui.branch(),
+                        err_ui.cyan("bayou resume <ws>"),
+                        err_ui.cyan("bayou gc --prune-unmounted")
                     );
                 }
             })
@@ -796,33 +1005,75 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             if json {
                 emit_json(&report)?;
             } else {
-                println!(
-                    "Platform:   {} ({})",
-                    if report.platform_ok { "OK" } else { "UNSUPPORTED" },
-                    report.platform_detail
+                let row = |icon: String, label: &str, value: String| {
+                    println!("{icon} {}  {value}", out_ui.dim(&format!("{label:<9}")));
+                };
+                let (plat_icon, plat_val) = if report.platform_ok {
+                    (out_ui.ok(), out_ui.green(&report.platform_detail))
+                } else {
+                    (out_ui.err(), out_ui.bold_red(&report.platform_detail))
+                };
+                row(plat_icon, "Platform", plat_val);
+                row(out_ui.dot(), "Home", ui::short_home(&report.bayou_home));
+                let cfg_note = if report.config_exists {
+                    out_ui.green("found")
+                } else {
+                    out_ui.dim("using defaults")
+                };
+                row(
+                    out_ui.dot(),
+                    "Config",
+                    format!("{} ({cfg_note})", ui::short_home(&report.config_path)),
                 );
-                println!("Home:       {}", report.bayou_home.display());
-                println!(
-                    "Config:     {} ({})",
-                    report.config_path.display(),
-                    if report.config_exists { "found" } else { "using defaults" }
+                row(
+                    out_ui.dot(),
+                    "Tracked",
+                    format!(
+                        "{}, {} active",
+                        plural(report.repo_count, "repo", "repos"),
+                        plural(report.workspace_count, "workspace", "workspaces")
+                    ),
                 );
-                println!(
-                    "Tracked:    {} repo(s), {} active workspace(s)",
-                    report.repo_count, report.workspace_count
+                row(
+                    out_ui.dot(),
+                    "Disk",
+                    out_ui.bold(&format_bytes(report.total_disk_bytes)),
                 );
-                println!("Disk usage: {}", format_bytes(report.total_disk_bytes));
                 if !report.unmounted_workspaces.is_empty() {
+                    row(
+                        out_ui.warn(),
+                        "Unmounted",
+                        format!(
+                            "{} ({})",
+                            out_ui.yellow(&plural(
+                                report.unmounted_workspaces.len(),
+                                "workspace",
+                                "workspaces"
+                            )),
+                            report.unmounted_workspaces.join(", ")
+                        ),
+                    );
                     println!(
-                        "Unmounted:  {} workspace(s) ({}) - run `bayou resume <ws>` to remount or `bayou burn <ws> --force` to discard",
-                        report.unmounted_workspaces.len(),
-                        report.unmounted_workspaces.join(", ")
+                        "             {} run {} or {}",
+                        out_ui.branch(),
+                        out_ui.cyan("bayou resume <ws>"),
+                        out_ui.cyan("bayou burn <ws> --force")
                     );
                 }
                 if report.orphan_files > 0 {
+                    row(
+                        out_ui.warn(),
+                        "Orphans",
+                        out_ui.yellow(&plural(
+                            report.orphan_files,
+                            "unreferenced file",
+                            "unreferenced files",
+                        )),
+                    );
                     println!(
-                        "Orphans:    {} unreferenced file(s) - run `bayou gc`",
-                        report.orphan_files
+                        "             {} run {}",
+                        out_ui.branch(),
+                        out_ui.cyan("bayou gc")
                     );
                 }
             }
@@ -880,7 +1131,12 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                         },
                     ) => {
                         eprintln!(
-                            "bayou: keeping workspace '{name}' ({reason}); run `bayou burn {name} --force` to discard"
+                            "{} Kept {}{}{} - run {} to discard",
+                            err_ui.warn(),
+                            err_ui.ws_key(&name),
+                            err_ui.sep(),
+                            err_ui.yellow(&reason),
+                            err_ui.cyan(&format!("bayou burn {name} --force"))
                         );
                         Ok(ExitCode::SUCCESS)
                     }
@@ -893,25 +1149,16 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// If `cwd` is inside a workspace targeted by a `bayou burn` invocation, write NUL-delimited
-/// `[host_dir, rewritten_argv...]` to stdout and exit 0 so shell integration can `cd` out first.
-fn run_burn_plan<B: StorageBackend>(
-    engine: &BayouEngine<B>,
+/// Compute `[host_dir, rewritten_argv...]` when `cwd` is inside a workspace targeted by `raw_args`.
+fn plan_burn(
+    state: &crate::model::BayouState,
     cwd: &Path,
-    raw_args: &[String],
-) -> anyhow::Result<ExitCode> {
-    let state = engine.store().load_readonly()?;
-    let Ok(cur_key) = resolve_workspace_key(&state, None, None, cwd) else {
-        return Ok(ExitCode::FAILURE);
-    };
-    let Some(cur_ws) = state.workspaces.get(&cur_key) else {
-        return Ok(ExitCode::FAILURE);
-    };
-    let Ok(parsed) =
-        Cli::try_parse_from(std::iter::once("bayou").chain(raw_args.iter().map(String::as_str)))
-    else {
-        return Ok(ExitCode::FAILURE);
-    };
+    raw_args: &[&str],
+) -> Option<Vec<String>> {
+    let cur_key = resolve_workspace_key(state, None, None, cwd).ok()?;
+    let cur_ws = state.workspaces.get(&cur_key)?;
+    let parsed =
+        Cli::try_parse_from(std::iter::once("bayou").chain(raw_args.iter().copied())).ok()?;
     let Commands::Burn {
         target,
         repo,
@@ -921,23 +1168,23 @@ fn run_burn_plan<B: StorageBackend>(
         all_repos,
     } = parsed.command
     else {
-        return Ok(ExitCode::FAILURE);
+        return None;
     };
     let burning_current = if all_repos {
         true
     } else if all {
-        resolve_repo_name(&state, repo.as_deref(), cwd)
+        resolve_repo_name(state, repo.as_deref(), cwd)
             .ok()
             .as_deref()
             == Some(cur_ws.repo.as_str())
     } else {
-        resolve_workspace_key(&state, target.as_deref(), repo.as_deref(), cwd)
+        resolve_workspace_key(state, target.as_deref(), repo.as_deref(), cwd)
             .ok()
             .as_deref()
             == Some(cur_key.as_str())
     };
     if !burning_current {
-        return Ok(ExitCode::FAILURE);
+        return None;
     }
 
     let host_dir = state
@@ -967,6 +1214,21 @@ fn run_burn_plan<B: StorageBackend>(
         out.push("--".into());
         out.push(cur_key);
     }
+    Some(out)
+}
+
+/// If `cwd` is inside a workspace targeted by a `bayou burn` invocation, write NUL-delimited
+/// `[host_dir, rewritten_argv...]` to stdout and exit 0 so shell integration can `cd` out first.
+fn run_burn_plan<B: StorageBackend>(
+    engine: &BayouEngine<B>,
+    cwd: &Path,
+    raw_args: &[String],
+) -> anyhow::Result<ExitCode> {
+    let state = engine.store().load_readonly()?;
+    let args: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    let Some(out) = plan_burn(&state, cwd, &args) else {
+        return Ok(ExitCode::FAILURE);
+    };
     let mut stdout = io::stdout().lock();
     for part in out {
         stdout.write_all(part.as_bytes())?;
@@ -975,28 +1237,35 @@ fn run_burn_plan<B: StorageBackend>(
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_sync_summary(res: &crate::engine::SyncResult) {
+fn print_sync_summary(res: &crate::engine::SyncResult, ui: &Palette) {
     if !res.updated {
         eprintln!(
-            "'{}' already up to date ({} @ {})",
-            res.repo,
-            res.branch,
-            short_sha(&res.new_commit)
+            "{} {} already up to date{}{} @ {}",
+            ui.dot(),
+            ui.bold(&res.repo),
+            ui.sep(),
+            ui.cyan(&res.branch),
+            ui.sha(&res.new_commit)
         );
     } else {
-        let compact_note = if res.compacted {
+        let note = if res.compacted {
             format!(
-                ", compacted base, reclaimed {}",
-                format_bytes(res.reclaimed_bytes)
+                "compacted base{}reclaimed {}",
+                ui.sep(),
+                ui.bold(&format_bytes(res.reclaimed_bytes))
             )
         } else {
-            format!(", {} stacked layer(s)", res.sync_depth)
+            plural(res.sync_depth, "stacked layer", "stacked layers")
         };
         eprintln!(
-            "Synced '{}' ({} -> {}{compact_note})",
-            res.repo,
-            short_sha(&res.prev_commit),
-            short_sha(&res.new_commit)
+            "{} Synced {}{}{}{}{}{}{note}",
+            ui.ok(),
+            ui.bold(&res.repo),
+            ui.sep(),
+            ui.sha(&res.prev_commit),
+            ui.arrow(),
+            ui.sha(&res.new_commit),
+            ui.sep()
         );
     }
 }
@@ -1044,20 +1313,6 @@ pub fn format_age(secs: u64) -> String {
         format!("{}h", secs / 3600)
     } else {
         format!("{}d", secs / 86_400)
-    }
-}
-
-fn short_sha(sha: &str) -> &str {
-    sha.get(..8).unwrap_or(sha)
-}
-
-fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-        out.push('~');
-        out
     }
 }
 
@@ -1306,5 +1561,108 @@ mod tests {
             "cmd".into(),
             "--json".into(),
         ]));
+    }
+
+    #[test]
+    fn burn_plan_rewrites_matching_invocations_and_skips_unrelated_ones() {
+        use crate::model::{BayouState, RepoRecord, WorkspaceRecord};
+
+        let mut state = BayouState::default();
+        let host = PathBuf::from("/tmp/my repo");
+        for (repo, host_path) in [("mono", &host), ("other", &PathBuf::from("/tmp/other"))] {
+            state.repos.insert(
+                repo.into(),
+                RepoRecord {
+                    name: repo.into(),
+                    host_path: host_path.clone(),
+                    git_objects_dir: host_path.join(".git/objects"),
+                    object_format: "sha1".into(),
+                    base_branch: "main".into(),
+                    remote_name: "origin".into(),
+                    remote_url: None,
+                    remote_push_urls: Vec::new(),
+                    warm_cmd: None,
+                    active_generation_id: "gen-1".into(),
+                    generations: Vec::new(),
+                    next_seq: 1,
+                },
+            );
+        }
+        let mk_ws = |repo: &str, id: &str, branch: Option<&str>| WorkspaceRecord {
+            id: id.into(),
+            repo: repo.into(),
+            instance_id: format!("inst-{id}"),
+            branch: branch.map(str::to_owned),
+            slot: 0,
+            mount_point: PathBuf::from(format!("/tmp/mnt with space/{repo}/{id}")),
+            device: "/dev/disk9".into(),
+            base_image: PathBuf::from("/tmp/base.asif"),
+            readonly_shadows: Vec::new(),
+            shadow_path: PathBuf::from(format!("/tmp/{id}.shadow")),
+            pending_shadows: Vec::new(),
+            generation_id: "gen-1".into(),
+            base_commit: "abc".into(),
+            clean_vol_modtime: None,
+            owner_pid: None,
+            created_at_epoch: 1,
+        };
+        let cur = mk_ws("mono", "feat-a", Some("feat/a"));
+        let sibling = mk_ws("mono", "feat-b", Some("feat/b"));
+        let subdir = cur.mount_point.join("sub dir");
+        state.workspaces.insert(cur.key(), cur);
+        state.workspaces.insert(sibling.key(), sibling);
+
+        assert_eq!(
+            plan_burn(&state, &subdir, &["burn"]),
+            Some(vec![
+                "/tmp/my repo".into(),
+                "burn".into(),
+                "--".into(),
+                "mono/feat-a".into()
+            ])
+        );
+        assert_eq!(
+            plan_burn(
+                &state,
+                &subdir,
+                &["--json", "-q", "rm", "-f", "--save", "saved/x", "feat/a"]
+            ),
+            Some(vec![
+                "/tmp/my repo".into(),
+                "--json".into(),
+                "--quiet".into(),
+                "burn".into(),
+                "--force".into(),
+                "--save=saved/x".into(),
+                "--".into(),
+                "mono/feat-a".into(),
+            ])
+        );
+        assert_eq!(
+            plan_burn(&state, &subdir, &["burn", "--all"]),
+            Some(vec![
+                "/tmp/my repo".into(),
+                "burn".into(),
+                "--all".into(),
+                "-r".into(),
+                "mono".into()
+            ])
+        );
+        assert_eq!(
+            plan_burn(&state, &subdir, &["burn", "--all-repos", "-f"]),
+            Some(vec![
+                "/tmp/my repo".into(),
+                "burn".into(),
+                "--force".into(),
+                "--all-repos".into()
+            ])
+        );
+
+        // Must NOT trigger when burning another workspace, another repo, outside a workspace, or on --help/bad flags.
+        assert!(plan_burn(&state, &subdir, &["burn", "feat-b"]).is_none());
+        assert!(plan_burn(&state, &subdir, &["burn", "--all", "-r", "other"]).is_none());
+        assert!(plan_burn(&state, &subdir, &["burn", "--help"]).is_none());
+        assert!(plan_burn(&state, &subdir, &["burn", "--no-such-flag"]).is_none());
+        assert!(plan_burn(&state, &host, &["burn"]).is_none());
     }
 }

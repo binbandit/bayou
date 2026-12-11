@@ -1730,13 +1730,12 @@ pub fn count_initialized_submodules(
             .filter_map(std::result::Result::ok)
             .count();
     }
-    if mount_point.join(".gitmodules").exists()
-        && let Ok(stdout) = run_git_stdout(
+    if mount_point.join(".gitmodules").exists() {
+        let stdout = run_git_stdout(
             mount_point,
             &["submodule", "status", "--recursive"],
             git_cmd_builder,
-        )
-    {
+        )?;
         let active = String::from_utf8_lossy(&stdout)
             .lines()
             .filter(|l| !l.trim().is_empty() && !l.starts_with('-'))
