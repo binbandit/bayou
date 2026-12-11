@@ -1,15 +1,15 @@
-use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::io::{self, IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand, ValueEnum};
-use serde::Deserialize;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde::{Deserialize, Serialize};
 
-use crate::backend;
+use crate::backend::{self, StorageBackend};
 use crate::config;
 use crate::engine::{
-    BayouEngine, BurnOptions, CreateWorkspaceOptions, ForkOptions, InitOptions, PushOptions,
-    RunOptions, SyncOptions, resolve_repo_name,
+    BayouEngine, BurnOptions, CreateWorkspaceOptions, CreateWorkspaceResult, ForkOptions,
+    InitOptions, PushOptions, RunOptions, SyncOptions, resolve_repo_name, resolve_workspace_key,
 };
 use crate::error::BayouError;
 use crate::paths::BayouPaths;
@@ -19,7 +19,7 @@ use crate::paths::BayouPaths;
     name = "bayou",
     version,
     about = "O(1) copy-on-write ephemeral Git workspaces powered by macOS ASIF shadow layers",
-    long_about = "Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents.\n\nKeep 1 warm base image per repo, spawn isolated native-APFS shadow workspaces in ~650ms (~8 MiB delta), push straight to a PR branch, and burn in <1ms."
+    long_about = "Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents.\n\nKeep 1 warm base image per repo, spawn isolated native-APFS shadow workspaces in ~0.6s, push straight to a PR branch, and burn cleanly in ~0.4s."
 )]
 pub struct Cli {
     /// Output machine-readable JSON (including structured error objects)
@@ -32,6 +32,30 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Commands,
+}
+
+#[derive(Debug, Args)]
+pub struct SpawnArgs {
+    /// Optional workspace / branch name (e.g. `feat/login`; auto-generated `ws-N` if omitted)
+    pub name: Option<String>,
+
+    /// Target repository (inferred from current directory if omitted)
+    #[arg(short, long)]
+    pub repo: Option<String>,
+
+    /// Starting Git ref/commit/branch (defaults to base image HEAD)
+    #[arg(long = "ref")]
+    pub git_ref: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct TargetArgs {
+    /// Workspace name, branch, or `repo/name` (inferred from current directory if omitted)
+    pub target: Option<String>,
+
+    /// Disambiguate repository
+    #[arg(short, long)]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -61,55 +85,18 @@ pub enum Commands {
 
     /// Spawn a new ephemeral CoW workspace and print its mount path
     #[command(visible_alias = "add")]
-    New {
-        /// Optional workspace / branch name (e.g. `feat/login`; auto-generated `ws-N` if omitted)
-        name: Option<String>,
-
-        /// Target repository (inferred from current directory if omitted)
-        #[arg(short, long)]
-        repo: Option<String>,
-
-        /// Starting Git ref/commit/branch (defaults to base image HEAD)
-        #[arg(long = "ref")]
-        git_ref: Option<String>,
-    },
+    New(SpawnArgs),
 
     /// Spawn a new workspace, export its slot env, and cd into it (requires `bayou shell-init`)
-    Go {
-        /// Optional workspace / branch name
-        name: Option<String>,
-
-        /// Target repository
-        #[arg(short, long)]
-        repo: Option<String>,
-
-        /// Starting Git ref/commit/branch
-        #[arg(long = "ref")]
-        git_ref: Option<String>,
-    },
+    Go(SpawnArgs),
 
     /// Change directory into an existing workspace and load its slot env (requires `bayou shell-init`)
-    Cd {
-        /// Workspace name, branch, or `repo/name`
-        target: Option<String>,
-
-        /// Disambiguate repository
-        #[arg(short, long)]
-        repo: Option<String>,
-    },
+    Cd(TargetArgs),
 
     /// Spawn a workspace, run a command or agent inside it, and burn cleanly on exit
     Run {
-        /// Optional workspace / branch name
-        name: Option<String>,
-
-        /// Target repository (inferred from current directory if omitted)
-        #[arg(short, long)]
-        repo: Option<String>,
-
-        /// Starting Git ref/commit/branch
-        #[arg(long = "ref")]
-        git_ref: Option<String>,
+        #[command(flatten)]
+        spawn: SpawnArgs,
 
         /// Burn the workspace even if uncommitted changes, unpushed commits, or stray processes remain
         #[arg(short, long)]
@@ -122,14 +109,7 @@ pub enum Commands {
 
     /// Re-attach an unmounted workspace (e.g. after reboot) without losing its shadow delta
     #[command(visible_alias = "mount")]
-    Resume {
-        /// Workspace name, `repo/name`, or omit when inside a workspace path
-        target: Option<String>,
-
-        /// Disambiguate repository
-        #[arg(short, long)]
-        repo: Option<String>,
-    },
+    Resume(TargetArgs),
 
     /// Checkpoint an active workspace and fork a parallel CoW child off its exact state
     Fork {
@@ -233,12 +213,8 @@ pub enum Commands {
 
     /// Print the mount path of a workspace (for scripting or `cd "$(bayou path <ws>)"`)
     Path {
-        /// Workspace name, branch, or `repo/name` (inferred from CWD if omitted)
-        target: Option<String>,
-
-        /// Disambiguate repository
-        #[arg(short, long)]
-        repo: Option<String>,
+        #[command(flatten)]
+        ws: TargetArgs,
 
         /// Print the workspace's host repository path instead of its mount path
         #[arg(long, conflicts_with = "repo_name")]
@@ -251,12 +227,8 @@ pub enum Commands {
 
     /// Print deterministic slot environment variables (`BAYOU_SLOT`, `BAYOU_PORT`, custom templates)
     Env {
-        /// Workspace name, branch, or `repo/name` (inferred from CWD if omitted)
-        target: Option<String>,
-
-        /// Disambiguate repository
-        #[arg(short, long)]
-        repo: Option<String>,
+        #[command(flatten)]
+        ws: TargetArgs,
 
         /// Shell syntax to emit (`zsh`/`bash` POSIX `export` by default, or `fish` `set -gx`)
         #[arg(long)]
@@ -287,6 +259,13 @@ pub enum Commands {
     Hook {
         #[command(subcommand)]
         hook: HookCommand,
+    },
+
+    /// Internal helper used by `bayou shell-init` to plan CWD exit before burning
+    #[command(name = "__burn-plan", hide = true)]
+    BurnPlan {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
     },
 }
 
@@ -337,6 +316,50 @@ struct ClaudeHookPayload {
     path: Option<PathBuf>,
 }
 
+fn emit_json<T: Serialize>(value: &T) -> anyhow::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn emit_error_json(kind: &str, message: &str) {
+    let body = serde_json::json!({ "error": { "kind": kind, "message": message } });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&body).unwrap_or_default()
+    );
+}
+
+fn finish<T: Serialize>(
+    value: &T,
+    json: bool,
+    quiet: bool,
+    human: impl FnOnce(),
+) -> anyhow::Result<ExitCode> {
+    if json {
+        emit_json(value)?;
+    } else if !quiet {
+        human();
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn emit_workspace_result(
+    res: &CreateWorkspaceResult,
+    json: bool,
+    quiet: bool,
+    summary: impl FnOnce() -> String,
+) -> anyhow::Result<ExitCode> {
+    if json {
+        emit_json(res)?;
+    } else {
+        println!("{}", res.workspace.mount_point.display());
+        if !quiet && io::stderr().is_terminal() {
+            eprintln!("{}", summary());
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn run() -> ExitCode {
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let wants_json = argv_requests_json(&args);
@@ -348,16 +371,7 @@ pub fn run() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             if wants_json {
-                let body = serde_json::json!({
-                    "error": {
-                        "kind": "invalid_input",
-                        "message": err.to_string().trim(),
-                    }
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&body).unwrap_or_default()
-                );
+                emit_error_json("invalid_input", err.to_string().trim());
             } else {
                 let _ = err.print();
             }
@@ -373,16 +387,7 @@ pub fn run() -> ExitCode {
                 None => ("error", ExitCode::FAILURE),
             };
             if json {
-                let body = serde_json::json!({
-                    "error": {
-                        "kind": kind,
-                        "message": err.to_string(),
-                    }
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&body).unwrap_or_default()
-                );
+                emit_error_json(kind, &err.to_string());
             } else {
                 eprintln!("error: {err}");
             }
@@ -392,23 +397,16 @@ pub fn run() -> ExitCode {
 }
 
 fn argv_requests_json(args: &[std::ffi::OsString]) -> bool {
-    for arg in args.iter().skip(1) {
-        if arg == "--" {
-            break;
-        }
-        if arg == "--json" {
-            return true;
-        }
-    }
-    false
+    args.iter()
+        .skip(1)
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json")
 }
 
 fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
     let cwd = std::env::current_dir()?;
-    let paths = BayouPaths::resolve()?;
-    let engine = BayouEngine::new(paths, backend::default_backend());
-    let json = cli.json;
-    let quiet = cli.quiet;
+    let engine = BayouEngine::new(BayouPaths::resolve()?, backend::default_backend());
+    let (json, quiet) = (cli.json, cli.quiet);
 
     match cli.command {
         Commands::Init {
@@ -425,83 +423,63 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 warm_cmd,
                 remote,
             })?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else if !quiet {
+            finish(&res, json, quiet, || {
+                let head = res
+                    .repo
+                    .active_generation()
+                    .map_or("", |g| g.head_commit.as_str());
                 eprintln!(
                     "Initialized '{}' ({} base, HEAD {}, branch {})",
                     res.repo.name,
                     format_bytes(res.base_bytes),
-                    short_sha(
-                        res.repo
-                            .active_generation()
-                            .map(|g| g.head_commit.as_str())
-                            .unwrap_or("")
-                    ),
+                    short_sha(head),
                     res.repo.base_branch
                 );
-            }
-            Ok(ExitCode::SUCCESS)
+            })
         }
 
-        Commands::New {
-            name,
-            repo,
-            git_ref,
-        } => {
+        Commands::New(spawn) => {
             let res = engine.create_workspace(CreateWorkspaceOptions {
-                repo,
+                repo: spawn.repo,
                 cwd,
-                name,
-                git_ref,
+                name: spawn.name,
+                git_ref: spawn.git_ref,
                 owner_pid: None,
             })?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else {
-                println!("{}", res.workspace.mount_point.display());
-                if !quiet && io::stderr().is_terminal() {
-                    let branch_info = res
-                        .workspace
-                        .branch
-                        .as_deref()
-                        .map(|b| format!(", branch {b}"))
-                        .unwrap_or_default();
-                    eprintln!(
-                        "Spawned {} (slot {}, port {}{branch_info})",
-                        res.workspace.key(),
-                        res.workspace.slot,
-                        res.env.port
-                    );
-                }
-            }
-            Ok(ExitCode::SUCCESS)
+            emit_workspace_result(&res, json, quiet, || {
+                let branch = res
+                    .workspace
+                    .branch
+                    .as_deref()
+                    .map(|b| format!(", branch {b}"))
+                    .unwrap_or_default();
+                format!(
+                    "Spawned {} (slot {}, port {}{branch})",
+                    res.workspace.key(),
+                    res.workspace.slot,
+                    res.env.port
+                )
+            })
         }
 
-        Commands::Go { .. } | Commands::Cd { .. } => Err(BayouError::InvalidInput(
+        Commands::Go(_) | Commands::Cd(_) => Err(BayouError::InvalidInput(
             "`bayou go` and `bayou cd` modify your shell directory and require shell integration.\nAdd `eval \"$(bayou shell-init zsh)\"` (or bash/fish) to your shell rc, or use `cd \"$(bayou new)\"`."
                 .to_string(),
         )
         .into()),
 
-        Commands::Run {
-            name,
-            repo,
-            git_ref,
-            force,
-            cmd,
-        } => {
+        Commands::Run { spawn, force, cmd } => {
             let res = engine.run_in_workspace(RunOptions {
-                repo,
+                repo: spawn.repo,
                 cwd,
-                name,
-                git_ref,
+                name: spawn.name,
+                git_ref: spawn.git_ref,
                 command: cmd,
                 force_burn: force,
                 redirect_child_stdout_to_stderr: json,
             })?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
+                emit_json(&res)?;
             } else if !res.burned
                 && !quiet
                 && let Some(reason) = &res.kept_reason
@@ -519,21 +497,15 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             ))
         }
 
-        Commands::Resume { target, repo } => {
-            let res = engine.resume_workspace(target.as_deref(), repo.as_deref(), &cwd)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else {
-                println!("{}", res.workspace.mount_point.display());
-                if !quiet && io::stderr().is_terminal() {
-                    eprintln!(
-                        "Resumed {} at {}",
-                        res.workspace.key(),
-                        res.workspace.mount_point.display()
-                    );
-                }
-            }
-            Ok(ExitCode::SUCCESS)
+        Commands::Resume(ws) => {
+            let res = engine.resume_workspace(ws.target.as_deref(), ws.repo.as_deref(), &cwd)?;
+            emit_workspace_result(&res, json, quiet, || {
+                format!(
+                    "Resumed {} at {}",
+                    res.workspace.key(),
+                    res.workspace.mount_point.display()
+                )
+            })
         }
 
         Commands::Fork { source, name, repo } => {
@@ -543,20 +515,14 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 cwd,
                 new_name: name,
             })?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else {
-                println!("{}", res.workspace.mount_point.display());
-                if !quiet && io::stderr().is_terminal() {
-                    eprintln!(
-                        "Forked {} (slot {}, port {})",
-                        res.workspace.key(),
-                        res.workspace.slot,
-                        res.env.port
-                    );
-                }
-            }
-            Ok(ExitCode::SUCCESS)
+            emit_workspace_result(&res, json, quiet, || {
+                format!(
+                    "Forked {} (slot {}, port {})",
+                    res.workspace.key(),
+                    res.workspace.slot,
+                    res.env.port
+                )
+            })
         }
 
         Commands::Push {
@@ -572,9 +538,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 branch,
                 force_with_lease,
             })?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else if !quiet {
+            finish(&res, json, quiet, || {
                 eprintln!(
                     "Pushed {} -> {}/{} ({})",
                     res.workspace_key,
@@ -585,8 +549,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 if let Some(ref hint) = res.pr_hint {
                     eprintln!("  PR: {hint}");
                 }
-            }
-            Ok(ExitCode::SUCCESS)
+            })
         }
 
         Commands::Burn {
@@ -605,9 +568,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     Some(resolve_repo_name(&state, repo.as_deref(), &cwd)?)
                 };
                 let res = engine.burn_all(repo_scope.as_deref(), force)?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
-                } else if !quiet {
+                let _ = finish(&res, json, quiet, || {
                     let reclaimed: u64 = res.burned.iter().map(|b| b.reclaimed_bytes).sum();
                     eprintln!(
                         "Burned {} workspace(s), reclaimed {}",
@@ -617,7 +578,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     for s in &res.skipped {
                         eprintln!("  kept {} ({})", s.workspace_key, s.reason);
                     }
-                }
+                })?;
                 return Ok(if res.skipped.is_empty() {
                     ExitCode::SUCCESS
                 } else {
@@ -631,24 +592,20 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 cwd,
                 force,
                 save_branch: save,
-                expected_instance_id: None,
+                ..Default::default()
             })?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else if !quiet {
-                let saved_note = res
+            finish(&res, json, quiet, || {
+                let saved = res
                     .saved_branch
                     .as_deref()
                     .map(|b| format!(" (saved to branch '{b}')"))
                     .unwrap_or_default();
                 eprintln!(
-                    "Burned {}{} - reclaimed {}",
+                    "Burned {}{saved} - reclaimed {}",
                     res.workspace_key,
-                    saved_note,
                     format_bytes(res.reclaimed_bytes)
                 );
-            }
-            Ok(ExitCode::SUCCESS)
+            })
         }
 
         Commands::Sync {
@@ -660,13 +617,9 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         } => {
             if all {
                 let results = engine.sync_all(no_compact, force_warm)?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&results)?);
-                } else if !quiet {
-                    for r in &results {
-                        print_sync_summary(r);
-                    }
-                }
+                finish(&results, json, quiet, || {
+                    results.iter().for_each(print_sync_summary);
+                })
             } else {
                 let res = engine.sync_repo(SyncOptions {
                     repo,
@@ -675,19 +628,14 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     no_compact,
                     force_warm,
                 })?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
-                } else if !quiet {
-                    print_sync_summary(&res);
-                }
+                finish(&res, json, quiet, || print_sync_summary(&res))
             }
-            Ok(ExitCode::SUCCESS)
         }
 
         Commands::Ls { repo, fast } => {
             let views = engine.list_workspaces(repo.as_deref(), fast)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&views)?);
+                emit_json(&views)?;
             } else if views.is_empty() {
                 if !quiet {
                     eprintln!("No active workspaces. Run `bayou new` inside an initialized repo.");
@@ -728,7 +676,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             ReposAction::Ls => {
                 let repos = engine.list_repos()?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&repos)?);
+                    emit_json(&repos)?;
                 } else if repos.is_empty() {
                     if !quiet {
                         eprintln!(
@@ -757,57 +705,51 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             ReposAction::Remove { name, force } => {
                 let res = engine.remove_repo(&name, force)?;
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&res)?);
-                } else if !quiet {
+                finish(&res, json, quiet, || {
                     eprintln!(
                         "Removed repo '{}' (burned {} workspace(s), reclaimed {})",
                         res.repo,
                         res.burned_workspaces,
                         format_bytes(res.reclaimed_bytes)
                     );
-                }
-                Ok(ExitCode::SUCCESS)
+                })
             }
         },
 
         Commands::Path {
-            target,
-            repo,
+            ws,
             host,
             repo_name,
         } => {
-            let (ws, _, host_path) =
-                engine.workspace_env(target.as_deref(), repo.as_deref(), &cwd)?;
+            let (rec, _, host_path) =
+                engine.workspace_env(ws.target.as_deref(), ws.repo.as_deref(), &cwd)?;
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "workspace": ws.key(),
-                        "repo": ws.repo,
-                        "mount_point": ws.mount_point,
-                        "host_path": host_path,
-                    }))?
-                );
+                emit_json(&serde_json::json!({
+                    "workspace": rec.key(),
+                    "repo": rec.repo,
+                    "mount_point": rec.mount_point,
+                    "host_path": host_path,
+                }))?;
             } else if host {
                 println!("{}", host_path.display());
             } else if repo_name {
-                println!("{}", ws.repo);
+                println!("{}", rec.repo);
             } else {
-                println!("{}", ws.mount_point.display());
+                println!("{}", rec.mount_point.display());
             }
             Ok(ExitCode::SUCCESS)
         }
 
-        Commands::Env {
-            target,
-            repo,
-            shell,
-        } => {
-            let (_ws, env, _) = engine.workspace_env(target.as_deref(), repo.as_deref(), &cwd)?;
+        Commands::Env { ws, shell } => {
+            let (_ws, env, _) =
+                engine.workspace_env(ws.target.as_deref(), ws.repo.as_deref(), &cwd)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&env)?);
+                emit_json(&env)?;
             } else {
+                let emit_var = |k: &str, v: &str| match shell {
+                    Some(ShellKind::Fish) => println!("set -gx {k} {};", fish_quote(v)),
+                    _ => println!("export {k}={}", shell_quote(v)),
+                };
                 let mut exported_keys = Vec::with_capacity(env.vars.len() + 1);
                 for (k, v) in &env.vars {
                     if !config::is_valid_shell_ident(k) {
@@ -817,19 +759,10 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                         .into());
                     }
                     exported_keys.push(k.as_str());
-                    match shell {
-                        Some(ShellKind::Fish) => println!("set -gx {k} {};", fish_quote(v)),
-                        _ => println!("export {k}={}", shell_quote(v)),
-                    }
+                    emit_var(k, v);
                 }
                 exported_keys.push("BAYOU_EXPORTED_VARS");
-                let joined = exported_keys.join(" ");
-                match shell {
-                    Some(ShellKind::Fish) => {
-                        println!("set -gx BAYOU_EXPORTED_VARS {};", fish_quote(&joined));
-                    }
-                    _ => println!("export BAYOU_EXPORTED_VARS={}", shell_quote(&joined)),
-                }
+                emit_var("BAYOU_EXPORTED_VARS", &exported_keys.join(" "));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -839,9 +772,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             prune_unmounted,
         } => {
             let res = engine.gc(dry_run, prune_unmounted)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&res)?);
-            } else if !quiet {
+            finish(&res, json, quiet, || {
                 let verb = if dry_run { "Would reclaim" } else { "Reclaimed" };
                 eprintln!(
                     "{verb} {} ({} stale workspace(s), {} old generation(s), {} orphan file(s))",
@@ -857,14 +788,13 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                         res.unmounted_workspaces_preserved.join(", ")
                     );
                 }
-            }
-            Ok(ExitCode::SUCCESS)
+            })
         }
 
         Commands::Doctor => {
             let report = engine.doctor()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                emit_json(&report)?;
             } else {
                 println!(
                     "Platform:   {} ({})",
@@ -911,10 +841,9 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         Commands::Hook { hook } => match hook {
             HookCommand::ClaudeCreate { repo } => {
                 let payload = read_strict_stdin_json(false)?;
-                let effective_cwd = payload.cwd.unwrap_or(cwd);
                 let res = engine.create_workspace(CreateWorkspaceOptions {
                     repo,
-                    cwd: effective_cwd,
+                    cwd: payload.cwd.unwrap_or(cwd),
                     name: payload.name,
                     git_ref: None,
                     owner_pid: None,
@@ -936,25 +865,22 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                                 .to_string(),
                         )
                     })?;
-                let effective_cwd = payload.cwd.unwrap_or(cwd);
                 match engine.burn_workspace(BurnOptions {
                     target: Some(target),
-                    repo: None,
-                    cwd: effective_cwd,
+                    cwd: payload.cwd.unwrap_or(cwd),
                     force,
-                    save_branch: None,
-                    expected_instance_id: None,
+                    ..Default::default()
                 }) {
                     Ok(_) | Err(BayouError::WorkspaceNotFound(_)) => Ok(ExitCode::SUCCESS),
-                    Err(BayouError::DirtyWorkspace { name, reason, .. }) => {
+                    Err(
+                        BayouError::DirtyWorkspace { name, reason, .. }
+                        | BayouError::BusyWorkspace {
+                            name,
+                            detail: reason,
+                        },
+                    ) => {
                         eprintln!(
                             "bayou: keeping workspace '{name}' ({reason}); run `bayou burn {name} --force` to discard"
-                        );
-                        Ok(ExitCode::SUCCESS)
-                    }
-                    Err(BayouError::BusyWorkspace { name, detail }) => {
-                        eprintln!(
-                            "bayou: keeping busy workspace '{name}' ({detail}); run `bayou burn {name} --force` to discard"
                         );
                         Ok(ExitCode::SUCCESS)
                     }
@@ -962,7 +888,91 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
             }
         },
+
+        Commands::BurnPlan { args } => run_burn_plan(&engine, &cwd, &args),
     }
+}
+
+/// If `cwd` is inside a workspace targeted by a `bayou burn` invocation, write NUL-delimited
+/// `[host_dir, rewritten_argv...]` to stdout and exit 0 so shell integration can `cd` out first.
+fn run_burn_plan<B: StorageBackend>(
+    engine: &BayouEngine<B>,
+    cwd: &Path,
+    raw_args: &[String],
+) -> anyhow::Result<ExitCode> {
+    let state = engine.store().load_readonly()?;
+    let Ok(cur_key) = resolve_workspace_key(&state, None, None, cwd) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let Some(cur_ws) = state.workspaces.get(&cur_key) else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let Ok(parsed) =
+        Cli::try_parse_from(std::iter::once("bayou").chain(raw_args.iter().map(String::as_str)))
+    else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let Commands::Burn {
+        target,
+        repo,
+        force,
+        save,
+        all,
+        all_repos,
+    } = parsed.command
+    else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let burning_current = if all_repos {
+        true
+    } else if all {
+        resolve_repo_name(&state, repo.as_deref(), cwd)
+            .ok()
+            .as_deref()
+            == Some(cur_ws.repo.as_str())
+    } else {
+        resolve_workspace_key(&state, target.as_deref(), repo.as_deref(), cwd)
+            .ok()
+            .as_deref()
+            == Some(cur_key.as_str())
+    };
+    if !burning_current {
+        return Ok(ExitCode::FAILURE);
+    }
+
+    let host_dir = state
+        .repos
+        .get(&cur_ws.repo)
+        .map(|r| r.host_path.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut out = vec![host_dir];
+    if parsed.json {
+        out.push("--json".into());
+    }
+    if parsed.quiet {
+        out.push("--quiet".into());
+    }
+    out.push("burn".into());
+    if force {
+        out.push("--force".into());
+    }
+    if all_repos {
+        out.push("--all-repos".into());
+    } else if all {
+        out.extend(["--all".into(), "-r".into(), cur_ws.repo.clone()]);
+    } else {
+        if let Some(branch) = save {
+            out.push(format!("--save={branch}"));
+        }
+        out.push("--".into());
+        out.push(cur_key);
+    }
+    let mut stdout = io::stdout().lock();
+    for part in out {
+        stdout.write_all(part.as_bytes())?;
+        stdout.write_all(b"\0")?;
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn print_sync_summary(res: &crate::engine::SyncResult) {
@@ -992,21 +1002,14 @@ fn print_sync_summary(res: &crate::engine::SyncResult) {
 }
 
 fn read_strict_stdin_json(require_non_empty: bool) -> Result<ClaudeHookPayload, BayouError> {
-    if io::stdin().is_terminal() {
-        return if require_non_empty {
-            Err(BayouError::InvalidInput(
-                "expected hook JSON payload on stdin".to_string(),
-            ))
-        } else {
-            Ok(ClaudeHookPayload::default())
-        };
-    }
     let mut buf = String::new();
-    io::stdin().read_to_string(&mut buf)?;
+    if !io::stdin().is_terminal() {
+        io::stdin().read_to_string(&mut buf)?;
+    }
     if buf.trim().is_empty() {
         return if require_non_empty {
             Err(BayouError::InvalidInput(
-                "empty hook JSON payload on stdin".to_string(),
+                "expected hook JSON payload on stdin".to_string(),
             ))
         } else {
             Ok(ClaudeHookPayload::default())
@@ -1072,32 +1075,19 @@ fn shell_init_script(shell: ShellKind) -> &'static str {
         ShellKind::Zsh | ShellKind::Bash => {
             r#"# Bayou shell integration - add `eval "$(bayou shell-init zsh)"` to your rc file
 _bayou_unset_env() {
-  if [ -n "${BAYOU_EXPORTED_VARS:-}" ]; then
-    local _k
-    local _vars="$BAYOU_EXPORTED_VARS"
-    while [ -n "$_vars" ]; do
-      _k="${_vars%% *}"
-      unset "$_k"
-      case "$_vars" in
-        *" "*) _vars="${_vars#* }" ;;
-        *) _vars="" ;;
-      esac
-    done
-  fi
+  local _k _vars="${BAYOU_EXPORTED_VARS:-}"
+  while [ -n "$_vars" ]; do
+    _k="${_vars%% *}"
+    unset "$_k"
+    case "$_vars" in *" "*) _vars="${_vars#* }" ;; *) _vars="" ;; esac
+  done
 }
 
 bayou() {
-  # Locate the subcommand even when global flags (-q / --quiet / --json) precede it.
-  local sub=""
-  local pre_args=()
-  local post_args=()
-  local seen_sub=0
-  local has_json=0
-  local arg
+  local sub="" seen_sub=0 has_json=0 arg
+  local pre_args=() post_args=()
   for arg in "$@"; do
-    if [ "$arg" = "--json" ]; then
-      has_json=1
-    fi
+    [ "$arg" = "--json" ] && has_json=1
     if [ "$seen_sub" -eq 0 ]; then
       case "$arg" in
         -q|--quiet|--json) pre_args+=("$arg") ;;
@@ -1113,11 +1103,9 @@ bayou() {
       printf '{"error":{"kind":"invalid_input","message":"--json is not supported with `bayou %s` (use `bayou --json new` or `bayou --json path` instead)"}}\n' "$sub"
       return 2
     fi
-    local action="path"
+    local action="path" target env_script
     [ "$sub" = "go" ] && action="new"
-    local target
     target="$(command bayou ${pre_args[@]+"${pre_args[@]}"} "$action" ${post_args[@]+"${post_args[@]}"})" || return $?
-    local env_script
     env_script="$(command bayou env "$target")" || return $?
     cd "$target" || return $?
     _bayou_unset_env
@@ -1126,114 +1114,23 @@ bayou() {
   fi
 
   if [ "$sub" = "burn" ] || [ "$sub" = "rm" ]; then
-    local cur_pwd="$PWD"
-    local cur_ws
-    cur_ws="$(command bayou path 2>/dev/null || true)"
-    if [ -n "$cur_ws" ] && [[ "$cur_pwd" == "$cur_ws"* ]]; then
-      local explicit_target=""
-      local is_all=0
-      local is_all_repos=0
-      local skip_next=0
-      local repo_flag=""
-      local capture_repo=0
-      for arg in ${post_args[@]+"${post_args[@]}"}; do
-        if [ "$capture_repo" -eq 1 ]; then
-          repo_flag="$arg"
-          capture_repo=0
-          continue
-        fi
-        if [ "$skip_next" -eq 1 ]; then
-          skip_next=0
-          continue
-        fi
-        case "$arg" in
-          --all) is_all=1 ;;
-          --all-repos) is_all_repos=1 ;;
-          -r|--repo) capture_repo=1 ;;
-          --repo=*) repo_flag="${arg#--repo=}" ;;
-          -r=*) repo_flag="${arg#-r=}" ;;
-          --save) skip_next=1 ;;
-          --save=*) ;;
-          -*) ;;
-          *) [ -z "$explicit_target" ] && explicit_target="$arg" ;;
-        esac
-      done
-
-      # Only move out of the current workspace if this burn actually targets it.
-      local burning_current=0
-      if [ "$is_all_repos" -eq 1 ]; then
-        burning_current=1
-      elif [ "$is_all" -eq 1 ]; then
-        if [ -z "$repo_flag" ] || [ "$(command bayou path -r "$repo_flag" 2>/dev/null || true)" = "$cur_ws" ]; then
-          burning_current=1
-        fi
-      elif [ -z "$explicit_target" ]; then
-        if [ -z "$repo_flag" ] || [ "$(command bayou path -r "$repo_flag" 2>/dev/null || true)" = "$cur_ws" ]; then
-          burning_current=1
-        fi
+    local cur_pwd="$PWD" host_dir="" item
+    local plan=()
+    {
+      if IFS= read -r -d '' host_dir; then
+        while IFS= read -r -d '' item; do plan+=("$item"); done
+      fi
+    } < <(command bayou __burn-plan -- "$@" 2>/dev/null)
+    if [ "${#plan[@]}" -gt 0 ]; then
+      cd "${host_dir:-$HOME}" || return $?
+      command bayou "${plan[@]}"
+      local rc=$?
+      if [ "$rc" -eq 0 ] || [ ! -d "$cur_pwd" ]; then
+        _bayou_unset_env
       else
-        local target_mount
-        if [ -n "$repo_flag" ]; then
-          target_mount="$(command bayou path -r "$repo_flag" "$explicit_target" 2>/dev/null || true)"
-        else
-          target_mount="$(command bayou path "$explicit_target" 2>/dev/null || true)"
-        fi
-        if [ "$target_mount" = "$cur_ws" ]; then
-          burning_current=1
-        fi
+        cd "$cur_pwd" || true
       fi
-
-      if [ "$burning_current" -eq 1 ]; then
-        local host_dir
-        host_dir="$(command bayou path --host 2>/dev/null || true)"
-        local cur_repo
-        cur_repo="$(command bayou path --repo-name 2>/dev/null || true)"
-        cd "${host_dir:-$HOME}" || return $?
-        local rc
-        if [ -z "$explicit_target" ] && [ "$is_all" -eq 0 ] && [ "$is_all_repos" -eq 0 ]; then
-          command bayou ${pre_args[@]+"${pre_args[@]}"} "$sub" "$cur_ws" ${post_args[@]+"${post_args[@]}"}
-          rc=$?
-        elif [ "$is_all" -eq 1 ] && [ -z "$repo_flag" ] && [ -n "$cur_repo" ]; then
-          command bayou ${pre_args[@]+"${pre_args[@]}"} "$sub" -r "$cur_repo" ${post_args[@]+"${post_args[@]}"}
-          rc=$?
-        elif [ "$is_all" -eq 0 ] && [ "$is_all_repos" -eq 0 ] && [ -n "$explicit_target" ]; then
-          local rewritten=()
-          local replaced=0
-          local rw_skip=0
-          for arg in ${post_args[@]+"${post_args[@]}"}; do
-            if [ "$rw_skip" -eq 1 ]; then
-              rewritten+=("$arg")
-              rw_skip=0
-              continue
-            fi
-            case "$arg" in
-              -r|--repo|--save) rewritten+=("$arg"); rw_skip=1 ;;
-              -*) rewritten+=("$arg") ;;
-              *)
-                if [ "$replaced" -eq 0 ] && [ "$arg" = "$explicit_target" ]; then
-                  rewritten+=("$cur_ws")
-                  replaced=1
-                else
-                  rewritten+=("$arg")
-                fi
-                ;;
-            esac
-          done
-          command bayou ${pre_args[@]+"${pre_args[@]}"} "$sub" ${rewritten[@]+"${rewritten[@]}"}
-          rc=$?
-        else
-          command bayou "$@"
-          rc=$?
-        fi
-        if [ "$rc" -eq 0 ]; then
-          _bayou_unset_env
-        elif [ -d "$cur_pwd" ]; then
-          cd "$cur_pwd" || true
-        else
-          _bayou_unset_env
-        fi
-        return $rc
-      fi
+      return $rc
     fi
   fi
 
@@ -1246,9 +1143,7 @@ bayou() {
 function _bayou_unset_env
   if set -q BAYOU_EXPORTED_VARS
     for _k in (string split ' ' -- $BAYOU_EXPORTED_VARS)
-      if test -n "$_k"
-        set -e $_k
-      end
+      test -n "$_k"; and set -e $_k
     end
   end
 end
@@ -1260,9 +1155,7 @@ function bayou
   set -l seen_sub 0
   set -l has_json 0
   for arg in $argv
-    if test "$arg" = "--json"
-      set has_json 1
-    end
+    test "$arg" = "--json"; and set has_json 1
     if test $seen_sub -eq 0
       switch $arg
         case -q --quiet --json
@@ -1281,10 +1174,7 @@ function bayou
       printf '{"error":{"kind":"invalid_input","message":"--json is not supported with `bayou %s` (use `bayou --json new` or `bayou --json path` instead)"}}\n' "$sub"
       return 2
     end
-    set -l action "path"
-    if test "$sub" = "go"
-      set action "new"
-    end
+    set -l action (test "$sub" = "go"; and echo new; or echo path)
     set -l target (command bayou $pre_args $action $post_args); or return $status
     set -l env_lines (command bayou env --shell fish $target); or return $status
     cd $target; or return $status
@@ -1295,128 +1185,18 @@ function bayou
 
   if test "$sub" = "burn"; or test "$sub" = "rm"
     set -l cur_pwd $PWD
-    set -l cur_ws (command bayou path 2>/dev/null)
-    if test -n "$cur_ws"; and string match -q -- "$cur_ws*" "$cur_pwd"
-      set -l explicit_target ""
-      set -l is_all 0
-      set -l is_all_repos 0
-      set -l skip_next 0
-      set -l repo_flag ""
-      set -l capture_repo 0
-      for arg in $post_args
-        if test $capture_repo -eq 1
-          set repo_flag $arg
-          set capture_repo 0
-          continue
-        end
-        if test $skip_next -eq 1
-          set skip_next 0
-          continue
-        end
-        switch $arg
-          case --all
-            set is_all 1
-          case --all-repos
-            set is_all_repos 1
-          case -r --repo
-            set capture_repo 1
-          case '--repo=*'
-            set repo_flag (string replace -- '--repo=' '' $arg)
-          case '-r=*'
-            set repo_flag (string replace -- '-r=' '' $arg)
-          case --save
-            set skip_next 1
-          case '--save=*'
-          case '-*'
-          case '*'
-            if test -z "$explicit_target"
-              set explicit_target $arg
-            end
-        end
-      end
-      set -l burning_current 0
-      if test $is_all_repos -eq 1
-        set burning_current 1
-      else if test $is_all -eq 1
-        if test -z "$repo_flag"
-          set burning_current 1
-        else
-          set -l match_ws (command bayou path -r $repo_flag 2>/dev/null)
-          if test "$match_ws" = "$cur_ws"
-            set burning_current 1
-          end
-        end
-      else if test -z "$explicit_target"
-        if test -z "$repo_flag"
-          set burning_current 1
-        else
-          set -l match_ws (command bayou path -r $repo_flag 2>/dev/null)
-          if test "$match_ws" = "$cur_ws"
-            set burning_current 1
-          end
-        end
+    set -l plan (command bayou __burn-plan -- $argv 2>/dev/null | string split0)
+    if test (count $plan) -ge 2
+      set -l host_dir $plan[1]
+      cd (test -n "$host_dir"; and echo $host_dir; or echo $HOME); or return $status
+      command bayou $plan[2..-1]
+      set -l rc $status
+      if test $rc -eq 0; or not test -d "$cur_pwd"
+        _bayou_unset_env
       else
-        set -l target_mount ""
-        if test -n "$repo_flag"
-          set target_mount (command bayou path -r $repo_flag $explicit_target 2>/dev/null)
-        else
-          set target_mount (command bayou path $explicit_target 2>/dev/null)
-        end
-        if test "$target_mount" = "$cur_ws"
-          set burning_current 1
-        end
+        cd $cur_pwd
       end
-      if test $burning_current -eq 1
-        set -l host_dir (command bayou path --host 2>/dev/null)
-        set -l cur_repo (command bayou path --repo-name 2>/dev/null)
-        if test -n "$host_dir"
-          cd $host_dir
-        else
-          cd $HOME
-        end
-        if test -z "$explicit_target"; and test $is_all -eq 0; and test $is_all_repos -eq 0
-          command bayou $pre_args $sub $cur_ws $post_args
-        else if test $is_all -eq 1; and test -z "$repo_flag"; and test -n "$cur_repo"
-          command bayou $pre_args $sub -r $cur_repo $post_args
-        else if test $is_all -eq 0; and test $is_all_repos -eq 0; and test -n "$explicit_target"
-          set -l rewritten
-          set -l replaced 0
-          set -l rw_skip 0
-          for arg in $post_args
-            if test $rw_skip -eq 1
-              set -a rewritten $arg
-              set rw_skip 0
-              continue
-            end
-            switch $arg
-              case -r --repo --save
-                set -a rewritten $arg
-                set rw_skip 1
-              case '-*'
-                set -a rewritten $arg
-              case '*'
-                if test $replaced -eq 0; and test "$arg" = "$explicit_target"
-                  set -a rewritten $cur_ws
-                  set replaced 1
-                else
-                  set -a rewritten $arg
-                end
-            end
-          end
-          command bayou $pre_args $sub $rewritten
-        else
-          command bayou $argv
-        end
-        set -l rc $status
-        if test $rc -eq 0
-          _bayou_unset_env
-        else if test -d "$cur_pwd"
-          cd $cur_pwd
-        else
-          _bayou_unset_env
-        end
-        return $rc
-      end
+      return $rc
     end
   end
 
@@ -1434,7 +1214,10 @@ mod tests {
     #[test]
     fn cli_parses_consistent_positional_workflows() {
         let c = Cli::try_parse_from(["bayou", "new", "feat/login", "--ref", "HEAD~1"]).unwrap();
-        assert!(matches!(c.command, Commands::New { name: Some(_), .. }));
+        assert!(matches!(
+            c.command,
+            Commands::New(SpawnArgs { name: Some(_), .. })
+        ));
 
         let c = Cli::try_parse_from([
             "bayou", "run", "task-1", "-r", "mono", "--force", "--", "claude",
@@ -1443,7 +1226,7 @@ mod tests {
         assert!(matches!(
             c.command,
             Commands::Run {
-                name: Some(_),
+                spawn: SpawnArgs { name: Some(_), .. },
                 force: true,
                 ..
             }
@@ -1462,15 +1245,14 @@ mod tests {
         let c = Cli::try_parse_from(["bayou", "resume", "fix-a"]).unwrap();
         assert!(matches!(
             c.command,
-            Commands::Resume {
+            Commands::Resume(TargetArgs {
                 target: Some(_),
                 ..
-            }
+            })
         ));
 
         let c = Cli::try_parse_from(["bayou", "--json", "ls", "--fast"]).unwrap();
-        assert!(c.json);
-        assert!(matches!(c.command, Commands::Ls { fast: true, .. }));
+        assert!(c.json && matches!(c.command, Commands::Ls { fast: true, .. }));
 
         let c = Cli::try_parse_from(["bayou", "burn", "--all-repos", "--force"]).unwrap();
         assert!(matches!(
@@ -1495,6 +1277,14 @@ mod tests {
 
         let c = Cli::try_parse_from(["bayou", "path", "--host"]).unwrap();
         assert!(matches!(c.command, Commands::Path { host: true, .. }));
+
+        let c = Cli::try_parse_from(["bayou", "__burn-plan", "--", "--json", "burn", "--force"])
+            .unwrap();
+        assert!(!c.json);
+        assert!(matches!(
+            c.command,
+            Commands::BurnPlan { ref args } if args == &["--json", "burn", "--force"]
+        ));
     }
 
     #[test]

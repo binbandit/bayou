@@ -79,16 +79,19 @@ APP_DB = "bayou_slot_{{slot}}"
         }
     }
 
-    fn bayou(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_bayou"))
-            .args(args)
+    fn bayou_cmd(&self, cwd: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bayou"));
+        cmd.args(args)
             .current_dir(cwd)
             .env("BAYOU_HOME", &self.bayou_home)
             .env("BAYOU_CONFIG", &self.bayou_config)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("spawn bayou")
+            .env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd
+    }
+
+    fn bayou(&self, cwd: &Path, args: &[&str]) -> Output {
+        self.bayou_cmd(cwd, args).output().expect("spawn bayou")
     }
 
     fn bayou_ok(&self, cwd: &Path, args: &[&str]) -> String {
@@ -104,14 +107,27 @@ APP_DB = "bayou_slot_{{slot}}"
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
+    fn bayou_json(&self, cwd: &Path, args: &[&str]) -> Value {
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        serde_json::from_str(&self.bayou_ok(cwd, &full)).expect("valid JSON on stdout")
+    }
+
+    fn bayou_err_json(&self, cwd: &Path, args: &[&str], expected_code: i32) -> Value {
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        let out = self.bayou(cwd, &full);
+        assert_eq!(out.status.code(), Some(expected_code));
+        serde_json::from_slice(&out.stdout).expect("valid JSON error on stdout")
+    }
+
+    fn new_ws(&self, name: &str) -> PathBuf {
+        PathBuf::from(self.bayou_ok(&self.host_repo, &["new", name]))
+    }
+
     fn bayou_with_stdin(&self, cwd: &Path, args: &[&str], stdin_data: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_bayou"))
-            .args(args)
-            .current_dir(cwd)
-            .env("BAYOU_HOME", &self.bayou_home)
-            .env("BAYOU_CONFIG", &self.bayou_config)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        let mut child = self
+            .bayou_cmd(cwd, args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -125,6 +141,19 @@ APP_DB = "bayou_slot_{{slot}}"
             .unwrap();
         child.wait_with_output().unwrap()
     }
+}
+
+fn diskutil(args: &[&std::ffi::OsStr]) {
+    let out = Command::new("/usr/sbin/diskutil")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "diskutil {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 impl Drop for E2eHarness {
@@ -152,14 +181,19 @@ fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str) -> String {
+    fs::write(dir.join(rel), content).unwrap();
+    git(dir, &["add", "--", rel]);
+    git(dir, &["commit", "-q", "-m", msg]);
+    git(dir, &["rev-parse", "HEAD"])
+}
+
 #[test]
 fn real_macos_asif_end_to_end_lifecycle_and_safety() {
     let h = E2eHarness::new();
 
     // 1. Doctor reports macOS 26+ ASIF support OK
-    let doc_json: Value =
-        serde_json::from_str(&h.bayou_ok(&h.host_repo, &["--json", "doctor"])).unwrap();
-    assert_eq!(doc_json["platform_ok"], true);
+    assert_eq!(h.bayou_json(&h.host_repo, &["doctor"])["platform_ok"], true);
 
     // 2. Dirty host checkout before `bayou init` -> base image MUST start pristine at HEAD while
     // keeping warm ignored `node_modules/` AND persisting `--warm-cmd` for future syncs!
@@ -168,27 +202,24 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
         "export const version = 999; // dirty host wip\n",
     )
     .unwrap();
-    let init_json: Value = serde_json::from_str(&h.bayou_ok(
+    let init_json = h.bayou_json(
         &h.host_repo,
         &[
-            "--json",
             "init",
             "--warm-cmd",
             "echo warmed >> node_modules/.warm_log",
         ],
-    ))
-    .unwrap();
+    );
     assert_eq!(init_json["repo"]["name"], "monorepo");
     assert_eq!(init_json["warm_cmd_ran"], true);
-    // Restore host file for clean upstream commits later
     git(
         &h.host_repo,
         &["checkout", "--", "packages/billing/index.ts"],
     );
 
     // 3. Spawn two concurrent ASIF shadow workspaces with branch-style names -> unique mount paths!
-    let ws_a = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "feat/billing-fix"]));
-    let ws_b = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "fix-b"]));
+    let ws_a = h.new_ws("feat/billing-fix");
+    let ws_b = h.new_ws("fix-b");
     assert!(
         ws_a.ends_with("feat-billing-fix"),
         "expected readable path ending in feat-billing-fix, got {:?}",
@@ -219,9 +250,7 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
         "export const version = 1;\n"
     );
 
-    let refused = h.bayou(&h.host_repo, &["--json", "burn", "feat/billing-fix"]);
-    assert_eq!(refused.status.code(), Some(3));
-    let refused_json: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let refused_json = h.bayou_err_json(&h.host_repo, &["burn", "feat/billing-fix"], 3);
     assert_eq!(refused_json["error"]["kind"], "dirty_workspace");
 
     git(&ws_a, &["add", "."]);
@@ -229,7 +258,7 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
     let expected_push_sha = git(&ws_a, &["rev-parse", "HEAD"]);
 
     // Push from inside ws_a defaults to current branch `feat/billing-fix`!
-    let push_json: Value = serde_json::from_str(&h.bayou_ok(&ws_a, &["--json", "push"])).unwrap();
+    let push_json = h.bayou_json(&ws_a, &["push"]);
     assert_eq!(push_json["branch"], "feat/billing-fix");
     assert_eq!(push_json["commit_sha"], expected_push_sha);
     assert_eq!(
@@ -242,13 +271,10 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
 
     // Tag-only commit must still block ordinary burn even after HEAD is pushed.
     git(&ws_a, &["checkout", "-q", "--detach"]);
-    fs::write(ws_a.join("tagged.txt"), "tagged\n").unwrap();
-    git(&ws_a, &["add", "tagged.txt"]);
-    git(&ws_a, &["commit", "-q", "-m", "tag-only commit"]);
+    commit_file(&ws_a, "tagged.txt", "tagged\n", "tag-only commit");
     git(&ws_a, &["tag", "keep-me"]);
     git(&ws_a, &["checkout", "-q", "feat/billing-fix"]);
-    let refused_tag = h.bayou(&h.host_repo, &["--json", "burn", "feat/billing-fix"]);
-    assert_eq!(refused_tag.status.code(), Some(3));
+    h.bayou_err_json(&h.host_repo, &["burn", "feat/billing-fix"], 3);
     git(&ws_a, &["tag", "-d", "keep-me"]);
 
     // Clean burn succeeds WITHOUT --force once tag-only work is resolved!
@@ -258,24 +284,16 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
     // 5. Real reboot/eject simulation: commit in ws_b, capture independent SHA before eject,
     // eject directly via diskutil, verify `gc` preserves it, ordinary `burn` refuses, `resume`
     // restores it, `burn --save` refuses when a stash exists, and recovers exact SHA once clean!
-    fs::write(
-        ws_b.join("packages/billing/index.ts"),
+    let expected_reboot_sha = commit_file(
+        &ws_b,
+        "packages/billing/index.ts",
         "export const version = 77;\n",
-    )
-    .unwrap();
-    git(&ws_b, &["add", "."]);
-    git(&ws_b, &["commit", "-q", "-m", "survives reboot"]);
-    let expected_reboot_sha = git(&ws_b, &["rev-parse", "HEAD"]);
-    let eject = Command::new("/usr/sbin/diskutil")
-        .arg("eject")
-        .arg(&ws_b)
-        .output()
-        .unwrap();
-    assert!(eject.status.success(), "simulated reboot eject failed");
+        "survives reboot",
+    );
+    diskutil(&["eject".as_ref(), ws_b.as_os_str()]);
     assert!(!ws_b.exists());
 
-    let gc_json: Value =
-        serde_json::from_str(&h.bayou_ok(&h.host_repo, &["--json", "gc"])).unwrap();
+    let gc_json = h.bayou_json(&h.host_repo, &["gc"]);
     assert_eq!(
         gc_json["stale_workspaces_removed"]
             .as_array()
@@ -288,12 +306,16 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
         serde_json::json!(["monorepo/fix-b"])
     );
 
-    let burn_unmounted = h.bayou(&h.host_repo, &["burn", "fix-b"]);
-    assert_eq!(burn_unmounted.status.code(), Some(3));
+    assert_eq!(
+        h.bayou(&h.host_repo, &["burn", "fix-b"]).status.code(),
+        Some(3)
+    );
 
     // Resume remounts cleanly with exact committed file!
-    let resumed = PathBuf::from(h.bayou_ok(&h.host_repo, &["resume", "fix-b"]));
-    assert_eq!(resumed, ws_b);
+    assert_eq!(
+        PathBuf::from(h.bayou_ok(&h.host_repo, &["resume", "fix-b"])),
+        ws_b
+    );
     assert_eq!(
         fs::read_to_string(ws_b.join("packages/billing/index.ts")).unwrap(),
         "export const version = 77;\n"
@@ -306,81 +328,59 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
     )
     .unwrap();
     git(&ws_b, &["stash", "push", "-q", "-m", "saved-stash"]);
-    let stash_save_refused = h.bayou(
-        &h.host_repo,
-        &["--json", "burn", "fix-b", "--save", "recovered-reboot"],
+    assert_eq!(
+        h.bayou(
+            &h.host_repo,
+            &["--json", "burn", "fix-b", "--save", "recovered-reboot"]
+        )
+        .status
+        .code(),
+        Some(3)
     );
-    assert_eq!(stash_save_refused.status.code(), Some(3));
     git(&ws_b, &["stash", "drop", "-q"]);
 
     // Mount a FOREIGN ASIF disk image at ws_b's mount point after ejecting ws_b ->
     // `bayou burn fix-b --force` MUST refuse to touch the foreign volume or delete ws_b's shadow!
-    assert!(
-        Command::new("/usr/sbin/diskutil")
-            .arg("eject")
-            .arg(&ws_b)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    diskutil(&["eject".as_ref(), ws_b.as_os_str()]);
     let stranger_img = h._tmp.path().join("stranger.asif");
+    diskutil(&[
+        "image".as_ref(),
+        "create".as_ref(),
+        "blank".as_ref(),
+        "--format".as_ref(),
+        "ASIF".as_ref(),
+        "--size".as_ref(),
+        "64m".as_ref(),
+        "--volumeName".as_ref(),
+        "bayou-stranger".as_ref(),
+        "-fs".as_ref(),
+        "APFS".as_ref(),
+        stranger_img.as_os_str(),
+    ]);
+    diskutil(&[
+        "image".as_ref(),
+        "attach".as_ref(),
+        "--nobrowse".as_ref(),
+        "--mountPoint".as_ref(),
+        ws_b.as_os_str(),
+        stranger_img.as_os_str(),
+    ]);
     assert!(
-        Command::new("/usr/sbin/diskutil")
-            .args([
-                "image",
-                "create",
-                "blank",
-                "--format",
-                "ASIF",
-                "--size",
-                "64m",
-                "--volumeName",
-                "bayou-stranger",
-                "-fs",
-                "APFS",
-            ])
-            .arg(&stranger_img)
-            .output()
-            .unwrap()
+        !h.bayou(&h.host_repo, &["--json", "burn", "fix-b", "--force"])
             .status
             .success()
-    );
-    assert!(
-        Command::new("/usr/sbin/diskutil")
-            .args(["image", "attach", "--nobrowse", "--mountPoint"])
-            .arg(&ws_b)
-            .arg(&stranger_img)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
-    let foreign_burn = h.bayou(&h.host_repo, &["--json", "burn", "fix-b", "--force"]);
-    assert!(
-        !foreign_burn.status.success(),
-        "burn --force must refuse when a foreign volume is mounted at ws_b"
     );
     assert!(
         ws_b.exists(),
         "foreign volume must remain mounted untouched"
     );
-    assert!(
-        Command::new("/usr/sbin/diskutil")
-            .arg("eject")
-            .arg(&ws_b)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    diskutil(&["eject".as_ref(), ws_b.as_os_str()]);
 
     // Now test `burn --save` directly on the UNMOUNTED workspace and verify independent SHA!
-    let burn_save: Value = serde_json::from_str(&h.bayou_ok(
+    let burn_save = h.bayou_json(
         &h.host_repo,
-        &["--json", "burn", "fix-b", "--save", "recovered-reboot"],
-    ))
-    .unwrap();
+        &["burn", "fix-b", "--save", "recovered-reboot"],
+    );
     assert_eq!(burn_save["saved_branch"], "recovered-reboot");
     assert_eq!(burn_save["saved_commit"], expected_reboot_sha);
     assert_eq!(
@@ -389,7 +389,7 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
     );
 
     // 6. Fork with stacked ASIF shadows + busy mount refusal vs forced termination with bounded exit!
-    let ws_parent = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "parent-ws"]));
+    let ws_parent = h.new_ws("parent-ws");
     fs::write(ws_parent.join("checkpoint.txt"), "shared-state\n").unwrap();
     let ws_child =
         PathBuf::from(h.bayou_ok(&h.host_repo, &["fork", "parent-ws", "--name", "child-ws"]));
@@ -417,9 +417,7 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
         .unwrap();
     std::thread::sleep(Duration::from_millis(150));
 
-    let busy_burn = h.bayou(&h.host_repo, &["--json", "burn", "child-ws"]);
-    assert_eq!(busy_burn.status.code(), Some(6));
-    let busy_json: Value = serde_json::from_slice(&busy_burn.stdout).unwrap();
+    let busy_json = h.bayou_err_json(&h.host_repo, &["burn", "child-ws"], 6);
     assert_eq!(busy_json["error"]["kind"], "busy_workspace");
 
     let t0 = Instant::now();
@@ -456,48 +454,43 @@ warm_cmd = "{bin_exe} gc && echo warmed >> node_modules/.warm_log"
         ),
     )
     .unwrap();
-    fs::write(
-        h.host_repo.join("packages/billing/index.ts"),
+    commit_file(
+        &h.host_repo,
+        "packages/billing/index.ts",
         "export const version = 10;\n",
-    )
-    .unwrap();
-    git(&h.host_repo, &["add", "."]);
-    git(&h.host_repo, &["commit", "-q", "-m", "upstream v10"]);
+        "upstream v10",
+    );
     git(&h.host_repo, &["push", "-q", "origin", "main"]);
-    let sync1: Value =
-        serde_json::from_str(&h.bayou_ok(&h.host_repo, &["--json", "sync"])).unwrap();
+    let sync1 = h.bayou_json(&h.host_repo, &["sync"]);
     assert_eq!(sync1["updated"], true);
     assert_eq!(sync1["compacted"], false);
     assert_eq!(sync1["sync_depth"], 1);
 
     // Verify spawning off sync1 works (meaning overlapping `bayou gc` did NOT delete sync1 artifacts)!
-    let ws_after_sync1 = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "post-sync1"]));
+    let ws_after_sync1 = h.new_ws("post-sync1");
     assert_eq!(
         fs::read_to_string(ws_after_sync1.join("packages/billing/index.ts")).unwrap(),
         "export const version = 10;\n"
     );
     h.bayou_ok(&h.host_repo, &["burn", "post-sync1"]);
 
-    fs::write(
-        h.host_repo.join("packages/billing/index.ts"),
+    commit_file(
+        &h.host_repo,
+        "packages/billing/index.ts",
         "export const version = 11;\n",
-    )
-    .unwrap();
-    git(&h.host_repo, &["add", "."]);
-    git(&h.host_repo, &["commit", "-q", "-m", "upstream v11"]);
+        "upstream v11",
+    );
     git(&h.host_repo, &["push", "-q", "origin", "main"]);
-    let sync2: Value =
-        serde_json::from_str(&h.bayou_ok(&h.host_repo, &["--json", "sync"])).unwrap();
+    let sync2 = h.bayou_json(&h.host_repo, &["sync"]);
     assert_eq!(sync2["updated"], true);
     assert_eq!(sync2["compacted"], true);
     assert_eq!(sync2["sync_depth"], 0);
 
     // 8. `bayou --json run` keeps stdout strictly valid JSON even when child prints noisy output,
     // and verifies persisted warm_cmd ran during init + sync1 + sync2 (3 lines in .warm_log)!
-    let run_json_raw = h.bayou_ok(
+    let run_json = h.bayou_json(
         &h.host_repo,
         &[
-            "--json",
             "run",
             "--",
             "/bin/sh",
@@ -505,16 +498,12 @@ warm_cmd = "{bin_exe} gc && echo warmed >> node_modules/.warm_log"
             "echo NOISY_STDOUT; test $(wc -l < node_modules/.warm_log) -eq 3 && grep -q 'version = 11' packages/billing/index.ts",
         ],
     );
-    let run_json: Value = serde_json::from_str(&run_json_raw).expect("valid JSON on stdout");
     assert_eq!(run_json["exit_code"], 0);
     assert_eq!(run_json["burned"], true);
 
     // 9. CLI `--json` parse errors emit structured JSON (exit 2), and Claude hooks reject
     // malformed JSON, preserve dirty workspaces on remove, and burn clean workspaces idempotently!
-    let bad_cli = h.bayou(&h.host_repo, &["--json", "burn", "--no-such-flag"]);
-    assert_eq!(bad_cli.status.code(), Some(2));
-    let bad_cli_json: Value =
-        serde_json::from_slice(&bad_cli.stdout).expect("valid JSON parse error");
+    let bad_cli_json = h.bayou_err_json(&h.host_repo, &["burn", "--no-such-flag"], 2);
     assert_eq!(bad_cli_json["error"]["kind"], "invalid_input");
 
     let bad_hook = h.bayou_with_stdin(&h.host_repo, &["hook", "claude-create"], "{bad json");
@@ -611,14 +600,18 @@ test -z "${{BAYOU_EXPORTED_VARS:-}}"
     }
 
     // 11. Clean remove_repo leaves zero state and removes backing files on disk!
-    let rm_json: Value =
-        serde_json::from_str(&h.bayou_ok(&h.host_repo, &["--json", "repos", "remove", "monorepo"]))
-            .unwrap();
-    assert_eq!(rm_json["repo"], "monorepo");
+    assert_eq!(
+        h.bayou_json(&h.host_repo, &["repos", "remove", "monorepo"])["repo"],
+        "monorepo"
+    );
     assert!(!h.bayou_home.join("bases/monorepo").exists());
-    let repos_after: Value =
-        serde_json::from_str(&h.bayou_ok(&h.host_repo, &["--json", "repos"])).unwrap();
-    assert_eq!(repos_after.as_array().unwrap().len(), 0);
+    assert_eq!(
+        h.bayou_json(&h.host_repo, &["repos"])
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
 }
 
 #[test]
@@ -631,21 +624,19 @@ fn real_macos_asif_volume_modtime_backdated_edit_kite_refs_and_dirty_base() {
     h.bayou_ok(&h.host_repo, &["init"]);
 
     // 1. Clean untouched workspace uses O(1) volume_modtime fast path in `ls` and `burn`.
-    let ws_clean = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "untouched"]));
-    let ls_json: Value =
-        serde_json::from_str(&h.bayou_ok(&h.host_repo, &["--json", "ls"])).unwrap();
+    let ws_clean = h.new_ws("untouched");
+    let ls_json = h.bayou_json(&h.host_repo, &["ls"]);
     assert_eq!(ls_json[0]["git_status"]["dirty_files"], 0);
     assert_eq!(ls_json[0]["git_status"]["untracked_files"], 0);
     h.bayou_ok(&h.host_repo, &["burn", "untouched"]);
     assert!(!ws_clean.exists());
 
     // 2. Same-size backdated overwrite on a real ASIF workspace MUST still be caught by `bayou burn`!
-    let ws_edit = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "backdated"]));
+    let ws_edit = h.new_ws("backdated");
     let target = ws_edit.join("packages/billing/index.ts");
     let orig_meta = fs::metadata(&target).unwrap();
-    let orig_len = orig_meta.len();
     let replacement = "export const version = 9;\n";
-    assert_eq!(replacement.len() as u64, orig_len);
+    assert_eq!(replacement.len() as u64, orig_meta.len());
     fs::write(&target, replacement).unwrap();
     // Restore exact original atime & mtime to try to fool mtime+size checks!
     let c_target = CString::new(target.as_os_str().as_bytes()).unwrap();
@@ -664,30 +655,24 @@ fn real_macos_asif_volume_modtime_backdated_edit_kite_refs_and_dirty_base() {
         unsafe { libc::utimensat(libc::AT_FDCWD, c_target.as_ptr(), times.as_ptr(), 0) },
         0
     );
-    let refused_backdated = h.bayou(&h.host_repo, &["--json", "burn", "backdated"]);
-    assert_eq!(
-        refused_backdated.status.code(),
-        Some(3),
-        "backdated same-size edit MUST block burn"
-    );
+    h.bayou_err_json(&h.host_repo, &["burn", "backdated"], 3);
     h.bayou_ok(&h.host_repo, &["burn", "backdated", "--force"]);
 
     // 3. Kite `refs/kite/*` undo refs after committing & pushing MUST allow clean `bayou burn`!
-    let ws_kite = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "feat/kite-clean"]));
-    fs::write(
-        ws_kite.join("packages/billing/index.ts"),
-        "export const version = 42;\n",
-    )
-    .unwrap();
-    git(&ws_kite, &["add", "."]);
-    git(&ws_kite, &["commit", "-q", "-m", "[kite] save"]);
-    let save_sha = git(&ws_kite, &["rev-parse", "HEAD"]);
-    git(&ws_kite, &["update-ref", "refs/kite/pre_land", &save_sha]);
-    git(&ws_kite, &["update-ref", "refs/kite/land_state", &save_sha]);
-    git(
+    let ws_kite = h.new_ws("feat/kite-clean");
+    let save_sha = commit_file(
         &ws_kite,
-        &["update-ref", "refs/kite/keepalive/1796640000", &save_sha],
+        "packages/billing/index.ts",
+        "export const version = 42;\n",
+        "[kite] save",
     );
+    for r in [
+        "refs/kite/pre_land",
+        "refs/kite/land_state",
+        "refs/kite/keepalive/1796640000",
+    ] {
+        git(&ws_kite, &["update-ref", r, &save_sha]);
+    }
     git(
         &ws_kite,
         &["commit", "--amend", "-q", "-m", "feat: kite shipped"],
@@ -701,13 +686,8 @@ fn real_macos_asif_volume_modtime_backdated_edit_kite_refs_and_dirty_base() {
     h.bayou_ok(&h.host_repo, &["repos", "remove", "monorepo"]);
     fs::write(h.host_repo.join("untracked_note.txt"), "do not ignore\n").unwrap();
     h.bayou_ok(&h.host_repo, &["init"]);
-    let ws_dirty_base = PathBuf::from(h.bayou_ok(&h.host_repo, &["new", "dirty-base"]));
-    let refused_dirty_base = h.bayou(&h.host_repo, &["--json", "burn", "dirty-base"]);
-    assert_eq!(
-        refused_dirty_base.status.code(),
-        Some(3),
-        "untouched workspace from base containing untracked non-ignored file must refuse burn"
-    );
+    let ws_dirty_base = h.new_ws("dirty-base");
+    h.bayou_err_json(&h.host_repo, &["burn", "dirty-base"], 3);
     assert!(ws_dirty_base.exists());
     h.bayou_ok(&h.host_repo, &["burn", "dirty-base", "--force"]);
 }
