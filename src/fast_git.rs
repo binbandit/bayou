@@ -267,12 +267,12 @@ fn read_be_u16(bytes: &[u8], offset: usize) -> Option<u16> {
 }
 
 #[cfg(target_os = "macos")]
-fn ne_u32(b: &[u8], o: usize) -> u32 {
+pub(crate) fn ne_u32(b: &[u8], o: usize) -> u32 {
     u32::from_ne_bytes(b[o..o + 4].try_into().unwrap())
 }
 
 #[cfg(target_os = "macos")]
-fn ne_i32(b: &[u8], o: usize) -> i32 {
+pub(crate) fn ne_i32(b: &[u8], o: usize) -> i32 {
     i32::from_ne_bytes(b[o..o + 4].try_into().unwrap())
 }
 
@@ -282,7 +282,7 @@ fn ne_u64(b: &[u8], o: usize) -> u64 {
 }
 
 #[cfg(target_os = "macos")]
-fn ne_i64(b: &[u8], o: usize) -> i64 {
+pub(crate) fn ne_i64(b: &[u8], o: usize) -> i64 {
     i64::from_ne_bytes(b[o..o + 8].try_into().unwrap())
 }
 
@@ -305,7 +305,7 @@ fn read_git_varint(bytes: &[u8], pos: &mut usize, limit: usize) -> Option<usize>
     Some(val)
 }
 
-fn hex_encode(bytes: &[u8]) -> String {
+pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
@@ -370,9 +370,112 @@ fn compute_hash(data: &[u8], hash_len: usize) -> Option<Vec<u8>> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn compute_hash(_data: &[u8], _hash_len: usize) -> Option<Vec<u8>> {
-    None
+/// Clamped hardware worker thread count for parallel filesystem traversals.
+pub(crate) fn worker_count(max_workers: usize) -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, max_workers))
+        .unwrap_or(4.min(max_workers))
+}
+
+/// Bounded-worker parallel breadth-first traversal starting from `initial`, cancelling remaining
+/// workers on the first error and merging per-worker local state via `finish_local`.
+pub(crate) fn parallel_bfs<J: Send, L>(
+    workers: usize,
+    initial: J,
+    init_local: impl Fn() -> L + Sync,
+    step: impl Fn(J, &mut L) -> Result<Vec<J>> + Sync,
+    finish_local: impl Fn(L) + Sync,
+) -> Result<()> {
+    struct State<J> {
+        queue: VecDeque<J>,
+        active: usize,
+        failed: bool,
+    }
+    let state = Mutex::new(State {
+        queue: VecDeque::from([initial]),
+        active: 0,
+        failed: false,
+    });
+    let cvar = std::sync::Condvar::new();
+    let first_err: Mutex<Option<BayouError>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| {
+                let mut local = init_local();
+                loop {
+                    let job = {
+                        let mut st = state.lock().unwrap();
+                        loop {
+                            if st.failed {
+                                break None;
+                            }
+                            if let Some(j) = st.queue.pop_front() {
+                                st.active += 1;
+                                break Some(j);
+                            }
+                            if st.active == 0 {
+                                break None;
+                            }
+                            st = cvar.wait(st).unwrap();
+                        }
+                    };
+                    let Some(job) = job else { break };
+                    let res = step(job, &mut local);
+                    let mut st = state.lock().unwrap();
+                    match res {
+                        Ok(next) => st.queue.extend(next),
+                        Err(err) => {
+                            first_err.lock().unwrap().get_or_insert(err);
+                            st.failed = true;
+                        }
+                    }
+                    st.active -= 1;
+                    cvar.notify_all();
+                    if st.failed {
+                        break;
+                    }
+                }
+                finish_local(local);
+            });
+        }
+    });
+    match first_err.into_inner().unwrap() {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+fn parallel_slice<T: Sync, L>(
+    items: &[T],
+    workers: usize,
+    init_local: impl Fn() -> L + Sync,
+    mut_step: impl Fn(&T, &mut L) -> bool + Sync,
+    finish_local: impl Fn(L) + Sync,
+) {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1) {
+            scope.spawn(|| {
+                let mut local = init_local();
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= items.len() || !mut_step(&items[i], &mut local) {
+                        break;
+                    }
+                }
+                finish_local(local);
+            });
+        }
+    });
+}
+
+fn join_mount_rel(mount_point: &Path, dir_rel: &[u8]) -> PathBuf {
+    if dir_rel.is_empty() {
+        mount_point.to_path_buf()
+    } else {
+        mount_point.join(Path::new(OsStr::from_bytes(dir_rel)))
+    }
 }
 
 /// Fast macOS APFS zero-copy file clone via `clonefile(2)` (falls back to `fs::copy`).
@@ -393,7 +496,7 @@ pub fn clone_or_copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct DirEntryStat<'a> {
     name: &'a [u8],
     obj_type: ObjType,
@@ -409,11 +512,12 @@ struct DirEntryStat<'a> {
     size: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum ObjType {
     Reg,
     Dir,
     Link,
+    #[default]
     Other,
 }
 
@@ -487,6 +591,23 @@ fn for_each_dir_entry(
     }
     let _fd_guard = FdGuard(fd);
 
+    fn read_attr<'a, T>(
+        entry: &'a [u8],
+        mask: u32,
+        flag: u32,
+        cur: &mut usize,
+        size: usize,
+        parse: impl FnOnce(&'a [u8], usize) -> T,
+    ) -> Option<T> {
+        if (mask & flag) != 0 && *cur + size <= entry.len() {
+            let val = parse(entry, *cur);
+            *cur += size;
+            Some(val)
+        } else {
+            None
+        }
+    }
+
     let mut al = AttrList {
         bitmapcount: ATTR_BIT_MAP_COUNT,
         reserved: 0,
@@ -540,75 +661,61 @@ fn for_each_dir_entry(
             let ret_file = ne_u32(entry, 16);
             let mut cur = 24usize; // 4-byte len + 20-byte attribute_set_t
 
-            let mut stat = DirEntryStat {
-                name: b"",
-                obj_type: ObjType::Other,
-                dev: 0,
-                ino: 0,
-                mtime_s: 0,
-                mtime_ns: 0,
-                ctime_s: 0,
-                ctime_ns: 0,
-                uid: 0,
-                gid: 0,
-                mode_bits: 0,
-                size: 0,
-            };
+            let mut stat = DirEntryStat::default();
 
-            if (ret_common & ATTR_CMN_NAME) != 0 && cur + 8 <= entry.len() {
-                let data_off = ne_i32(entry, cur);
-                let data_len = ne_u32(entry, cur + 4) as usize;
-                let start = (cur as isize + data_off as isize) as usize;
-                if data_off >= 0 && start + data_len <= entry.len() {
-                    let raw = &entry[start..start + data_len];
-                    stat.name = raw
-                        .iter()
-                        .position(|&b| b == 0)
-                        .map_or(raw, |nul| &raw[..nul]);
+            if let Some(name) = read_attr(entry, ret_common, ATTR_CMN_NAME, &mut cur, 8, |e, c| {
+                let off = ne_i32(e, c);
+                let len = ne_u32(e, c + 4) as usize;
+                let start = (c as isize + off as isize) as usize;
+                if off >= 0 && start + len <= e.len() {
+                    let raw = &e[start..start + len];
+                    raw.iter().position(|&b| b == 0).map_or(raw, |n| &raw[..n])
+                } else {
+                    b""
                 }
-                cur += 8;
+            }) {
+                stat.name = name;
             }
-            if (ret_common & ATTR_CMN_DEVID) != 0 && cur + 4 <= entry.len() {
-                stat.dev = ne_i32(entry, cur) as u64;
-                cur += 4;
+            if let Some(v) = read_attr(entry, ret_common, ATTR_CMN_DEVID, &mut cur, 4, ne_i32) {
+                stat.dev = v as u64;
             }
-            if (ret_common & ATTR_CMN_OBJTYPE) != 0 && cur + 4 <= entry.len() {
-                stat.obj_type = match ne_u32(entry, cur) {
+            if let Some(v) = read_attr(entry, ret_common, ATTR_CMN_OBJTYPE, &mut cur, 4, ne_u32) {
+                stat.obj_type = match v {
                     VREG => ObjType::Reg,
                     VDIR => ObjType::Dir,
                     VLNK => ObjType::Link,
                     _ => ObjType::Other,
                 };
-                cur += 4;
             }
-            if (ret_common & ATTR_CMN_MODTIME) != 0 && cur + 16 <= entry.len() {
-                stat.mtime_s = ne_i64(entry, cur);
-                stat.mtime_ns = ne_i64(entry, cur + 8);
-                cur += 16;
+            if let Some((s, ns)) =
+                read_attr(entry, ret_common, ATTR_CMN_MODTIME, &mut cur, 16, |e, c| {
+                    (ne_i64(e, c), ne_i64(e, c + 8))
+                })
+            {
+                (stat.mtime_s, stat.mtime_ns) = (s, ns);
             }
-            if (ret_common & ATTR_CMN_CHGTIME) != 0 && cur + 16 <= entry.len() {
-                stat.ctime_s = ne_i64(entry, cur);
-                stat.ctime_ns = ne_i64(entry, cur + 8);
-                cur += 16;
+            if let Some((s, ns)) =
+                read_attr(entry, ret_common, ATTR_CMN_CHGTIME, &mut cur, 16, |e, c| {
+                    (ne_i64(e, c), ne_i64(e, c + 8))
+                })
+            {
+                (stat.ctime_s, stat.ctime_ns) = (s, ns);
             }
-            if (ret_common & ATTR_CMN_OWNERID) != 0 && cur + 4 <= entry.len() {
-                stat.uid = ne_u32(entry, cur);
-                cur += 4;
+            if let Some(v) = read_attr(entry, ret_common, ATTR_CMN_OWNERID, &mut cur, 4, ne_u32) {
+                stat.uid = v;
             }
-            if (ret_common & ATTR_CMN_GRPID) != 0 && cur + 4 <= entry.len() {
-                stat.gid = ne_u32(entry, cur);
-                cur += 4;
+            if let Some(v) = read_attr(entry, ret_common, ATTR_CMN_GRPID, &mut cur, 4, ne_u32) {
+                stat.gid = v;
             }
-            if (ret_common & ATTR_CMN_ACCESSMASK) != 0 && cur + 4 <= entry.len() {
-                stat.mode_bits = ne_u32(entry, cur);
-                cur += 4;
+            if let Some(v) = read_attr(entry, ret_common, ATTR_CMN_ACCESSMASK, &mut cur, 4, ne_u32)
+            {
+                stat.mode_bits = v;
             }
-            if (ret_common & ATTR_CMN_FILEID) != 0 && cur + 8 <= entry.len() {
-                stat.ino = ne_u64(entry, cur);
-                cur += 8;
+            if let Some(v) = read_attr(entry, ret_common, ATTR_CMN_FILEID, &mut cur, 8, ne_u64) {
+                stat.ino = v;
             }
-            if (ret_file & ATTR_FILE_DATALENGTH) != 0 && cur + 8 <= entry.len() {
-                stat.size = ne_i64(entry, cur).max(0) as u64;
+            if let Some(v) = read_attr(entry, ret_file, ATTR_FILE_DATALENGTH, &mut cur, 8, ne_i64) {
+                stat.size = v.max(0) as u64;
             } else if stat.obj_type == ObjType::Link
                 && !stat.name.is_empty()
                 && let Ok(meta) = fs::symlink_metadata(dir_path.join(OsStr::from_bytes(stat.name)))
@@ -623,44 +730,6 @@ fn for_each_dir_entry(
         }
     }
 
-    Ok(())
-}
-
-#[cfg(not(target_os = "macos"))]
-fn for_each_dir_entry(
-    dir_path: &Path,
-    _buf: &mut [u8],
-    mut f: impl FnMut(DirEntryStat<'_>),
-) -> io::Result<()> {
-    for entry in fs::read_dir(dir_path)? {
-        let entry = entry?;
-        let name = entry.file_name().into_vec();
-        let meta = fs::symlink_metadata(entry.path())?;
-        let ft = meta.file_type();
-        let obj_type = if ft.is_file() {
-            ObjType::Reg
-        } else if ft.is_dir() {
-            ObjType::Dir
-        } else if ft.is_symlink() {
-            ObjType::Link
-        } else {
-            ObjType::Other
-        };
-        f(DirEntryStat {
-            name: &name,
-            obj_type,
-            dev: meta.dev(),
-            ino: meta.ino(),
-            mtime_s: meta.mtime(),
-            mtime_ns: meta.mtime_nsec(),
-            ctime_s: meta.ctime(),
-            ctime_ns: meta.ctime_nsec(),
-            uid: meta.uid(),
-            gid: meta.gid(),
-            mode_bits: meta.permissions().mode(),
-            size: meta.size(),
-        });
-    }
     Ok(())
 }
 
@@ -770,88 +839,72 @@ pub fn stamp_index_stats(
 
         let dir_index = build_dir_index(&parsed.entries);
         let dirs: Vec<&[u8]> = dir_index.files_by_dir.keys().copied().collect();
-        let next_dir = std::sync::atomic::AtomicUsize::new(0);
         let updates: Mutex<Vec<(usize, [u8; 40])>> =
             Mutex::new(Vec::with_capacity(parsed.entries.len()));
         let mismatch = std::sync::atomic::AtomicBool::new(false);
 
-        let worker_count = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 16))
-            .unwrap_or(4);
-
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| {
-                    let mut buf = vec![0u8; 64 * 1024];
-                    let mut local_updates = Vec::new();
-                    loop {
-                        if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        let idx = next_dir.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= dirs.len() {
-                            break;
-                        }
-                        let dir_rel = dirs[idx];
-                        let Some(expected_list) = dir_index.files_by_dir.get(dir_rel) else {
-                            continue;
-                        };
-                        let full_dir = if dir_rel.is_empty() {
-                            mount_point.to_path_buf()
-                        } else {
-                            mount_point.join(Path::new(OsStr::from_bytes(dir_rel)))
-                        };
-                        let mut seen = 0usize;
-                        let mut failed = false;
-                        let res = for_each_dir_entry(&full_dir, &mut buf, |d| {
-                            if failed {
-                                return;
-                            }
-                            let Some(entry) = lookup_sorted_entry(expected_list, d.name) else {
-                                return;
-                            };
-                            // Verify type, size, and mtime still match the clean host index entry
-                            // so a concurrent edit during seeding falls back to `git checkout`.
-                            if !mode_matches_stat(entry.mode, &d)
-                                || (d.size as u32) != entry.size
-                                || (d.mtime_s as u32) != entry.mtime_s
-                                || (d.mtime_ns as u32) != entry.mtime_ns
-                            {
-                                failed = true;
-                                return;
-                            }
-                            seen += 1;
-                            let mut stat_buf = [0u8; 40];
-                            let fields = [
-                                d.ctime_s as u32,
-                                d.ctime_ns as u32,
-                                d.mtime_s as u32,
-                                d.mtime_ns as u32,
-                                d.dev as u32,
-                                d.ino as u32,
-                                entry.mode,
-                                d.uid,
-                                d.gid,
-                                d.size as u32,
-                            ];
-                            for (chunk, val) in
-                                stat_buf.as_chunks_mut::<4>().0.iter_mut().zip(fields)
-                            {
-                                *chunk = val.to_be_bytes();
-                            }
-                            local_updates.push((entry.stat_offset, stat_buf));
-                        });
-                        if res.is_err() || failed || seen != expected_list.len() {
-                            mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
-                            break;
-                        }
+        parallel_slice(
+            &dirs,
+            worker_count(16),
+            || (vec![0u8; 64 * 1024], Vec::<(usize, [u8; 40])>::new()),
+            |&dir_rel, (buf, local_updates)| {
+                if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                let Some(expected_list) = dir_index.files_by_dir.get(dir_rel) else {
+                    return true;
+                };
+                let full_dir = join_mount_rel(mount_point, dir_rel);
+                let mut seen = 0usize;
+                let mut failed = false;
+                let res = for_each_dir_entry(&full_dir, buf, |d| {
+                    if failed {
+                        return;
                     }
-                    if !local_updates.is_empty() {
-                        updates.lock().unwrap().extend(local_updates);
+                    let Some(entry) = lookup_sorted_entry(expected_list, d.name) else {
+                        return;
+                    };
+                    // Verify type, size, and mtime still match the clean host index entry
+                    // so a concurrent edit during seeding falls back to `git checkout`.
+                    if !mode_matches_stat(entry.mode, &d)
+                        || (d.size as u32) != entry.size
+                        || (d.mtime_s as u32) != entry.mtime_s
+                        || (d.mtime_ns as u32) != entry.mtime_ns
+                    {
+                        failed = true;
+                        return;
                     }
+                    seen += 1;
+                    let mut stat_buf = [0u8; 40];
+                    let fields = [
+                        d.ctime_s as u32,
+                        d.ctime_ns as u32,
+                        d.mtime_s as u32,
+                        d.mtime_ns as u32,
+                        d.dev as u32,
+                        d.ino as u32,
+                        entry.mode,
+                        d.uid,
+                        d.gid,
+                        d.size as u32,
+                    ];
+                    for (chunk, val) in stat_buf.as_chunks_mut::<4>().0.iter_mut().zip(fields) {
+                        *chunk = val.to_be_bytes();
+                    }
+                    local_updates.push((entry.stat_offset, stat_buf));
                 });
-            }
-        });
+                if res.is_err() || failed || seen != expected_list.len() {
+                    mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
+                true
+            },
+            |(_, local_updates)| {
+                if !local_updates.is_empty() {
+                    updates.lock().unwrap().extend(local_updates);
+                }
+            },
+        );
 
         if mismatch.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(false);
@@ -980,199 +1033,142 @@ pub fn inspect_workspace_fast(
     // 2. Parallel working-tree scan via `getattrlistbulk(2)`.
     let mount_dev = fs::metadata(mount_point)?.dev();
     let dir_index = build_dir_index(&parsed.entries);
-
-    struct WalkState<'a> {
-        queue: VecDeque<&'a [u8]>,
-        active_workers: usize,
-        failed: bool,
-    }
-
-    let walk = Mutex::new(WalkState {
-        queue: VecDeque::from([&b""[..]]),
-        active_workers: 0,
-        failed: false,
-    });
-    let cvar = std::sync::Condvar::new();
     let visited_dirs: Mutex<HashSet<&[u8]>> =
         Mutex::new(HashSet::with_capacity(dir_index.files_by_dir.len()));
     let missing_tracked = Mutex::new(0usize);
     let dirty_candidates: Mutex<Vec<DirtyCandidate>> = Mutex::new(Vec::new());
     let untracked_candidates: Mutex<Vec<UntrackedCandidate>> = Mutex::new(Vec::new());
-    let fatal_err: Mutex<Option<BayouError>> = Mutex::new(None);
 
-    let worker_count = if dir_index.tracked_dirs.len() <= 8 {
+    struct WalkLocal<'a> {
+        buf: Vec<u8>,
+        child_buf: Vec<u8>,
+        visited: Vec<&'a [u8]>,
+        missing: usize,
+        dirty: Vec<DirtyCandidate>,
+        untracked: Vec<UntrackedCandidate>,
+    }
+
+    let workers = if dir_index.tracked_dirs.len() <= 8 {
         1
     } else {
-        std::thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 16))
-            .unwrap_or(4)
+        worker_count(16)
     };
+    parallel_bfs(
+        workers,
+        &b""[..],
+        || WalkLocal {
+            buf: vec![0u8; 64 * 1024],
+            child_buf: Vec::with_capacity(256),
+            visited: Vec::new(),
+            missing: 0,
+            dirty: Vec::new(),
+            untracked: Vec::new(),
+        },
+        |dir_rel, local| {
+            let full_dir = join_mount_rel(mount_point, dir_rel);
+            let expected_files = dir_index.files_by_dir.get(dir_rel);
+            let mut seen_count = 0usize;
+            let mut new_subdirs = Vec::new();
 
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                let mut buf = vec![0u8; 64 * 1024];
-                let mut child_buf = Vec::with_capacity(256);
-                let mut local_visited = Vec::new();
-                let mut local_missing = 0usize;
-                let mut local_dirty = Vec::new();
-                let mut local_untracked = Vec::new();
-
-                loop {
-                    let dir_rel = {
-                        let mut st = walk.lock().unwrap();
-                        loop {
-                            if st.failed {
-                                break None;
-                            }
-                            if let Some(d) = st.queue.pop_front() {
-                                st.active_workers += 1;
-                                break Some(d);
-                            }
-                            if st.active_workers == 0 {
-                                break None;
-                            }
-                            st = cvar.wait(st).unwrap();
-                        }
-                    };
-                    let Some(dir_rel) = dir_rel else {
-                        break;
-                    };
-
-                    let full_dir = if dir_rel.is_empty() {
-                        mount_point.to_path_buf()
-                    } else {
-                        mount_point.join(Path::new(OsStr::from_bytes(dir_rel)))
-                    };
-
-                    let expected_files = dir_index.files_by_dir.get(dir_rel);
-                    let mut seen_count = 0usize;
-                    let mut new_subdirs = Vec::new();
-
-                    match for_each_dir_entry(&full_dir, &mut buf, |d| {
-                        if dir_rel.is_empty() && d.name == b".git" {
-                            return;
-                        }
-
-                        if let Some(entry) =
-                            expected_files.and_then(|list| lookup_sorted_entry(list, d.name))
-                        {
-                            seen_count += 1;
-                            if entry.mode == 0o160000 {
-                                // A gitlink must remain an empty directory (initialized submodules
-                                // are checked via `count_submodules_fast`). Replacing it with a
-                                // regular file/symlink is a typechange (` T`), and placing files
-                                // inside an uninitialized gitlink dir is untracked work.
-                                if d.obj_type != ObjType::Dir || d.dev != mount_dev {
-                                    local_dirty.push(DirtyCandidate {
-                                        path: entry.path.to_vec(),
-                                        mode: entry.mode,
-                                        oid_hex: hex_encode(&entry.oid[..hash_len]),
-                                    });
-                                } else {
-                                    local_untracked.push(UntrackedCandidate {
-                                        path: entry.path.to_vec(),
-                                        is_dir: true,
-                                    });
-                                }
-                                return;
-                            }
-                            if d.dev != mount_dev
-                                || !stat_matches_index_entry(&d, entry, index_mtime, strict)
-                            {
-                                local_dirty.push(DirtyCandidate {
-                                    path: entry.path.to_vec(),
-                                    mode: entry.mode,
-                                    oid_hex: hex_encode(&entry.oid[..hash_len]),
-                                });
-                            }
-                            return;
-                        }
-
-                        // Skip known macOS / bayou root excludes when not tracked.
-                        if dir_rel.is_empty() && ROOT_EXCLUDED_NAMES.contains(&d.name) {
-                            return;
-                        }
-
-                        child_buf.clear();
-                        if !dir_rel.is_empty() {
-                            child_buf.extend_from_slice(dir_rel);
-                            child_buf.push(b'/');
-                        }
-                        child_buf.extend_from_slice(d.name);
-
-                        if d.obj_type == ObjType::Dir
-                            && let Some(&tracked_slice) =
-                                dir_index.tracked_dirs.get(child_buf.as_slice())
-                        {
-                            if d.dev != mount_dev {
-                                local_untracked.push(UntrackedCandidate {
-                                    path: child_buf.clone(),
-                                    is_dir: true,
-                                });
-                            } else {
-                                new_subdirs.push(tracked_slice);
-                            }
+            for_each_dir_entry(&full_dir, &mut local.buf, |d| {
+                if dir_rel.is_empty() && d.name == b".git" {
+                    return;
+                }
+                if let Some(entry) =
+                    expected_files.and_then(|list| lookup_sorted_entry(list, d.name))
+                {
+                    seen_count += 1;
+                    if entry.mode == 0o160000 {
+                        // A gitlink must remain an empty directory (initialized submodules are
+                        // checked via `count_initialized_submodules`). Replacing it with a file
+                        // or symlink is a typechange (` T`), and inner files are untracked work.
+                        if d.obj_type != ObjType::Dir || d.dev != mount_dev {
+                            local.dirty.push(DirtyCandidate {
+                                path: entry.path.to_vec(),
+                                mode: entry.mode,
+                                oid_hex: hex_encode(&entry.oid[..hash_len]),
+                            });
                         } else {
-                            local_untracked.push(UntrackedCandidate {
-                                path: child_buf.clone(),
-                                is_dir: d.obj_type == ObjType::Dir,
+                            local.untracked.push(UntrackedCandidate {
+                                path: entry.path.to_vec(),
+                                is_dir: true,
                             });
                         }
-                    }) {
-                        Ok(()) => {
-                            if expected_files.is_some() {
-                                local_visited.push(dir_rel);
-                            }
-                            if let Some(expected_list) = expected_files
-                                && seen_count < expected_list.len()
-                            {
-                                local_missing += expected_list.len() - seen_count;
-                            }
-
-                            let mut st = walk.lock().unwrap();
-                            for sub in new_subdirs {
-                                st.queue.push_back(sub);
-                            }
-                            st.active_workers -= 1;
-                            cvar.notify_all();
-                        }
-                        Err(err) => {
-                            let mut ferr = fatal_err.lock().unwrap();
-                            if ferr.is_none() {
-                                *ferr = Some(BayouError::Git(format!(
-                                    "cannot inspect directory '{}': {err}",
-                                    full_dir.display()
-                                )));
-                            }
-                            let mut st = walk.lock().unwrap();
-                            st.failed = true;
-                            st.active_workers -= 1;
-                            cvar.notify_all();
-                            break;
-                        }
+                        return;
                     }
+                    if d.dev != mount_dev
+                        || !stat_matches_index_entry(&d, entry, index_mtime, strict)
+                    {
+                        local.dirty.push(DirtyCandidate {
+                            path: entry.path.to_vec(),
+                            mode: entry.mode,
+                            oid_hex: hex_encode(&entry.oid[..hash_len]),
+                        });
+                    }
+                    return;
+                }
+                if dir_rel.is_empty() && ROOT_EXCLUDED_NAMES.contains(&d.name) {
+                    return;
                 }
 
-                if !local_visited.is_empty() {
-                    visited_dirs.lock().unwrap().extend(local_visited);
+                local.child_buf.clear();
+                if !dir_rel.is_empty() {
+                    local.child_buf.extend_from_slice(dir_rel);
+                    local.child_buf.push(b'/');
                 }
-                if local_missing > 0 {
-                    *missing_tracked.lock().unwrap() += local_missing;
-                }
-                if !local_dirty.is_empty() {
-                    dirty_candidates.lock().unwrap().extend(local_dirty);
-                }
-                if !local_untracked.is_empty() {
-                    untracked_candidates.lock().unwrap().extend(local_untracked);
-                }
-            });
-        }
-    });
+                local.child_buf.extend_from_slice(d.name);
 
-    if let Some(err) = fatal_err.into_inner().unwrap() {
-        return Err(err);
-    }
+                if d.obj_type == ObjType::Dir
+                    && let Some(&tracked_slice) =
+                        dir_index.tracked_dirs.get(local.child_buf.as_slice())
+                {
+                    if d.dev != mount_dev {
+                        local.untracked.push(UntrackedCandidate {
+                            path: local.child_buf.clone(),
+                            is_dir: true,
+                        });
+                    } else {
+                        new_subdirs.push(tracked_slice);
+                    }
+                } else {
+                    local.untracked.push(UntrackedCandidate {
+                        path: local.child_buf.clone(),
+                        is_dir: d.obj_type == ObjType::Dir,
+                    });
+                }
+            })
+            .map_err(|err| {
+                BayouError::Git(format!(
+                    "cannot inspect directory '{}': {err}",
+                    full_dir.display()
+                ))
+            })?;
+
+            if expected_files.is_some() {
+                local.visited.push(dir_rel);
+            }
+            if let Some(expected_list) = expected_files
+                && seen_count < expected_list.len()
+            {
+                local.missing += expected_list.len() - seen_count;
+            }
+            Ok(new_subdirs)
+        },
+        |local| {
+            if !local.visited.is_empty() {
+                visited_dirs.lock().unwrap().extend(local.visited);
+            }
+            if local.missing > 0 {
+                *missing_tracked.lock().unwrap() += local.missing;
+            }
+            if !local.dirty.is_empty() {
+                dirty_candidates.lock().unwrap().extend(local.dirty);
+            }
+            if !local.untracked.is_empty() {
+                untracked_candidates.lock().unwrap().extend(local.untracked);
+            }
+        },
+    )?;
 
     let visited = visited_dirs.into_inner().unwrap();
     for (dir_rel, expected_list) in &dir_index.files_by_dir {
@@ -1333,31 +1329,23 @@ fn verify_dirty_candidates(
     if candidates.len() <= 4 {
         return Ok(candidates.iter().filter(|c| is_dirty(c)).count());
     }
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 8))
-        .unwrap_or(4)
-        .min(candidates.len());
-    let next_idx = std::sync::atomic::AtomicUsize::new(0);
     let dirty_total = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                let mut local = 0usize;
-                loop {
-                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= candidates.len() {
-                        break;
-                    }
-                    if is_dirty(&candidates[i]) {
-                        local += 1;
-                    }
-                }
-                if local > 0 {
-                    dirty_total.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
-                }
-            });
-        }
-    });
+    parallel_slice(
+        candidates,
+        worker_count(8).min(candidates.len()),
+        || 0usize,
+        |c, local| {
+            if is_dirty(c) {
+                *local += 1;
+            }
+            true
+        },
+        |local| {
+            if local > 0 {
+                dirty_total.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
     Ok(dirty_total.into_inner())
 }
 
@@ -1472,53 +1460,70 @@ fn batch_check_ignore(
     Ok(ignored)
 }
 
-fn resolve_head_tree(
+fn run_git_stdout(
     mount_point: &Path,
+    args: &[&str],
     git_cmd_builder: fn(&Path) -> Command,
-) -> Result<Option<String>> {
+) -> Result<Vec<u8>> {
     let out = git_cmd_builder(mount_point)
         .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["rev-parse", "--verify", "HEAD^{tree}"])
-        .output()?;
-    if !out.status.success() {
-        return Ok(None);
-    }
-    let text = String::from_utf8_lossy(out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout));
-    Ok(Some(text.into_owned()))
-}
-
-fn count_staged_diffs(mount_point: &Path, git_cmd_builder: fn(&Path) -> Command) -> Result<usize> {
-    let out = git_cmd_builder(mount_point)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["diff-index", "--cached", "--name-only", "-z", "HEAD"])
+        .args(args)
         .output()?;
     if !out.status.success() {
         return Err(BayouError::CommandFailed {
-            cmd: "git diff-index --cached".into(),
+            cmd: format!("git {}", args.join(" ")),
             code: out.status.code(),
             stderr: String::from_utf8_lossy(&out.stderr).trim().into(),
         });
     }
-    Ok(out
-        .stdout
-        .split(|&b| b == 0)
-        .filter(|e| !e.is_empty())
-        .count())
+    Ok(out.stdout)
+}
+
+fn resolve_head_tree(
+    mount_point: &Path,
+    git_cmd_builder: fn(&Path) -> Command,
+) -> Result<Option<String>> {
+    Ok(run_git_stdout(
+        mount_point,
+        &["rev-parse", "--verify", "HEAD^{tree}"],
+        git_cmd_builder,
+    )
+    .ok()
+    .map(|out| {
+        let s = out.strip_suffix(b"\n").unwrap_or(&out);
+        String::from_utf8_lossy(s).into_owned()
+    }))
+}
+
+fn count_staged_diffs(mount_point: &Path, git_cmd_builder: fn(&Path) -> Command) -> Result<usize> {
+    let stdout = run_git_stdout(
+        mount_point,
+        &["diff-index", "--cached", "--name-only", "-z", "HEAD"],
+        git_cmd_builder,
+    )?;
+    Ok(stdout.split(|&b| b == 0).filter(|e| !e.is_empty()).count())
+}
+
+fn resolve_ref_text(git_dir: &Path, raw: &str, depth: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if is_hex_oid(trimmed) {
+        Some(trimmed.to_string())
+    } else {
+        trimmed
+            .strip_prefix("ref:")
+            .and_then(|sym| resolve_ref_file(git_dir, sym.trim(), depth))
+    }
 }
 
 fn read_head_fast(git_dir: &Path) -> Option<(String, Option<String>)> {
     let raw = fs::read_to_string(git_dir.join("HEAD")).ok()?;
-    let trimmed = raw.trim();
-    if let Some(target) = trimmed.strip_prefix("ref:") {
-        let ref_name = target.trim();
-        let sha = resolve_ref_file(git_dir, ref_name, 8)?;
-        let branch = ref_name.strip_prefix("refs/heads/").map(str::to_owned);
-        Some((sha, branch))
-    } else if is_hex_oid(trimmed) {
-        Some((trimmed.to_string(), None))
-    } else {
-        None
-    }
+    let sha = resolve_ref_text(git_dir, &raw, 8)?;
+    let branch = raw
+        .trim()
+        .strip_prefix("ref:")
+        .and_then(|t| t.trim().strip_prefix("refs/heads/"))
+        .map(str::to_owned);
+    Some((sha, branch))
 }
 
 fn for_each_packed_ref(git_dir: &Path, mut f: impl FnMut(&str, &str)) {
@@ -1539,14 +1544,10 @@ fn resolve_ref_file(git_dir: &Path, ref_name: &str, depth: usize) -> Option<Stri
     if depth == 0 {
         return None;
     }
-    if let Ok(raw) = fs::read_to_string(git_dir.join(ref_name)) {
-        let trimmed = raw.trim();
-        if is_hex_oid(trimmed) {
-            return Some(trimmed.to_string());
-        }
-        if let Some(sym) = trimmed.strip_prefix("ref:") {
-            return resolve_ref_file(git_dir, sym.trim(), depth - 1);
-        }
+    if let Ok(raw) = fs::read_to_string(git_dir.join(ref_name))
+        && let Some(oid) = resolve_ref_text(git_dir, &raw, depth - 1)
+    {
+        return Some(oid);
     }
     let mut found = None;
     for_each_packed_ref(git_dir, |name, oid| {
@@ -1607,19 +1608,11 @@ fn walk_loose_refs(
         if ft.is_dir() {
             walk_loose_refs(git_dir, &path, &full_ref, out, saw_unparseable_user_ref);
         } else if ft.is_file() {
-            if let Ok(raw) = fs::read_to_string(&path) {
-                let trimmed = raw.trim();
-                if is_hex_oid(trimmed) {
-                    out.insert(full_ref, trimmed.to_string());
-                } else if let Some(sym) = trimmed.strip_prefix("ref:") {
-                    if let Some(resolved) = resolve_ref_file(git_dir, sym.trim(), 8) {
-                        out.insert(full_ref, resolved);
-                    } else if !is_ignored_bookkeeping_ref(&full_ref) {
-                        *saw_unparseable_user_ref = true;
-                    }
-                } else if !is_ignored_bookkeeping_ref(&full_ref) {
-                    *saw_unparseable_user_ref = true;
-                }
+            let resolved = fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| resolve_ref_text(git_dir, &raw, 8));
+            if let Some(oid) = resolved {
+                out.insert(full_ref, oid);
             } else if !is_ignored_bookkeeping_ref(&full_ref) {
                 *saw_unparseable_user_ref = true;
             }
@@ -1637,18 +1630,19 @@ fn inspect_refs_fast(
     let (all_refs, saw_unparseable_user_ref) = collect_all_refs(git_dir);
 
     let stash_count = if all_refs.contains_key("refs/stash") {
-        let out = git_cmd_builder(mount_point)
-            .args(["rev-list", "--walk-reflogs", "--count", "refs/stash"])
-            .output()?;
-        if out.status.success() {
-            let parsed: usize =
-                String::from_utf8_lossy(out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout))
-                    .parse()
-                    .unwrap_or(1);
-            parsed.max(1)
-        } else {
-            1
-        }
+        run_git_stdout(
+            mount_point,
+            &["rev-list", "--walk-reflogs", "--count", "refs/stash"],
+            git_cmd_builder,
+        )
+        .ok()
+        .and_then(|out| {
+            String::from_utf8_lossy(out.strip_suffix(b"\n").unwrap_or(&out))
+                .parse::<usize>()
+                .ok()
+        })
+        .unwrap_or(1)
+        .max(1)
     } else {
         0
     };
@@ -1699,32 +1693,24 @@ pub fn rev_list_count_unpushed(
     exclude_head: bool,
     git_cmd_builder: fn(&Path) -> Command,
 ) -> Result<usize> {
-    let mut cmd = git_cmd_builder(mount_point);
-    cmd.args(["rev-list", "--count"]);
+    let mut args: Vec<String> = vec!["rev-list".into(), "--count".into()];
     if !exclude_head {
-        cmd.arg("HEAD");
+        args.push("HEAD".into());
     }
-    for exact in IGNORED_EXACT_REFS {
-        cmd.arg(format!("--exclude={exact}"));
-    }
-    for prefix in IGNORED_REF_PREFIXES {
-        cmd.arg(format!("--exclude={prefix}*"));
-    }
-    cmd.args(["--all", "--not"]);
+    args.extend(IGNORED_EXACT_REFS.iter().map(|r| format!("--exclude={r}")));
+    args.extend(
+        IGNORED_REF_PREFIXES
+            .iter()
+            .map(|p| format!("--exclude={p}*")),
+    );
+    args.extend(["--all".into(), "--not".into()]);
     if exclude_head {
-        cmd.arg("HEAD");
+        args.push("HEAD".into());
     }
-    cmd.args([base_commit, "--remotes"]);
-
-    let out = cmd.output()?;
-    if !out.status.success() {
-        return Err(BayouError::CommandFailed {
-            cmd: "git rev-list --count".into(),
-            code: out.status.code(),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().into(),
-        });
-    }
-    let text = String::from_utf8_lossy(out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout));
+    args.extend([base_commit.into(), "--remotes".into()]);
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let stdout = run_git_stdout(mount_point, &arg_refs, git_cmd_builder)?;
+    let text = String::from_utf8_lossy(stdout.strip_suffix(b"\n").unwrap_or(&stdout));
     text.parse()
         .map_err(|error| BayouError::Git(format!("invalid commit count: {error}")))
 }
@@ -1744,17 +1730,18 @@ pub fn count_initialized_submodules(
             .filter_map(std::result::Result::ok)
             .count();
     }
-    if mount_point.join(".gitmodules").exists() {
-        let out = git_cmd_builder(mount_point)
-            .args(["submodule", "status", "--recursive"])
-            .output()?;
-        if out.status.success() {
-            let active = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .filter(|l| !l.trim().is_empty() && !l.starts_with('-'))
-                .count();
-            count = count.max(active);
-        }
+    if mount_point.join(".gitmodules").exists()
+        && let Ok(stdout) = run_git_stdout(
+            mount_point,
+            &["submodule", "status", "--recursive"],
+            git_cmd_builder,
+        )
+    {
+        let active = String::from_utf8_lossy(&stdout)
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('-'))
+            .count();
+        count = count.max(active);
     }
     let populated_gitlinks = gitlink_paths
         .iter()

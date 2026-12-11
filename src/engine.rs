@@ -324,9 +324,11 @@ impl<B: StorageBackend> BayouEngine<B> {
             }
 
             let base_meta = git::materialize_base_index(
-                &host_info.objects_dir,
-                &host_info.object_format,
-                Some(&host_exclude),
+                git::RepoGitContext {
+                    objects_dir: &host_info.objects_dir,
+                    object_format: &host_info.object_format,
+                    host_exclude: Some(&host_exclude),
+                },
                 &host_info.index_path,
                 &vol.mount_point,
                 &host_info.head_sha,
@@ -502,18 +504,22 @@ impl<B: StorageBackend> BayouEngine<B> {
 
         if let Err(err) = git::setup_workspace_git(
             &vol.mount_point,
-            &repo_snapshot.git_objects_dir,
-            &repo_snapshot.object_format,
-            host_exclude.as_deref(),
+            git::RepoGitContext {
+                objects_dir: &repo_snapshot.git_objects_dir,
+                object_format: &repo_snapshot.object_format,
+                host_exclude: host_exclude.as_deref(),
+            },
             &active_gen.index_path,
             &active_gen.head_commit,
             &target_commit,
             branch_name.as_deref(),
-            &repo_snapshot.remote_name,
-            repo_snapshot.remote_url.as_deref(),
-            &repo_snapshot.remote_push_urls,
-            user_name.as_deref(),
-            user_email.as_deref(),
+            git::WorkspaceGitConfig {
+                remote_name: &repo_snapshot.remote_name,
+                remote_url: repo_snapshot.remote_url.as_deref(),
+                remote_push_urls: &repo_snapshot.remote_push_urls,
+                user_name: user_name.as_deref(),
+                user_email: user_email.as_deref(),
+            },
         ) {
             git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
             let _ = self
@@ -569,25 +575,12 @@ impl<B: StorageBackend> BayouEngine<B> {
         self.backend.check_support()?;
         let mut guard = self.store().lock()?;
         let key = resolve_workspace_key(&guard.state, target, repo_filter, cwd)?;
-        let ws = guard
-            .state
-            .workspaces
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| BayouError::WorkspaceNotFound(key.clone()))?;
-        let repo = guard
-            .state
-            .repos
-            .get(&ws.repo)
-            .cloned()
-            .ok_or_else(|| BayouError::RepoNotFound(ws.repo.clone()))?;
+        let (mut updated, repo) = load_ws_and_repo(&guard.state, &key)?;
         let effective = config::resolve_effective_config(
             &self.paths.global_config_path,
-            &ws.repo,
+            &updated.repo,
             &repo.host_path,
         )?;
-
-        let mut updated = ws;
         match self
             .backend
             .mount_status(&updated.mount_point, &updated.backing())?
@@ -721,9 +714,11 @@ impl<B: StorageBackend> BayouEngine<B> {
         let sync_res = (|| -> Result<git::BaseIndexMetadata> {
             let sync_meta = git::sync_mount_to_commit(
                 &vol.mount_point,
-                &repo_snapshot.git_objects_dir,
-                &repo_snapshot.object_format,
-                host_exclude.as_deref(),
+                git::RepoGitContext {
+                    objects_dir: &repo_snapshot.git_objects_dir,
+                    object_format: &repo_snapshot.object_format,
+                    host_exclude: host_exclude.as_deref(),
+                },
                 &active_gen.index_path,
                 &prev_commit,
                 &new_commit,
@@ -892,19 +887,8 @@ impl<B: StorageBackend> BayouEngine<B> {
             opts.repo.as_deref(),
             &opts.cwd,
         )?;
-        let src_ws = guard
-            .state
-            .workspaces
-            .get(&src_key)
-            .cloned()
-            .ok_or_else(|| BayouError::WorkspaceNotFound(src_key.clone()))?;
+        let (src_ws, repo_snapshot) = load_ws_and_repo(&guard.state, &src_key)?;
         let repo_name = src_ws.repo.clone();
-        let repo_snapshot = guard
-            .state
-            .repos
-            .get(&repo_name)
-            .cloned()
-            .ok_or_else(|| BayouError::RepoNotFound(repo_name.clone()))?;
 
         // Validate ALL inputs & config BEFORE detaching or mutating the source workspace!
         let effective = config::resolve_effective_config(
@@ -1134,18 +1118,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 opts.repo.as_deref(),
                 &opts.cwd,
             )?;
-            let ws = guard
-                .state
-                .workspaces
-                .get(&key)
-                .cloned()
-                .ok_or_else(|| BayouError::WorkspaceNotFound(key.clone()))?;
-            let repo = guard
-                .state
-                .repos
-                .get(&ws.repo)
-                .cloned()
-                .ok_or_else(|| BayouError::RepoNotFound(ws.repo.clone()))?;
+            let (ws, repo) = load_ws_and_repo(&guard.state, &key)?;
             match self.backend.mount_status(&ws.mount_point, &ws.backing())? {
                 MountStatus::MountedExpected => {}
                 MountStatus::NotMounted => {
@@ -1267,21 +1240,12 @@ impl<B: StorageBackend> BayouEngine<B> {
         save_branch: Option<String>,
         expected_instance_id: Option<&str>,
     ) -> Result<PendingBurn> {
-        let ws = state
-            .workspaces
-            .get(key)
-            .cloned()
-            .ok_or_else(|| BayouError::WorkspaceNotFound(key.to_string()))?;
+        let (ws, repo) = load_ws_and_repo(state, key)?;
         if let Some(expected_id) = expected_instance_id
             && ws.instance_id != expected_id
         {
             return Err(BayouError::WorkspaceNotFound(key.to_string()));
         }
-        let repo = state
-            .repos
-            .get(&ws.repo)
-            .cloned()
-            .ok_or_else(|| BayouError::RepoNotFound(ws.repo.clone()))?;
 
         let base_tree_oid = ws_base_tree_oid(&repo, &ws).map(str::to_owned);
         let mut saved_branch = None;
@@ -1338,6 +1302,15 @@ impl<B: StorageBackend> BayouEngine<B> {
                 // Fast freeze-in-place for non-forced, non-`--save` burns: unmount the live mount
                 // and remount the exact same attached APFS slice strictly read-only (~70ms total)
                 // instead of detaching and re-attaching DiskImages2 (~600ms).
+                let check = BurnCheck {
+                    ws: &ws,
+                    repo: &repo,
+                    key,
+                    force,
+                    save_branch: save_branch.as_deref(),
+                    was_unmounted: false,
+                    base_tree_oid: base_tree_oid.as_deref(),
+                };
                 let mut verified_frozen_in_place = false;
                 let mut fallback_vol_modtime = live_vol_modtime;
                 if !force && save_branch.is_none() {
@@ -1357,16 +1330,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                         {
                             Ok(None)
                         } else {
-                            self.inspect_and_save_frozen_mount(
-                                &frozen.inspect_mount,
-                                &ws,
-                                &repo,
-                                key,
-                                false,
-                                None,
-                                false,
-                                base_tree_oid.as_deref(),
-                            )
+                            self.inspect_and_save_frozen_mount(&frozen.inspect_mount, check)
                         };
                         match check_res {
                             Ok(_) => {
@@ -1399,16 +1363,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                     // Re-verify (and perform `--save`) against the frozen read-only shadow so a
                     // late edit arriving between the mounted check and eject can never be lost!
                     if !force || save_branch.is_some() {
-                        match self.verify_frozen_shadow(
-                            &ws,
-                            &repo,
-                            key,
-                            force,
-                            save_branch.as_deref(),
-                            false,
-                            fallback_vol_modtime,
-                            base_tree_oid.as_deref(),
-                        ) {
+                        match self.verify_frozen_shadow(check, fallback_vol_modtime) {
                             Ok(saved) => {
                                 if let Some((br, sha)) = saved {
                                     saved_branch = Some(br);
@@ -1433,17 +1388,17 @@ impl<B: StorageBackend> BayouEngine<B> {
                 let shadow_exists = file_exists_strict(&ws.shadow_path)?;
                 if shadow_exists {
                     // Unmounted workspace (e.g. after reboot) whose shadow file STILL holds potential work!
+                    let check = BurnCheck {
+                        ws: &ws,
+                        repo: &repo,
+                        key,
+                        force,
+                        save_branch: save_branch.as_deref(),
+                        was_unmounted: true,
+                        base_tree_oid: base_tree_oid.as_deref(),
+                    };
                     if (save_branch.is_some() || !force)
-                        && let Some((br, sha)) = self.verify_frozen_shadow(
-                            &ws,
-                            &repo,
-                            key,
-                            force,
-                            save_branch.as_deref(),
-                            true,
-                            None,
-                            base_tree_oid.as_deref(),
-                        )?
+                        && let Some((br, sha)) = self.verify_frozen_shadow(check, None)?
                     {
                         saved_branch = Some(br);
                         saved_commit = Some(sha);
@@ -1475,21 +1430,15 @@ impl<B: StorageBackend> BayouEngine<B> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn verify_frozen_shadow(
         &self,
-        ws: &WorkspaceRecord,
-        repo: &RepoRecord,
-        key: &str,
-        force: bool,
-        save_branch: Option<&str>,
-        was_unmounted: bool,
+        check: BurnCheck<'_>,
         live_vol_modtime: Option<(i64, i64)>,
-        base_tree_oid: Option<&str>,
     ) -> Result<Option<(String, String)>> {
+        let ws = check.ws;
         if !ws.base_image.exists() {
             return Err(BayouError::UnmountedWorkspace {
-                name: key.to_string(),
+                name: check.key.to_string(),
             });
         }
         self.paths.ensure_repo_dirs(&ws.repo)?;
@@ -1499,17 +1448,37 @@ impl<B: StorageBackend> BayouEngine<B> {
         let mut ro_chain = ws.readonly_shadows.clone();
         ro_chain.push(ws.shadow_path.clone());
         let map_attach_err = |err| {
-            if was_unmounted {
+            if check.was_unmounted {
                 BayouError::UnmountedWorkspace {
-                    name: key.to_string(),
+                    name: check.key.to_string(),
                 }
             } else {
                 err
             }
         };
 
+        let run_attached =
+            |spec: AttachSpec, skip_if_unmodified: bool| -> Result<Option<(String, String)>> {
+                let backing = ExpectedBacking::from_attach_spec(&spec);
+                let vol = self.backend.attach(&spec).map_err(map_attach_err)?;
+                let res = if skip_if_unmodified
+                    && !check.was_unmounted
+                    && !check.force
+                    && live_vol_modtime.is_some()
+                    && self.backend.volume_modtime(&vol.mount_point) == live_vol_modtime
+                {
+                    // Volume modification time is bit-for-bit identical before live check and
+                    // after detach: zero bytes or metadata were written in the race window.
+                    Ok(None)
+                } else {
+                    self.inspect_and_save_frozen_mount(&vol.mount_point, check)
+                };
+                let _ = self.backend.detach(&backing, &vol.mount_point, false, true);
+                res
+            };
+
         // Fast zero-scratch read-only verification when not performing `--save`.
-        if save_branch.is_none() {
+        if check.save_branch.is_none() {
             let ro_spec = AttachSpec {
                 base_image: ws.base_image.clone(),
                 readonly_shadows: ro_chain.clone(),
@@ -1517,35 +1486,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 mount_point: inspect_mount.clone(),
                 read_only: true,
             };
-            let ro_backing = ExpectedBacking::from_attach_spec(&ro_spec);
-            let vol = self.backend.attach(&ro_spec).map_err(map_attach_err)?;
-
-            let frozen_vol_modtime = self.backend.volume_modtime(&vol.mount_point);
-            let ro_res = if !was_unmounted
-                && !force
-                && live_vol_modtime.is_some()
-                && frozen_vol_modtime == live_vol_modtime
-            {
-                // Volume modification time is bit-for-bit identical before live check and after
-                // detach: zero bytes or metadata were written in the race window.
-                Ok(None)
-            } else {
-                self.inspect_and_save_frozen_mount(
-                    &vol.mount_point,
-                    ws,
-                    repo,
-                    key,
-                    force,
-                    None,
-                    was_unmounted,
-                    base_tree_oid,
-                )
-            };
-
-            let _ = self
-                .backend
-                .detach(&ro_backing, &vol.mount_point, false, true);
-            match ro_res {
+            match run_attached(ro_spec, true) {
                 Ok(saved) => return Ok(saved),
                 Err(err @ BayouError::DirtyWorkspace { .. }) => return Err(err),
                 Err(_) => {
@@ -1560,57 +1501,41 @@ impl<B: StorageBackend> BayouEngine<B> {
         // temporary files under `.git/` still work without failing with EROFS.
         let scratch_dir =
             PrivateTempDir::new(&self.paths.repo_checkpoints_dir(&ws.repo), "inspect")?;
-        let inspect_spec = AttachSpec {
-            base_image: ws.base_image.clone(),
-            readonly_shadows: ro_chain,
-            writable_shadow: Some(scratch_dir.path().join("inspect.shadow")),
-            mount_point: inspect_mount,
-            read_only: false,
-        };
-        let inspect_backing = ExpectedBacking::from_attach_spec(&inspect_spec);
-        let vol = self.backend.attach(&inspect_spec).map_err(map_attach_err)?;
-
-        let inspect_res = self.inspect_and_save_frozen_mount(
-            &vol.mount_point,
-            ws,
-            repo,
-            key,
-            force,
-            save_branch,
-            was_unmounted,
-            base_tree_oid,
-        );
-
-        let _ = self
-            .backend
-            .detach(&inspect_backing, &vol.mount_point, false, true);
-        inspect_res
+        run_attached(
+            AttachSpec {
+                base_image: ws.base_image.clone(),
+                readonly_shadows: ro_chain,
+                writable_shadow: Some(scratch_dir.path().join("inspect.shadow")),
+                mount_point: inspect_mount,
+                read_only: false,
+            },
+            false,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn inspect_and_save_frozen_mount(
         &self,
         mount_point: &Path,
-        ws: &WorkspaceRecord,
-        repo: &RepoRecord,
-        key: &str,
-        force: bool,
-        save_branch: Option<&str>,
-        was_unmounted: bool,
-        base_tree_oid: Option<&str>,
+        check: BurnCheck<'_>,
     ) -> Result<Option<(String, String)>> {
         let status = git::inspect_workspace_git_with_tree(
             mount_point,
-            &ws.base_commit,
-            base_tree_oid,
+            &check.ws.base_commit,
+            check.base_tree_oid,
             true,
         )?;
-        check_status_burnable(&status, key, save_branch, force, was_unmounted)?;
-        if let Some(branch) = save_branch {
+        check_status_burnable(
+            &status,
+            check.key,
+            check.save_branch,
+            check.force,
+            check.was_unmounted,
+        )?;
+        if let Some(branch) = check.save_branch {
             let sha = git::save_workspace_head_to_host(
                 mount_point,
-                Some(&ws.mount_point),
-                &repo.host_path,
+                Some(&check.ws.mount_point),
+                &check.repo.host_path,
                 branch,
             )?;
             return Ok(Some((branch.to_string(), sha)));
@@ -1631,11 +1556,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         for (key, instance_id) in targets {
             match self.burn_workspace(BurnOptions {
                 target: Some(key.clone()),
-                repo: None,
                 cwd: PathBuf::from("."),
                 force,
-                save_branch: None,
                 expected_instance_id: Some(instance_id),
+                ..Default::default()
             }) {
                 Ok(res) => burned.push(res),
                 Err(BayouError::WorkspaceNotFound(_)) => {
@@ -1695,11 +1619,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         let burn_owned = |force: bool| {
             self.burn_workspace(BurnOptions {
                 target: Some(key.clone()),
-                repo: None,
                 cwd: opts.cwd.clone(),
                 force,
-                save_branch: None,
                 expected_instance_id: Some(instance_id.clone()),
+                ..Default::default()
             })
         };
 
@@ -1766,22 +1689,14 @@ impl<B: StorageBackend> BayouEngine<B> {
     ) -> Result<(WorkspaceRecord, SlotEnv, PathBuf)> {
         let state = self.store().load_readonly()?;
         let key = resolve_workspace_key(&state, target, repo_filter, cwd)?;
-        let ws = state
-            .workspaces
-            .get(&key)
-            .cloned()
-            .ok_or(BayouError::WorkspaceNotFound(key))?;
-        let repo = state
-            .repos
-            .get(&ws.repo)
-            .ok_or_else(|| BayouError::RepoNotFound(ws.repo.clone()))?;
+        let (ws, repo) = load_ws_and_repo(&state, &key)?;
         let effective = config::resolve_effective_config(
             &self.paths.global_config_path,
             &ws.repo,
             &repo.host_path,
         )?;
         let env = config::build_slot_env(&effective, &ws.repo, &ws.id, ws.slot, &ws.mount_point);
-        Ok((ws, env, repo.host_path.clone()))
+        Ok((ws, env, repo.host_path))
     }
 
     pub fn list_workspaces(
@@ -2150,6 +2065,17 @@ impl<B: StorageBackend> BayouEngine<B> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BurnCheck<'a> {
+    ws: &'a WorkspaceRecord,
+    repo: &'a RepoRecord,
+    key: &'a str,
+    force: bool,
+    save_branch: Option<&'a str>,
+    was_unmounted: bool,
+    base_tree_oid: Option<&'a str>,
+}
+
 struct PendingBurn {
     workspace_key: String,
     ws_id: String,
@@ -2183,6 +2109,20 @@ impl Drop for IgnoreSigintGuard {
             libc::signal(libc::SIGINT, self.prev);
         }
     }
+}
+
+fn load_ws_and_repo(state: &BayouState, key: &str) -> Result<(WorkspaceRecord, RepoRecord)> {
+    let ws = state
+        .workspaces
+        .get(key)
+        .cloned()
+        .ok_or_else(|| BayouError::WorkspaceNotFound(key.to_string()))?;
+    let repo = state
+        .repos
+        .get(&ws.repo)
+        .cloned()
+        .ok_or_else(|| BayouError::RepoNotFound(ws.repo.clone()))?;
+    Ok((ws, repo))
 }
 
 fn host_exclude_path(git_objects_dir: &Path) -> Option<PathBuf> {
@@ -2409,7 +2349,7 @@ fn generate_instance_id() -> String {
     if let Ok(mut f) = fs::File::open("/dev/urandom")
         && f.read_exact(&mut buf).is_ok()
     {
-        return buf.iter().map(|b| format!("{b:02x}")).collect();
+        return crate::fast_git::hex_encode(&buf);
     }
     static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -2846,12 +2786,7 @@ mod tests {
         fn attach(&self, spec: &AttachSpec) -> Result<AttachedVolume> {
             fs::create_dir_all(&spec.mount_point)?;
             let layers = self.layers.lock().unwrap();
-            let mut merged = layers.get(&spec.base_image).cloned().unwrap_or_default();
-            for ro in &spec.readonly_shadows {
-                if let Some(delta) = layers.get(ro) {
-                    merged.extend(delta.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
-            }
+            let mut merged = merge_layers(&layers, &spec.base_image, &spec.readonly_shadows);
             if !spec.read_only
                 && let Some(ref w) = spec.writable_shadow
             {
@@ -2929,12 +2864,7 @@ mod tests {
             }
             fs::write(dest_image, b"mock-compacted-asif")?;
             let mut layers = self.layers.lock().unwrap();
-            let mut merged = layers.get(base_image).cloned().unwrap_or_default();
-            for s in shadows {
-                if let Some(delta) = layers.get(s) {
-                    merged.extend(delta.iter().map(|(k, v)| (k.clone(), v.clone())));
-                }
-            }
+            let merged = merge_layers(&layers, base_image, shadows);
             layers.insert(dest_image.to_path_buf(), merged);
             Ok(())
         }
@@ -2986,16 +2916,22 @@ mod tests {
         fn exclude_from_backups(&self, _root: &Path) {}
     }
 
+    fn merge_layers(
+        layers: &HashMap<PathBuf, HashMap<PathBuf, Vec<u8>>>,
+        base: &Path,
+        shadows: &[PathBuf],
+    ) -> HashMap<PathBuf, Vec<u8>> {
+        let mut merged = layers.get(base).cloned().unwrap_or_default();
+        for s in shadows {
+            if let Some(delta) = layers.get(s) {
+                merged.extend(delta.iter().map(|(k, v)| (k.clone(), v.clone())));
+            }
+        }
+        merged
+    }
+
     fn run_git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .unwrap();
-        assert!(status.success(), "git {:?} failed", args);
+        let _ = git_output(dir, args);
     }
 
     fn git_output(dir: &Path, args: &[&str]) -> String {

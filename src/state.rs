@@ -13,9 +13,22 @@ pub struct StateStore {
     paths: BayouPaths,
 }
 
+/// Owned flock-locked file handle. Calls `LOCK_UN` explicitly on drop so a transient pre-`exec`
+/// `fork()` child in another thread can never hold the lock past `Drop`.
+struct LockFile(File);
+
+impl Drop for LockFile {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is a valid open file descriptor owned by this guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
 pub struct StateGuard {
     pub state: BayouState,
-    _lock_file: File,
+    _lock_file: LockFile,
     state_path: PathBuf,
 }
 
@@ -52,7 +65,7 @@ impl StateGuard {
 }
 
 pub struct RepoLock {
-    _lock_file: File,
+    _lock_file: LockFile,
 }
 
 impl StateStore {
@@ -153,7 +166,7 @@ impl StateStore {
     }
 }
 
-fn open_lock(path: &Path, mode: libc::c_int) -> io::Result<File> {
+fn open_lock(path: &Path, mode: libc::c_int) -> io::Result<LockFile> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -163,7 +176,7 @@ fn open_lock(path: &Path, mode: libc::c_int) -> io::Result<File> {
     loop {
         // The descriptor remains open for the duration of flock and the returned guard.
         if unsafe { libc::flock(file.as_raw_fd(), mode) } == 0 {
-            return Ok(file);
+            return Ok(LockFile(file));
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {

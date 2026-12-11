@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -16,7 +15,7 @@ use crate::backend::{
     AttachSpec, AttachedVolume, ExpectedBacking, FrozenMountHandle, MountStatus, StorageBackend,
 };
 use crate::error::{BayouError, Result};
-use crate::fast_git;
+use crate::fast_git::{self, ne_i32, ne_i64, ne_u32};
 use crate::paths::PrivateTempDir;
 
 const DISKUTIL: &str = "/usr/sbin/diskutil";
@@ -245,13 +244,13 @@ impl StorageBackend for AsifShadowBackend {
         let mut plist_bytes = Vec::new();
         if plist::to_writer_binary(&mut plist_bytes, &Value::String("com.apple.backupd".into()))
             .is_ok()
-            && let Ok(c_path) = CString::new(root.as_os_str().as_bytes())
+            && let Ok(path) = c_path(root)
         {
             const XATTR_NAME: &std::ffi::CStr = c"com.apple.metadata:com_apple_backup_excludeItem";
             // SAFETY: Valid NUL-terminated path, xattr name, and initialized byte buffer.
             let rc = unsafe {
                 libc::setxattr(
-                    c_path.as_ptr(),
+                    path.as_ptr(),
                     XATTR_NAME.as_ptr(),
                     plist_bytes.as_ptr().cast(),
                     plist_bytes.len(),
@@ -601,10 +600,10 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 fn statfs_mount_device(mount_point: &Path) -> Option<String> {
-    let c_path = CString::new(mount_point.as_os_str().as_bytes()).ok()?;
+    let path = c_path(mount_point).ok()?;
     let mut sfs: libc::statfs = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a valid NUL-terminated path and `sfs` is valid writable memory.
-    if unsafe { libc::statfs(c_path.as_ptr(), &mut sfs) } != 0 {
+    // SAFETY: `path` is a valid NUL-terminated path and `sfs` is valid writable memory.
+    if unsafe { libc::statfs(path.as_ptr(), &mut sfs) } != 0 {
         return None;
     }
     // SAFETY: Kernel always NUL-terminates `f_mntonname` and `f_mntfromname`.
@@ -761,18 +760,6 @@ fn read_macos_product_version() -> io::Result<String> {
     let slice = &buf[..len];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
     Ok(String::from_utf8_lossy(&slice[..end]).into_owned())
-}
-
-fn ne_u32(buf: &[u8], off: usize) -> u32 {
-    u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap())
-}
-
-fn ne_i32(buf: &[u8], off: usize) -> i32 {
-    i32::from_ne_bytes(buf[off..off + 4].try_into().unwrap())
-}
-
-fn ne_i64(buf: &[u8], off: usize) -> i64 {
-    i64::from_ne_bytes(buf[off..off + 8].try_into().unwrap())
 }
 
 fn read_volume_modtime(mount_point: &Path) -> Option<(i64, i64)> {
@@ -1085,133 +1072,78 @@ fn copy_tree_filtered(src_root: &Path, dst_root: &Path, excludes: &[PathBuf]) ->
         mode: u32,
         times: [libc::timespec; 2],
     }
-    struct CopyState {
-        queue: VecDeque<CopyJob>,
-        active_workers: usize,
-        failed: bool,
-    }
 
-    let state = Mutex::new(CopyState {
-        queue: VecDeque::from([CopyJob {
+    let dir_fixups: Mutex<Vec<DirFixup>> = Mutex::new(Vec::new());
+    fast_git::parallel_bfs(
+        fast_git::worker_count(16),
+        CopyJob {
             src_dir: src_root.to_path_buf(),
             dst_dir: dst_root.to_path_buf(),
             rel_dir: PathBuf::new(),
-        }]),
-        active_workers: 0,
-        failed: false,
-    });
-    let cvar = std::sync::Condvar::new();
-    let dir_fixups: Mutex<Vec<DirFixup>> = Mutex::new(Vec::new());
-    let first_err: Mutex<Option<BayouError>> = Mutex::new(None);
-    let workers = thread::available_parallelism()
-        .map(|n| n.get().clamp(1, 16))
-        .unwrap_or(4);
-
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut copy_buf = vec![0u8; 64 * 1024];
-                let mut local_fixups = Vec::new();
-                loop {
-                    let job = {
-                        let mut st = state.lock().unwrap();
-                        loop {
-                            if st.failed {
-                                break None;
-                            }
-                            if let Some(j) = st.queue.pop_front() {
-                                st.active_workers += 1;
-                                break Some(j);
-                            }
-                            if st.active_workers == 0 {
-                                break None;
-                            }
-                            st = cvar.wait(st).unwrap();
-                        }
-                    };
-                    let Some(job) = job else { break };
-
-                    let res = (|| -> io::Result<Vec<CopyJob>> {
-                        let mut sub_jobs = Vec::new();
-                        for entry in fs::read_dir(&job.src_dir)? {
-                            let entry = entry?;
-                            let name = entry.file_name();
-                            let rel = if job.rel_dir.as_os_str().is_empty() {
-                                PathBuf::from(&name)
-                            } else {
-                                job.rel_dir.join(&name)
-                            };
-                            if matches!(
-                                rel.to_str(),
-                                Some(".git" | ".metadata_never_index" | ".bayou-base-index")
-                            ) || excludes.iter().any(|ex| ex == &rel)
-                            {
-                                continue;
-                            }
-
-                            let src_path = entry.path();
-                            let dst_path = job.dst_dir.join(&name);
-                            let meta = fs::symlink_metadata(&src_path)?;
-                            let ft = meta.file_type();
-                            let times = timespecs(&meta);
-                            if ft.is_dir() {
-                                // Create writable during copy so read-only source dirs can be populated;
-                                // final permissions and mtime are applied bottom-up after all copies finish.
-                                match fs::DirBuilder::new().mode(0o700).create(&dst_path) {
-                                    Ok(()) => {}
-                                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                                    Err(e) => return Err(e),
-                                }
-                                local_fixups.push(DirFixup {
-                                    dst_dir: dst_path.clone(),
-                                    mode: meta.mode() & 0o7777,
-                                    times,
-                                });
-                                sub_jobs.push(CopyJob {
-                                    src_dir: src_path,
-                                    dst_dir: dst_path,
-                                    rel_dir: rel,
-                                });
-                            } else if ft.is_file() {
-                                copy_regular_file_preserving(
-                                    &src_path,
-                                    &dst_path,
-                                    meta.mode() & 0o7777,
-                                    times,
-                                    &mut copy_buf,
-                                )?;
-                            } else if ft.is_symlink() {
-                                symlink(fs::read_link(&src_path)?, &dst_path)?;
-                                set_path_times_nofollow(&dst_path, times)?;
-                            }
-                        }
-                        Ok(sub_jobs)
-                    })();
-
-                    let mut st = state.lock().unwrap();
-                    match res {
-                        Ok(sub_jobs) => st.queue.extend(sub_jobs),
-                        Err(err) => {
-                            first_err.lock().unwrap().get_or_insert_with(|| err.into());
-                            st.failed = true;
-                        }
-                    }
-                    st.active_workers -= 1;
-                    cvar.notify_all();
-                    if st.failed {
-                        break;
-                    }
+        },
+        || (vec![0u8; 64 * 1024], Vec::<DirFixup>::new()),
+        |job, (copy_buf, local_fixups)| -> Result<Vec<CopyJob>> {
+            let mut sub_jobs = Vec::new();
+            for entry in fs::read_dir(&job.src_dir)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let rel = if job.rel_dir.as_os_str().is_empty() {
+                    PathBuf::from(&name)
+                } else {
+                    job.rel_dir.join(&name)
+                };
+                if matches!(
+                    rel.to_str(),
+                    Some(".git" | ".metadata_never_index" | ".bayou-base-index")
+                ) || excludes.iter().any(|ex| ex == &rel)
+                {
+                    continue;
                 }
-                if !local_fixups.is_empty() {
-                    dir_fixups.lock().unwrap().extend(local_fixups);
-                }
-            });
-        }
-    });
 
-    if let Some(err) = first_err.into_inner().unwrap() {
-        return Err(err);
-    }
+                let src_path = entry.path();
+                let dst_path = job.dst_dir.join(&name);
+                let meta = fs::symlink_metadata(&src_path)?;
+                let ft = meta.file_type();
+                let times = timespecs(&meta);
+                if ft.is_dir() {
+                    // Create writable during copy so read-only source dirs can be populated;
+                    // final permissions and mtime are applied bottom-up after all copies finish.
+                    match fs::DirBuilder::new().mode(0o700).create(&dst_path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    local_fixups.push(DirFixup {
+                        dst_dir: dst_path.clone(),
+                        mode: meta.mode() & 0o7777,
+                        times,
+                    });
+                    sub_jobs.push(CopyJob {
+                        src_dir: src_path,
+                        dst_dir: dst_path,
+                        rel_dir: rel,
+                    });
+                } else if ft.is_file() {
+                    copy_regular_file_preserving(
+                        &src_path,
+                        &dst_path,
+                        meta.mode() & 0o7777,
+                        times,
+                        copy_buf,
+                    )?;
+                } else if ft.is_symlink() {
+                    symlink(fs::read_link(&src_path)?, &dst_path)?;
+                    set_path_times_nofollow(&dst_path, times)?;
+                }
+            }
+            Ok(sub_jobs)
+        },
+        |(_, local_fixups)| {
+            if !local_fixups.is_empty() {
+                dir_fixups.lock().unwrap().extend(local_fixups);
+            }
+        },
+    )?;
 
     // Apply directory modes and timestamps deepest-first so populating child entries never fails
     // on read-only source directories and parent directory mtimes stay exact.

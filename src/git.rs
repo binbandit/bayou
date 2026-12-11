@@ -46,10 +46,16 @@ pub fn find_repo_root(path: &Path) -> Result<PathBuf> {
     )?)?)
 }
 
+fn resolve_common_dir(repo_root: &Path) -> Result<PathBuf> {
+    Ok(fs::canonicalize(repo_root.join(git_path(
+        repo_root,
+        &["rev-parse", "--git-common-dir"],
+    )?))?)
+}
+
 pub fn inspect_host_repo(path: &Path, preferred_remote: &str) -> Result<HostRepoInfo> {
     let root = find_repo_root(path)?;
-    let raw_common = git_path(&root, &["rev-parse", "--git-common-dir"])?;
-    let common_dir = fs::canonicalize(root.join(raw_common))?;
+    let common_dir = resolve_common_dir(&root)?;
     let objects_dir = common_dir.join("objects");
     let object_format = git_text(&root, &["rev-parse", "--show-object-format"])
         .ok()
@@ -252,6 +258,22 @@ pub fn host_tracked_tree_is_clean(host_info: &HostRepoInfo) -> bool {
     .is_ok_and(|out| out.status.success())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RepoGitContext<'a> {
+    pub objects_dir: &'a Path,
+    pub object_format: &'a str,
+    pub host_exclude: Option<&'a Path>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WorkspaceGitConfig<'a> {
+    pub remote_name: &'a str,
+    pub remote_url: Option<&'a str>,
+    pub remote_push_urls: &'a [String],
+    pub user_name: Option<&'a str>,
+    pub user_email: Option<&'a str>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BaseIndexMetadata {
     pub tree_oid: Option<String>,
@@ -263,11 +285,8 @@ pub struct BaseIndexMetadata {
 /// both inside the base image (`.bayou-base-index` for zero-copy `clonefile` on `bayou new`) and
 /// at `dest_index_path`. Returns the resolved root tree OID of `head_sha` and whether the base
 /// working tree itself is clean of untracked non-ignored files.
-#[allow(clippy::too_many_arguments)]
 pub fn materialize_base_index(
-    host_objects_dir: &Path,
-    object_format: &str,
-    host_exclude_path: Option<&Path>,
+    ctx: RepoGitContext<'_>,
     host_index_source: &Path,
     mount_point: &Path,
     head_sha: &str,
@@ -275,17 +294,15 @@ pub fn materialize_base_index(
     host_tracked_clean: bool,
 ) -> Result<BaseIndexMetadata> {
     let git_dir = GitDir::create(mount_point)?;
-    initialize_git_dir(
-        &git_dir.0,
-        host_objects_dir,
-        object_format,
-        host_exclude_path,
-        head_sha,
-    )?;
+    initialize_git_dir(&git_dir.0, ctx, head_sha, None)?;
     install_index(mount_point, &git_dir.0, host_index_source, head_sha)?;
 
     let tree_oid = resolve_tree_oid(mount_point, head_sha);
-    let hash_len = if object_format == "sha256" { 32 } else { 20 };
+    let hash_len = if ctx.object_format == "sha256" {
+        32
+    } else {
+        20
+    };
     let stamped_in_place = if host_tracked_clean && host_index_source.is_file() {
         fast_git::stamp_index_stats(
             mount_point,
@@ -306,21 +323,14 @@ pub fn materialize_base_index(
     finalize_base_index(mount_point, &git_dir.0, head_sha, tree_oid, dest_index_path)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn setup_workspace_git(
     mount_point: &Path,
-    host_objects_dir: &Path,
-    object_format: &str,
-    host_exclude_path: Option<&Path>,
+    ctx: RepoGitContext<'_>,
     base_index_path: &Path,
     base_commit: &str,
     target_commit: &str,
     branch_name: Option<&str>,
-    remote_name: &str,
-    remote_url: Option<&str>,
-    remote_push_urls: &[String],
-    user_name: Option<&str>,
-    user_email: Option<&str>,
+    cfg: WorkspaceGitConfig<'_>,
 ) -> Result<()> {
     if let Some(branch) = branch_name
         && !fast_git::is_valid_branch_name_fast(branch)
@@ -337,18 +347,7 @@ pub fn setup_workspace_git(
         Err(error) => return Err(error.into()),
     }
     let git_dir = GitDir::create(mount_point)?;
-    initialize_git_dir_with_config(
-        &git_dir.0,
-        host_objects_dir,
-        object_format,
-        host_exclude_path,
-        base_commit,
-        remote_name,
-        remote_url,
-        remote_push_urls,
-        user_name,
-        user_email,
-    )?;
+    initialize_git_dir(&git_dir.0, ctx, base_commit, Some(cfg))?;
 
     // Prefer zero-copy APFS `clonefile` from `.bayou-base-index` inside the base image so
     // workspaces incur 0 shadow bytes and <1ms for even a 100 MiB (1M-file) Git index.
@@ -580,8 +579,7 @@ fn resolve_lfs_objects_dir(
     repo_root: &Path,
     original_mount_point: Option<&Path>,
 ) -> Result<PathBuf> {
-    let raw_common = git_path(repo_root, &["rev-parse", "--git-common-dir"])?;
-    let common = fs::canonicalize(repo_root.join(raw_common))?;
+    let common = resolve_common_dir(repo_root)?;
     if let Some(custom) = git_config(repo_root, "lfs.storage")? {
         let p = PathBuf::from(custom);
         let base = if p.is_absolute() {
@@ -729,25 +727,16 @@ pub fn push_workspace_head(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn sync_mount_to_commit(
     mount_point: &Path,
-    host_objects_dir: &Path,
-    object_format: &str,
-    host_exclude_path: Option<&Path>,
+    ctx: RepoGitContext<'_>,
     prev_index_path: &Path,
     prev_commit: &str,
     new_commit: &str,
     new_index_dest: &Path,
 ) -> Result<BaseIndexMetadata> {
     let git_dir = GitDir::create(mount_point)?;
-    initialize_git_dir(
-        &git_dir.0,
-        host_objects_dir,
-        object_format,
-        host_exclude_path,
-        prev_commit,
-    )?;
+    initialize_git_dir(&git_dir.0, ctx, prev_commit, None)?;
     let in_image_index = mount_point.join(BASE_INDEX_IN_IMAGE);
     if in_image_index.is_file() {
         fast_git::clone_or_copy_file(&in_image_index, &git_dir.0.join("index"))?;
@@ -960,39 +949,11 @@ impl Drop for GitDir {
 
 fn initialize_git_dir(
     path: &Path,
-    host_objects_dir: &Path,
-    object_format: &str,
-    host_exclude_path: Option<&Path>,
+    ctx: RepoGitContext<'_>,
     commit: &str,
+    cfg: Option<WorkspaceGitConfig<'_>>,
 ) -> Result<()> {
-    initialize_git_dir_with_config(
-        path,
-        host_objects_dir,
-        object_format,
-        host_exclude_path,
-        commit,
-        "origin",
-        None,
-        &[],
-        None,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn initialize_git_dir_with_config(
-    path: &Path,
-    host_objects_dir: &Path,
-    object_format: &str,
-    host_exclude_path: Option<&Path>,
-    commit: &str,
-    remote_name: &str,
-    remote_url: Option<&str>,
-    remote_push_urls: &[String],
-    user_name: Option<&str>,
-    user_email: Option<&str>,
-) -> Result<()> {
-    let host_objects_dir = std::path::absolute(host_objects_dir)?;
+    let host_objects_dir = std::path::absolute(ctx.objects_dir)?;
     let mut alternates = host_objects_dir.as_os_str().as_bytes().to_vec();
     alternates.push(b'\n');
     fs::create_dir_all(path.join("objects/info"))?;
@@ -1001,7 +962,7 @@ fn initialize_git_dir_with_config(
     fs::write(path.join("objects/info/alternates"), alternates)?;
 
     let mut excludes = String::from(MACOS_ROOT_EXCLUDES);
-    if let Some(host_ex) = host_exclude_path
+    if let Some(host_ex) = ctx.host_exclude
         && let Ok(existing) = fs::read_to_string(host_ex)
     {
         excludes.push('\n');
@@ -1009,11 +970,12 @@ fn initialize_git_dir_with_config(
     }
     fs::write(path.join("info/exclude"), excludes)?;
     fs::write(path.join("HEAD"), format!("{commit}\n"))?;
-    let mut config_body = if object_format == "sha1" || object_format.is_empty() {
+    let mut config_body = if ctx.object_format == "sha1" || ctx.object_format.is_empty() {
         "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n".to_string()
     } else {
         format!(
-            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n[extensions]\n\tobjectformat = {object_format}\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n"
+            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n[extensions]\n\tobjectformat = {}\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
+            ctx.object_format
         )
     };
     let mut deferred_sets: Vec<(String, String, bool)> = Vec::new();
@@ -1029,6 +991,19 @@ fn initialize_git_dir_with_config(
             deferred_sets.push((full_key, val.to_string(), is_add));
         }
     };
+    let WorkspaceGitConfig {
+        remote_name,
+        remote_url,
+        remote_push_urls,
+        user_name,
+        user_email,
+    } = cfg.unwrap_or(WorkspaceGitConfig {
+        remote_name: "origin",
+        remote_url: None,
+        remote_push_urls: &[],
+        user_name: None,
+        user_email: None,
+    });
     let remote_safe = !remote_name.contains(['\r', '\n']);
     if remote_url.is_some() || !remote_push_urls.is_empty() {
         let mut remote_lines = String::new();
@@ -1223,6 +1198,28 @@ mod tests {
         (host, sha)
     }
 
+    fn ctx_of(info: &HostRepoInfo) -> RepoGitContext<'_> {
+        RepoGitContext {
+            objects_dir: &info.objects_dir,
+            object_format: &info.object_format,
+            host_exclude: None,
+        }
+    }
+
+    fn ws_cfg<'a>(
+        info: &'a HostRepoInfo,
+        user_name: Option<&'a str>,
+        user_email: Option<&'a str>,
+    ) -> WorkspaceGitConfig<'a> {
+        WorkspaceGitConfig {
+            remote_name: "origin",
+            remote_url: info.remote_url.as_deref(),
+            remote_push_urls: &info.remote_push_urls,
+            user_name,
+            user_email,
+        }
+    }
+
     #[test]
     fn workspace_git_branch_stashes_push_and_save_work_end_to_end() {
         let tmp = TempDir::new().unwrap();
@@ -1240,9 +1237,7 @@ mod tests {
 
         let base_idx = tmp.path().join("base.index");
         materialize_base_index(
-            &info.objects_dir,
-            &info.object_format,
-            None,
+            ctx_of(&info),
             &info.index_path,
             &mount,
             &sha1,
@@ -1259,18 +1254,12 @@ mod tests {
 
         setup_workspace_git(
             &mount,
-            &info.objects_dir,
-            &info.object_format,
-            None,
+            ctx_of(&info),
             &base_idx,
             &sha1,
             &sha1,
             Some("feat/login"),
-            "origin",
-            info.remote_url.as_deref(),
-            &info.remote_push_urls,
-            Some("Test User"),
-            Some("test@bayou.local"),
+            ws_cfg(&info, Some("Test User"), Some("test@bayou.local")),
         )
         .unwrap();
 
@@ -1319,17 +1308,8 @@ mod tests {
 
         let info = inspect_host_repo(&host, "origin").unwrap();
         let idx1 = tmp.path().join("idx1");
-        materialize_base_index(
-            &info.objects_dir,
-            &info.object_format,
-            None,
-            &info.index_path,
-            &mount,
-            &sha1,
-            &idx1,
-            false,
-        )
-        .unwrap();
+        materialize_base_index(ctx_of(&info), &info.index_path, &mount, &sha1, &idx1, false)
+            .unwrap();
 
         fs::write(host.join("hello.txt"), "v2 upstream\n").unwrap();
         fs::write(host.join("new_file.txt"), "added\n").unwrap();
@@ -1338,17 +1318,7 @@ mod tests {
         let sha2 = resolve_ref(&host, "HEAD").unwrap();
 
         let idx2 = tmp.path().join("idx2");
-        sync_mount_to_commit(
-            &mount,
-            &info.objects_dir,
-            &info.object_format,
-            None,
-            &idx1,
-            &sha1,
-            &sha2,
-            &idx2,
-        )
-        .unwrap();
+        sync_mount_to_commit(&mount, ctx_of(&info), &idx1, &sha1, &sha2, &idx2).unwrap();
 
         assert_eq!(
             fs::read_to_string(mount.join("hello.txt")).unwrap(),
@@ -1461,9 +1431,7 @@ mod tests {
 
         let base_idx = tmp.path().join("base.index");
         let meta = materialize_base_index(
-            &info.objects_dir,
-            &info.object_format,
-            None,
+            ctx_of(&info),
             &info.index_path,
             &mount,
             &sha,
@@ -1477,18 +1445,12 @@ mod tests {
 
         setup_workspace_git(
             &mount,
-            &info.objects_dir,
-            &info.object_format,
-            None,
+            ctx_of(&info),
             &base_idx,
             &sha,
             &sha,
             Some("feat/test"),
-            "origin",
-            None,
-            &[],
-            Some("Test User"),
-            Some("test@bayou.local"),
+            ws_cfg(&info, Some("Test User"), Some("test@bayou.local")),
         )
         .unwrap();
         let inspect = || {
@@ -1590,34 +1552,18 @@ mod tests {
         fs::copy(host.join("hello.txt"), mount.join("hello.txt")).unwrap();
         fs::copy(host.join(".gitignore"), mount.join(".gitignore")).unwrap();
         let idx = tmp.path().join("toctou.index");
-        materialize_base_index(
-            &info.objects_dir,
-            &info.object_format,
-            None,
-            &info.index_path,
-            &mount,
-            &sha1,
-            &idx,
-            true,
-        )
-        .unwrap();
+        materialize_base_index(ctx_of(&info), &info.index_path, &mount, &sha1, &idx, true).unwrap();
         assert_eq!(fs::read_to_string(mount.join("hello.txt")).unwrap(), "v1\n");
 
         // 4. `setup_workspace_git` round-trips a `user.name` containing trailing `\r` via git config fallback.
         setup_workspace_git(
             &mount,
-            &info.objects_dir,
-            &info.object_format,
-            None,
+            ctx_of(&info),
             &idx,
             &sha1,
             &sha1,
             Some("feat/cr"),
-            "origin",
-            None,
-            &[],
-            Some("Jane Doe\r"),
-            Some("jane@bayou.local"),
+            ws_cfg(&info, Some("Jane Doe\r"), Some("jane@bayou.local")),
         )
         .unwrap();
         assert_eq!(
