@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +15,7 @@ use crate::model::{
     BaseGeneration, BayouState, LayerRef, RepoRecord, SlotEnv, WorkspaceGitStatus, WorkspaceRecord,
     now_epoch, workspace_key,
 };
-use crate::paths::{BayouPaths, default_repo_name, sanitize_slug};
+use crate::paths::{BayouPaths, PrivateTempDir, default_repo_name, sanitize_slug};
 use crate::state::StateStore;
 
 pub struct BayouEngine<B: StorageBackend> {
@@ -437,28 +437,15 @@ impl<B: StorageBackend> BayouEngine<B> {
 
         // Preserve raw branch name (e.g. `feat/login`) if the user named the workspace with a
         // valid Git branch name, while using a lowercase slug for filesystem paths.
-        let (ws_id, branch_name) = match opts.name {
-            Some(ref raw) => {
-                let slug = sanitize_slug(raw)?;
-                let branch = git::is_valid_branch_name(&repo_snapshot.host_path, raw.trim())
-                    .then(|| raw.trim().to_string());
-                (slug, branch)
-            }
-            None => {
-                let id = loop {
-                    let candidate = guard.state.repos.get_mut(&repo_name).unwrap().next_id("ws");
-                    if !workspace_exists_case_insensitive(&guard.state, &repo_name, &candidate) {
-                        break candidate;
-                    }
-                };
-                (id, None)
-            }
-        };
-
+        let (ws_id, branch_name) = allocate_workspace_name(
+            &mut guard.state,
+            &repo_name,
+            &repo_snapshot.host_path,
+            opts.name.as_deref(),
+            "ws",
+            None,
+        )?;
         let key = workspace_key(&repo_name, &ws_id);
-        if workspace_exists_case_insensitive(&guard.state, &repo_name, &ws_id) {
-            return Err(BayouError::WorkspaceAlreadyExists(key));
-        }
 
         let slot = StateStore::allocate_slot(&guard.state, &repo_name);
         self.paths.ensure_repo_dirs(&repo_name)?;
@@ -511,10 +498,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             return Err(err);
         }
 
-        let host_exclude = repo_snapshot
-            .git_objects_dir
-            .parent()
-            .map(|common| common.join("info/exclude"));
+        let host_exclude = host_exclude_path(&repo_snapshot.git_objects_dir);
 
         if let Err(err) = git::setup_workspace_git(
             &vol.mount_point,
@@ -604,9 +588,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         )?;
 
         let mut updated = ws;
-        let expected =
-            ExpectedBacking::workspace(updated.base_image.clone(), updated.shadow_path.clone());
-        match self.backend.mount_status(&updated.mount_point, &expected)? {
+        match self
+            .backend
+            .mount_status(&updated.mount_point, &updated.backing())?
+        {
             MountStatus::MountedExpected => {}
             MountStatus::MountedForeign => {
                 return Err(BayouError::Backend(format!(
@@ -627,13 +612,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                         updated.shadow_path.display()
                     )));
                 }
-                let vol = self.backend.attach(&AttachSpec {
-                    base_image: updated.base_image.clone(),
-                    readonly_shadows: updated.readonly_shadows.clone(),
-                    writable_shadow: Some(updated.shadow_path.clone()),
-                    mount_point: updated.mount_point.clone(),
-                    read_only: false,
-                })?;
+                let vol = self.backend.attach(&updated.attach_spec())?;
                 updated.device = vol.device.clone();
                 if let Some(ws_mut) = guard.state.workspaces.get_mut(&key) {
                     ws_mut.device = vol.device;
@@ -736,10 +715,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             read_only: false,
         })?;
 
-        let host_exclude = repo_snapshot
-            .git_objects_dir
-            .parent()
-            .map(|common| common.join("info/exclude"));
+        let host_exclude = host_exclude_path(&repo_snapshot.git_objects_dir);
         let sync_backing =
             ExpectedBacking::workspace(active_gen.base_image.clone(), layer_shadow.clone());
         let sync_res = (|| -> Result<git::BaseIndexMetadata> {
@@ -860,7 +836,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                     (false, gen_mut.depth())
                 };
 
-            let refs_to_unpin = prune_unreferenced_generations(&mut guard.state, &repo_name);
+            let (_, refs_to_unpin) =
+                prune_unreferenced_generations(&mut guard.state, &repo_name, false);
             let paths_to_reap = collect_unreferenced_repo_files(
                 &self.backend,
                 &self.paths,
@@ -935,33 +912,14 @@ impl<B: StorageBackend> BayouEngine<B> {
             &repo_name,
             &repo_snapshot.host_path,
         )?;
-        let (child_id, child_branch) = match opts.new_name {
-            Some(ref raw) => {
-                let slug = sanitize_slug(raw)?;
-                if workspace_exists_case_insensitive(&guard.state, &repo_name, &slug) {
-                    return Err(BayouError::WorkspaceAlreadyExists(workspace_key(
-                        &repo_name, &slug,
-                    )));
-                }
-                let branch = git::is_valid_branch_name(&repo_snapshot.host_path, raw.trim())
-                    .then(|| raw.trim().to_string());
-                (slug, branch)
-            }
-            None => {
-                let id = loop {
-                    let candidate = guard
-                        .state
-                        .repos
-                        .get_mut(&repo_name)
-                        .unwrap()
-                        .next_id("fork");
-                    if !workspace_exists_case_insensitive(&guard.state, &repo_name, &candidate) {
-                        break candidate;
-                    }
-                };
-                (id, src_ws.branch.clone())
-            }
-        };
+        let (child_id, child_branch) = allocate_workspace_name(
+            &mut guard.state,
+            &repo_name,
+            &repo_snapshot.host_path,
+            opts.new_name.as_deref(),
+            "fork",
+            src_ws.branch.clone(),
+        )?;
         let child_key = workspace_key(&repo_name, &child_id);
         let child_slot = StateStore::allocate_slot(&guard.state, &repo_name);
         let child_mount = self.paths.workspace_mount_point(&repo_name, &child_id);
@@ -976,8 +934,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             let _ = std::env::set_current_dir("/");
         }
 
-        let src_backing =
-            ExpectedBacking::workspace(src_ws.base_image.clone(), src_ws.shadow_path.clone());
+        let src_backing = src_ws.backing();
         match self
             .backend
             .mount_status(&src_ws.mount_point, &src_backing)?
@@ -1064,13 +1021,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                 if let Some(ws_mut) = guard.state.workspaces.get_mut(&src_key) {
                     ws_mut.pending_shadows.clear();
                 }
-                if let Ok(restored) = self.backend.attach(&AttachSpec {
-                    base_image: src_ws.base_image.clone(),
-                    readonly_shadows: src_ws.readonly_shadows.clone(),
-                    writable_shadow: Some(src_ws.shadow_path.clone()),
-                    mount_point: src_ws.mount_point.clone(),
-                    read_only: false,
-                }) && let Some(ws_mut) = guard.state.workspaces.get_mut(&src_key)
+                if let Ok(restored) = self.backend.attach(&src_ws.attach_spec())
+                    && let Some(ws_mut) = guard.state.workspaces.get_mut(&src_key)
                 {
                     ws_mut.device = restored.device;
                 }
@@ -1194,9 +1146,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 .get(&ws.repo)
                 .cloned()
                 .ok_or_else(|| BayouError::RepoNotFound(ws.repo.clone()))?;
-            let ws_backing =
-                ExpectedBacking::workspace(ws.base_image.clone(), ws.shadow_path.clone());
-            match self.backend.mount_status(&ws.mount_point, &ws_backing)? {
+            match self.backend.mount_status(&ws.mount_point, &ws.backing())? {
                 MountStatus::MountedExpected => {}
                 MountStatus::NotMounted => {
                     return Err(BayouError::UnmountedWorkspace { name: key });
@@ -1333,15 +1283,10 @@ impl<B: StorageBackend> BayouEngine<B> {
             .cloned()
             .ok_or_else(|| BayouError::RepoNotFound(ws.repo.clone()))?;
 
-        let base_tree_oid = repo
-            .generations
-            .iter()
-            .find(|g| g.id == ws.generation_id && g.head_commit == ws.base_commit)
-            .and_then(|g| g.base_tree_oid.clone());
-
+        let base_tree_oid = ws_base_tree_oid(&repo, &ws).map(str::to_owned);
         let mut saved_branch = None;
         let mut saved_commit = None;
-        let ws_backing = ExpectedBacking::workspace(ws.base_image.clone(), ws.shadow_path.clone());
+        let ws_backing = ws.backing();
         let mount_status = self.backend.mount_status(&ws.mount_point, &ws_backing)?;
 
         match mount_status {
@@ -1386,26 +1331,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                             base_tree_oid.as_deref(),
                             true,
                         )?;
-                        if let Some(ref branch) = save_branch {
-                            if status.has_work_outside_head() {
-                                let reason = status
-                                    .work_outside_head_reason()
-                                    .unwrap_or_else(|| "unsaved work outside HEAD".to_string());
-                                return Err(BayouError::DirtyWorkspace {
-                                    name: key.to_string(),
-                                    reason,
-                                    hint: format!(
-                                        "saving HEAD to '{branch}' would discard this work; resolve it first or pass `--force` to save HEAD anyway"
-                                    ),
-                                });
-                            }
-                        } else if let Some(reason) = status.unsaved_reason() {
-                            return Err(BayouError::DirtyWorkspace {
-                                name: key.to_string(),
-                                reason,
-                                hint: status.actionable_hint(key),
-                            });
-                        }
+                        check_status_burnable(&status, key, save_branch.as_deref(), false, false)?;
                     }
                 }
 
@@ -1447,32 +1373,11 @@ impl<B: StorageBackend> BayouEngine<B> {
                                 self.backend.finalize_frozen_mount(frozen)?;
                                 verified_frozen_in_place = true;
                             }
-                            Err(BayouError::DirtyWorkspace {
-                                name,
-                                reason,
-                                mut hint,
-                            }) => {
-                                let restore_spec = AttachSpec {
-                                    base_image: ws.base_image.clone(),
-                                    readonly_shadows: ws.readonly_shadows.clone(),
-                                    writable_shadow: Some(ws.shadow_path.clone()),
-                                    mount_point: ws.mount_point.clone(),
-                                    read_only: false,
-                                };
-                                match self.backend.restore_frozen_mount(frozen, &restore_spec) {
-                                    Ok(Some(new_dev)) => {
-                                        if let Some(ws_mut) = state.workspaces.get_mut(key) {
-                                            ws_mut.device = new_dev;
-                                        }
-                                    }
-                                    Ok(None) => {}
-                                    Err(restore_err) => {
-                                        hint = format!(
-                                            "{hint} (note: workspace could not be remounted automatically: {restore_err}; run `bayou resume {key}` first)"
-                                        );
-                                    }
-                                }
-                                return Err(BayouError::DirtyWorkspace { name, reason, hint });
+                            Err(mut err @ BayouError::DirtyWorkspace { .. }) => {
+                                let restore_res =
+                                    self.backend.restore_frozen_mount(frozen, &ws.attach_spec());
+                                apply_restore_result(state, key, restore_res, &mut err);
+                                return Err(err);
                             }
                             Err(_) => {
                                 // Non-dirty error on read-only mount (e.g. a custom Git clean
@@ -1511,27 +1416,11 @@ impl<B: StorageBackend> BayouEngine<B> {
                                 }
                             }
                             Err(mut err) => {
-                                match self.backend.attach(&AttachSpec {
-                                    base_image: ws.base_image.clone(),
-                                    readonly_shadows: ws.readonly_shadows.clone(),
-                                    writable_shadow: Some(ws.shadow_path.clone()),
-                                    mount_point: ws.mount_point.clone(),
-                                    read_only: false,
-                                }) {
-                                    Ok(restored) => {
-                                        if let Some(ws_mut) = state.workspaces.get_mut(key) {
-                                            ws_mut.device = restored.device;
-                                        }
-                                    }
-                                    Err(restore_err) => {
-                                        if let BayouError::DirtyWorkspace { ref mut hint, .. } = err
-                                        {
-                                            *hint = format!(
-                                                "{hint} (note: workspace could not be remounted automatically: {restore_err}; run `bayou resume {key}` first)"
-                                            );
-                                        }
-                                    }
-                                }
+                                let restore_res = self
+                                    .backend
+                                    .attach(&ws.attach_spec())
+                                    .map(|v| Some(v.device));
+                                apply_restore_result(state, key, restore_res, &mut err);
                                 return Err(err);
                             }
                         }
@@ -1570,7 +1459,7 @@ impl<B: StorageBackend> BayouEngine<B> {
 
         let shadow_bytes = self.backend.physical_bytes(&ws.shadow_path);
         state.workspaces.remove(key);
-        let refs_to_unpin = prune_unreferenced_generations(state, &ws.repo);
+        let (_, refs_to_unpin) = prune_unreferenced_generations(state, &ws.repo, false);
 
         Ok(PendingBurn {
             workspace_key: key.to_string(),
@@ -1609,6 +1498,15 @@ impl<B: StorageBackend> BayouEngine<B> {
             .seed_mount_point(&ws.repo, &format!("inspect-{}", ws.id));
         let mut ro_chain = ws.readonly_shadows.clone();
         ro_chain.push(ws.shadow_path.clone());
+        let map_attach_err = |err| {
+            if was_unmounted {
+                BayouError::UnmountedWorkspace {
+                    name: key.to_string(),
+                }
+            } else {
+                err
+            }
+        };
 
         // Fast zero-scratch read-only verification when not performing `--save`.
         if save_branch.is_none() {
@@ -1620,15 +1518,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 read_only: true,
             };
             let ro_backing = ExpectedBacking::from_attach_spec(&ro_spec);
-            let vol = self.backend.attach(&ro_spec).map_err(|err| {
-                if was_unmounted {
-                    BayouError::UnmountedWorkspace {
-                        name: key.to_string(),
-                    }
-                } else {
-                    err
-                }
-            })?;
+            let vol = self.backend.attach(&ro_spec).map_err(map_attach_err)?;
 
             let frozen_vol_modtime = self.backend.volume_modtime(&vol.mount_point);
             let ro_res = if !was_unmounted
@@ -1668,25 +1558,17 @@ impl<B: StorageBackend> BayouEngine<B> {
         // Stack a throwaway writable scratch shadow ON TOP of the frozen `ws.shadow_path` so
         // `ws.shadow_path` remains 100% immutable while Git LFS / clean filters that create
         // temporary files under `.git/` still work without failing with EROFS.
-        let scratch_dir = InspectScratchDir::new(&self.paths.repo_checkpoints_dir(&ws.repo))?;
-        let scratch_shadow = scratch_dir.0.join("inspect.shadow");
+        let scratch_dir =
+            PrivateTempDir::new(&self.paths.repo_checkpoints_dir(&ws.repo), "inspect")?;
         let inspect_spec = AttachSpec {
             base_image: ws.base_image.clone(),
             readonly_shadows: ro_chain,
-            writable_shadow: Some(scratch_shadow),
+            writable_shadow: Some(scratch_dir.path().join("inspect.shadow")),
             mount_point: inspect_mount,
             read_only: false,
         };
         let inspect_backing = ExpectedBacking::from_attach_spec(&inspect_spec);
-        let vol = self.backend.attach(&inspect_spec).map_err(|err| {
-            if was_unmounted {
-                BayouError::UnmountedWorkspace {
-                    name: key.to_string(),
-                }
-            } else {
-                err
-            }
-        })?;
+        let vol = self.backend.attach(&inspect_spec).map_err(map_attach_err)?;
 
         let inspect_res = self.inspect_and_save_frozen_mount(
             &vol.mount_point,
@@ -1723,26 +1605,8 @@ impl<B: StorageBackend> BayouEngine<B> {
             base_tree_oid,
             true,
         )?;
+        check_status_burnable(&status, key, save_branch, force, was_unmounted)?;
         if let Some(branch) = save_branch {
-            if status.has_work_outside_head() && !force {
-                let reason = status
-                    .work_outside_head_reason()
-                    .unwrap_or_else(|| "unsaved work outside HEAD".to_string());
-                let hint = if was_unmounted {
-                    format!(
-                        "saving HEAD to '{branch}' would discard this work; run `bayou resume {key}` first or pass `--force` to save HEAD anyway"
-                    )
-                } else {
-                    format!(
-                        "saving HEAD to '{branch}' would discard this work; resolve it first or pass `--force` to save HEAD anyway"
-                    )
-                };
-                return Err(BayouError::DirtyWorkspace {
-                    name: key.to_string(),
-                    reason,
-                    hint,
-                });
-            }
             let sha = git::save_workspace_head_to_host(
                 mount_point,
                 Some(&ws.mount_point),
@@ -1750,22 +1614,6 @@ impl<B: StorageBackend> BayouEngine<B> {
                 branch,
             )?;
             return Ok(Some((branch.to_string(), sha)));
-        }
-        if !force && let Some(reason) = status.unsaved_reason() {
-            if was_unmounted {
-                return Err(BayouError::DirtyWorkspace {
-                    name: key.to_string(),
-                    reason: format!("{reason} (workspace was unmounted)"),
-                    hint: format!(
-                        "run `bayou resume {key}` to inspect/push, `bayou burn {key} --save <branch>`, or `--force` to discard"
-                    ),
-                });
-            }
-            return Err(BayouError::DirtyWorkspace {
-                name: key.to_string(),
-                reason,
-                hint: status.actionable_hint(key),
-            });
         }
         Ok(None)
     }
@@ -1844,19 +1692,23 @@ impl<B: StorageBackend> BayouEngine<B> {
             cmd.stdout(Stdio::inherit());
         }
 
+        let burn_owned = |force: bool| {
+            self.burn_workspace(BurnOptions {
+                target: Some(key.clone()),
+                repo: None,
+                cwd: opts.cwd.clone(),
+                force,
+                save_branch: None,
+                expected_instance_id: Some(instance_id.clone()),
+            })
+        };
+
         // Spawn BEFORE ignoring SIGINT in the parent so the child inherits default SIGINT
         // behavior and actually receives Ctrl-C, while bayou survives to run cleanup.
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
-                let _ = self.burn_workspace(BurnOptions {
-                    target: Some(key),
-                    repo: None,
-                    cwd: opts.cwd,
-                    force: true,
-                    save_branch: None,
-                    expected_instance_id: Some(instance_id.clone()),
-                });
+                let _ = burn_owned(true);
                 return Err(BayouError::CommandFailed {
                     cmd: opts.command[0].clone(),
                     code: None,
@@ -1872,26 +1724,12 @@ impl<B: StorageBackend> BayouEngine<B> {
         let exit_code = match status {
             Ok(st) => st.code().unwrap_or(130),
             Err(err) => {
-                let _ = self.burn_workspace(BurnOptions {
-                    target: Some(key),
-                    repo: None,
-                    cwd: opts.cwd,
-                    force: true,
-                    save_branch: None,
-                    expected_instance_id: Some(instance_id.clone()),
-                });
+                let _ = burn_owned(true);
                 return Err(err.into());
             }
         };
 
-        match self.burn_workspace(BurnOptions {
-            target: Some(key.clone()),
-            repo: None,
-            cwd: opts.cwd,
-            force: opts.force_burn,
-            save_branch: None,
-            expected_instance_id: Some(instance_id),
-        }) {
+        match burn_owned(opts.force_burn) {
             Ok(_) => Ok(RunResult {
                 workspace_key: key,
                 mount_point,
@@ -1960,9 +1798,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             {
                 continue;
             }
-            let ws_backing =
-                ExpectedBacking::workspace(ws.base_image.clone(), ws.shadow_path.clone());
-            let mount_res = self.backend.mount_status(&ws.mount_point, &ws_backing);
+            let mount_res = self.backend.mount_status(&ws.mount_point, &ws.backing());
             let mounted = matches!(mount_res, Ok(MountStatus::MountedExpected));
             let shadow_bytes = self.backend.physical_bytes(&ws.shadow_path);
             let (git_status, git_error) = match mount_res {
@@ -1971,30 +1807,17 @@ impl<B: StorageBackend> BayouEngine<B> {
                         && self.backend.volume_modtime(&ws.mount_point) == ws.clean_vol_modtime
                     {
                         (
-                            Some(WorkspaceGitStatus {
-                                head_sha: ws.base_commit.clone(),
-                                current_branch: ws.branch.clone(),
-                                dirty_files: 0,
-                                untracked_files: 0,
-                                commits_ahead_of_base: 0,
-                                commits_outside_head: 0,
-                                stash_count: 0,
-                                local_tags: 0,
-                                initialized_submodules: 0,
-                                in_progress_git_op: false,
-                                linked_worktrees: 0,
-                            }),
+                            Some(WorkspaceGitStatus::clean(
+                                ws.base_commit.clone(),
+                                ws.branch.clone(),
+                            )),
                             None,
                         )
                     } else {
-                        let base_tree_oid = state.repos.get(&ws.repo).and_then(|r| {
-                            r.generations
-                                .iter()
-                                .find(|g| {
-                                    g.id == ws.generation_id && g.head_commit == ws.base_commit
-                                })
-                                .and_then(|g| g.base_tree_oid.as_deref())
-                        });
+                        let base_tree_oid = state
+                            .repos
+                            .get(&ws.repo)
+                            .and_then(|r| ws_base_tree_oid(r, ws));
                         match git::inspect_workspace_git_with_tree(
                             &ws.mount_point,
                             &ws.base_commit,
@@ -2012,33 +1835,17 @@ impl<B: StorageBackend> BayouEngine<B> {
                 Err(e) => (None, Some(format!("mount check failed: {e}"))),
                 _ => (None, None),
             };
-            let port = state
+            let host_path = state
                 .repos
                 .get(&ws.repo)
-                .and_then(|r| {
-                    config::resolve_effective_config(
-                        &self.paths.global_config_path,
-                        &ws.repo,
-                        &r.host_path,
-                    )
-                    .ok()
-                })
-                .map(|cfg| {
-                    config::build_slot_env(&cfg, &ws.repo, &ws.id, ws.slot, &ws.mount_point).port
-                })
-                .unwrap_or_else(|| {
-                    let default_cfg = config::resolve_effective_config(
-                        &self.paths.global_config_path,
-                        &ws.repo,
-                        Path::new("."),
-                    );
-                    default_cfg
-                        .map(|c| {
-                            config::build_slot_env(&c, &ws.repo, &ws.id, ws.slot, &ws.mount_point)
-                                .port
-                        })
-                        .unwrap_or(3000 + (ws.slot % 5000) as u16 * 10)
-                });
+                .map_or(Path::new("."), |r| r.host_path.as_path());
+            let port = config::resolve_effective_config(
+                &self.paths.global_config_path,
+                &ws.repo,
+                host_path,
+            )
+            .map(|c| config::build_slot_env(&c, &ws.repo, &ws.id, ws.slot, &ws.mount_point).port)
+            .unwrap_or(3000 + (ws.slot % 5000) as u16 * 10);
 
             let branch = git_status
                 .as_ref()
@@ -2186,15 +1993,13 @@ impl<B: StorageBackend> BayouEngine<B> {
             .state
             .workspaces
             .iter()
-            .filter_map(|(k, ws)| {
-                let expected =
-                    ExpectedBacking::workspace(ws.base_image.clone(), ws.shadow_path.clone());
-                match self.backend.mount_status(&ws.mount_point, &expected) {
+            .filter_map(
+                |(k, ws)| match self.backend.mount_status(&ws.mount_point, &ws.backing()) {
                     Ok(MountStatus::MountedExpected) => None,
                     Ok(st) => Some((k.clone(), Some(st))),
                     Err(_) => Some((k.clone(), None)),
-                }
-            })
+                },
+            )
             .collect();
 
         for (key, mstatus) in unmounted_keys {
@@ -2249,28 +2054,13 @@ impl<B: StorageBackend> BayouEngine<B> {
                 continue;
             };
             held_repo_locks.push(repo_lock);
-            if !dry_run {
-                let unpinned = prune_unreferenced_generations(&mut guard.state, repo_name);
-                old_generations_removed += unpinned.len();
-                if let Some(repo) = guard.state.repos.get(repo_name) {
-                    for suffix in unpinned {
-                        host_unpins.push((repo.host_path.clone(), format!("{repo_name}/{suffix}")));
-                    }
+            let (removed_gens, unpinned) =
+                prune_unreferenced_generations(&mut guard.state, repo_name, dry_run);
+            old_generations_removed += removed_gens;
+            if !dry_run && let Some(repo) = guard.state.repos.get(repo_name) {
+                for suffix in unpinned {
+                    host_unpins.push((repo.host_path.clone(), format!("{repo_name}/{suffix}")));
                 }
-            } else if let Some(repo) = guard.state.repos.get(repo_name) {
-                let active_id = &repo.active_generation_id;
-                let live_gen_ids: HashSet<&str> = guard
-                    .state
-                    .workspaces
-                    .values()
-                    .filter(|ws| ws.repo == *repo_name)
-                    .map(|ws| ws.generation_id.as_str())
-                    .collect();
-                old_generations_removed += repo
-                    .generations
-                    .iter()
-                    .filter(|g| g.id != *active_id && !live_gen_ids.contains(g.id.as_str()))
-                    .count();
             }
 
             let orphans = collect_unreferenced_repo_files(
@@ -2322,10 +2112,8 @@ impl<B: StorageBackend> BayouEngine<B> {
             .workspaces
             .values()
             .filter(|ws| {
-                let expected =
-                    ExpectedBacking::workspace(ws.base_image.clone(), ws.shadow_path.clone());
                 self.backend
-                    .mount_status(&ws.mount_point, &expected)
+                    .mount_status(&ws.mount_point, &ws.backing())
                     .unwrap_or(MountStatus::NotMounted)
                     != MountStatus::MountedExpected
             })
@@ -2397,6 +2185,119 @@ impl Drop for IgnoreSigintGuard {
     }
 }
 
+fn host_exclude_path(git_objects_dir: &Path) -> Option<PathBuf> {
+    git_objects_dir
+        .parent()
+        .map(|common| common.join("info/exclude"))
+}
+
+fn ws_base_tree_oid<'a>(repo: &'a RepoRecord, ws: &WorkspaceRecord) -> Option<&'a str> {
+    repo.generations
+        .iter()
+        .find(|g| g.id == ws.generation_id && g.head_commit == ws.base_commit)
+        .and_then(|g| g.base_tree_oid.as_deref())
+}
+
+fn allocate_workspace_name(
+    state: &mut BayouState,
+    repo_name: &str,
+    host_path: &Path,
+    raw_name: Option<&str>,
+    auto_prefix: &str,
+    default_branch: Option<String>,
+) -> Result<(String, Option<String>)> {
+    if let Some(raw) = raw_name {
+        let slug = sanitize_slug(raw)?;
+        if workspace_exists_case_insensitive(state, repo_name, &slug) {
+            return Err(BayouError::WorkspaceAlreadyExists(workspace_key(
+                repo_name, &slug,
+            )));
+        }
+        let branch =
+            git::is_valid_branch_name(host_path, raw.trim()).then(|| raw.trim().to_string());
+        Ok((slug, branch))
+    } else {
+        let id = loop {
+            let candidate = state.repos.get_mut(repo_name).unwrap().next_id(auto_prefix);
+            if !workspace_exists_case_insensitive(state, repo_name, &candidate) {
+                break candidate;
+            }
+        };
+        Ok((id, default_branch))
+    }
+}
+
+fn check_status_burnable(
+    status: &WorkspaceGitStatus,
+    key: &str,
+    save_branch: Option<&str>,
+    force: bool,
+    was_unmounted: bool,
+) -> Result<()> {
+    if force {
+        return Ok(());
+    }
+    if let Some(branch) = save_branch {
+        if status.has_work_outside_head() {
+            let reason = status
+                .work_outside_head_reason()
+                .unwrap_or_else(|| "unsaved work outside HEAD".to_string());
+            let action = if was_unmounted {
+                format!("run `bayou resume {key}` first")
+            } else {
+                "resolve it first".to_string()
+            };
+            return Err(BayouError::DirtyWorkspace {
+                name: key.to_string(),
+                reason,
+                hint: format!(
+                    "saving HEAD to '{branch}' would discard this work; {action} or pass `--force` to save HEAD anyway"
+                ),
+            });
+        }
+    } else if let Some(reason) = status.unsaved_reason() {
+        return Err(if was_unmounted {
+            BayouError::DirtyWorkspace {
+                name: key.to_string(),
+                reason: format!("{reason} (workspace was unmounted)"),
+                hint: format!(
+                    "run `bayou resume {key}` to inspect/push, `bayou burn {key} --save <branch>`, or `--force` to discard"
+                ),
+            }
+        } else {
+            BayouError::DirtyWorkspace {
+                name: key.to_string(),
+                reason,
+                hint: status.actionable_hint(key),
+            }
+        });
+    }
+    Ok(())
+}
+
+fn apply_restore_result(
+    state: &mut BayouState,
+    key: &str,
+    restore_res: Result<Option<String>>,
+    err: &mut BayouError,
+) {
+    match restore_res {
+        Ok(Some(new_dev)) => {
+            if let Some(ws_mut) = state.workspaces.get_mut(key) {
+                ws_mut.device = new_dev;
+            }
+        }
+        Ok(None) => {}
+        Err(restore_err) => {
+            if let BayouError::DirtyWorkspace { hint, .. } = err {
+                *hint = format!(
+                    "{hint} (note: workspace could not be remounted automatically: {restore_err}; run `bayou resume {key}` first)"
+                );
+            }
+        }
+    }
+}
+
 fn repo_exists_case_insensitive(state: &BayouState, repo_name: &str) -> bool {
     state
         .repos
@@ -2412,9 +2313,13 @@ fn workspace_exists_case_insensitive(state: &BayouState, repo_name: &str, ws_id:
         .any(|k| k.eq_ignore_ascii_case(&target_key))
 }
 
-/// Remove unreferenced old generations from `state` and return their IDs (plus sync layer IDs)
-/// to unpin from `refs/bayou/<repo>/...` after commit.
-fn prune_unreferenced_generations(state: &mut BayouState, repo_name: &str) -> Vec<String> {
+/// Find (and when `!dry_run`, remove) unreferenced old generations from `state`, returning
+/// `(removed_generation_count, ref_suffixes_to_unpin)`.
+fn prune_unreferenced_generations(
+    state: &mut BayouState,
+    repo_name: &str,
+    dry_run: bool,
+) -> (usize, Vec<String>) {
     let live_gen_ids: HashSet<String> = state
         .workspaces
         .values()
@@ -2422,21 +2327,21 @@ fn prune_unreferenced_generations(state: &mut BayouState, repo_name: &str) -> Ve
         .map(|ws| ws.generation_id.clone())
         .collect();
 
+    let mut removed_gens = 0usize;
     let mut unpin = Vec::new();
     if let Some(repo) = state.repos.get_mut(repo_name) {
         let active_id = repo.active_generation_id.clone();
-        repo.generations.retain(|g| {
-            let keep = g.id == active_id || live_gen_ids.contains(&g.id);
-            if !keep {
-                unpin.push(g.id.clone());
-                for layer in &g.sync_layers {
-                    unpin.push(layer.id.clone());
-                }
-            }
-            keep
-        });
+        let is_live = |g: &BaseGeneration| g.id == active_id || live_gen_ids.contains(&g.id);
+        for g in repo.generations.iter().filter(|g| !is_live(g)) {
+            removed_gens += 1;
+            unpin.push(g.id.clone());
+            unpin.extend(g.sync_layers.iter().map(|l| l.id.clone()));
+        }
+        if !dry_run {
+            repo.generations.retain(is_live);
+        }
     }
-    unpin
+    (removed_gens, unpin)
 }
 
 fn collect_unreferenced_repo_files<B: StorageBackend>(
@@ -2541,32 +2446,6 @@ fn run_shell_command(cmd: &str, cwd: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Private `0o700` temporary directory holding a throwaway inspect shadow overlay; automatically
-/// cleaned up when dropped.
-struct InspectScratchDir(PathBuf);
-
-impl InspectScratchDir {
-    fn new(parent: &Path) -> Result<Self> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        fs::create_dir_all(parent)?;
-        loop {
-            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-            let path = parent.join(format!(".bayou-inspect-{}-{id}", std::process::id()));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
-    }
-}
-
-impl Drop for InspectScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 fn dir_physical_bytes<B: StorageBackend>(backend: &B, root: &Path) -> u64 {
     let mut total = 0u64;
     let Ok(entries) = fs::read_dir(root) else {
@@ -2643,6 +2522,18 @@ fn remove_dir_no_cross_mount<B: StorageBackend>(backend: &B, root: &Path) -> Res
     Ok(())
 }
 
+fn pick_unique_repo(matches: &[&str], dir: &Path) -> Result<Option<String>> {
+    match matches {
+        [] => Ok(None),
+        [only] => Ok(Some((*only).to_string())),
+        many => Err(BayouError::InvalidInput(format!(
+            "multiple repositories share '{}'; pass `-r <repo>` (matching: {})",
+            dir.display(),
+            many.join(", ")
+        ))),
+    }
+}
+
 /// Infer which registered repo to operate on from an explicit `--repo` flag or `cwd`.
 pub fn resolve_repo_name(state: &BayouState, explicit: Option<&str>, cwd: &Path) -> Result<String> {
     if let Some(raw) = explicit {
@@ -2658,7 +2549,6 @@ pub fn resolve_repo_name(state: &BayouState, explicit: Option<&str>, cwd: &Path)
     }
 
     let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
-
     if let Some(ws) = state
         .workspaces
         .values()
@@ -2667,27 +2557,20 @@ pub fn resolve_repo_name(state: &BayouState, explicit: Option<&str>, cwd: &Path)
         return Ok(ws.repo.clone());
     }
 
-    let matching_repos: Vec<(&String, usize)> = state
+    let matching_repos: Vec<(&str, usize)> = state
         .repos
         .iter()
         .filter(|(_, r)| path_starts_with_canon(&canon_cwd, &r.host_path))
-        .map(|(name, r)| (name, r.host_path.as_os_str().len()))
+        .map(|(name, r)| (name.as_str(), r.host_path.as_os_str().len()))
         .collect();
     if let Some(max_len) = matching_repos.iter().map(|(_, len)| *len).max() {
         let best: Vec<&str> = matching_repos
             .iter()
             .filter(|(_, len)| *len == max_len)
-            .map(|(name, _)| name.as_str())
+            .map(|(name, _)| *name)
             .collect();
-        match best.as_slice() {
-            [only] => return Ok((*only).to_string()),
-            many => {
-                return Err(BayouError::InvalidInput(format!(
-                    "multiple repositories share '{}'; pass `-r <repo>` (matching: {})",
-                    cwd.display(),
-                    many.join(", ")
-                )));
-            }
+        if let Some(repo) = pick_unique_repo(&best, cwd)? {
+            return Ok(repo);
         }
     }
 
@@ -2698,16 +2581,8 @@ pub fn resolve_repo_name(state: &BayouState, explicit: Option<&str>, cwd: &Path)
             .filter(|(_, r)| r.host_path == root)
             .map(|(name, _)| name.as_str())
             .collect();
-        match root_matches.as_slice() {
-            [only] => return Ok((*only).to_string()),
-            [] => {}
-            many => {
-                return Err(BayouError::InvalidInput(format!(
-                    "multiple repositories share '{}'; pass `-r <repo>` (matching: {})",
-                    root.display(),
-                    many.join(", ")
-                )));
-            }
+        if let Some(repo) = pick_unique_repo(&root_matches, &root)? {
+            return Ok(repo);
         }
     }
 
@@ -2725,6 +2600,33 @@ pub fn resolve_repo_name(state: &BayouState, explicit: Option<&str>, cwd: &Path)
     }
 }
 
+fn find_workspace_in_repo(
+    state: &BayouState,
+    repo: &str,
+    q: &str,
+    q_canon: &Path,
+) -> Option<String> {
+    let candidates = [
+        q.strip_prefix(&format!("{repo}/"))
+            .map(|s| workspace_key(repo, s)),
+        Some(workspace_key(repo, q)),
+        sanitize_slug(q).ok().map(|s| workspace_key(repo, &s)),
+    ];
+    for key in candidates.into_iter().flatten() {
+        if state.workspaces.contains_key(&key) {
+            return Some(key);
+        }
+    }
+    state
+        .workspaces
+        .values()
+        .find(|ws| {
+            ws.repo == repo
+                && (ws.branch.as_deref() == Some(q) || path_equals_canon(q_canon, &ws.mount_point))
+        })
+        .map(WorkspaceRecord::key)
+}
+
 /// Resolve a workspace key (`"<repo>/<id>"`) from an optional user query, repo filter, or `cwd`.
 pub fn resolve_workspace_key(
     state: &BayouState,
@@ -2737,11 +2639,9 @@ pub fn resolve_workspace_key(
     let Some(q) = query else {
         // If caller explicitly passed `-r <repo>`, validate it FIRST so `-r wrong` never silently
         // targets a workspace in a different repo just because CWD is inside one!
-        let required_repo = if let Some(raw_repo) = repo_filter {
-            Some(resolve_repo_name(state, Some(raw_repo), &canon_cwd)?)
-        } else {
-            None
-        };
+        let required_repo = repo_filter
+            .map(|raw| resolve_repo_name(state, Some(raw), &canon_cwd))
+            .transpose()?;
         if let Some(ws) = state
             .workspaces
             .values()
@@ -2764,53 +2664,21 @@ pub fn resolve_workspace_key(
         ));
     };
 
+    let q_path = Path::new(q);
+    let q_canon = fs::canonicalize(q_path).unwrap_or_else(|_| q_path.to_path_buf());
+
     // 1. If the caller specified `-r <repo>`, enforce that scope FIRST so `burn -r app feat/login`
     // can never accidentally match a workspace named `login` in a different repo named `feat`!
     if let Some(raw_repo) = repo_filter {
         let repo = resolve_repo_name(state, Some(raw_repo), &canon_cwd)?;
-        if let Some(stripped) = q.strip_prefix(&format!("{repo}/")) {
-            let exact = workspace_key(&repo, stripped);
-            if state.workspaces.contains_key(&exact) {
-                return Ok(exact);
-            }
-        }
-        let key = workspace_key(&repo, q);
-        if state.workspaces.contains_key(&key) {
-            return Ok(key);
-        }
-        if let Ok(slug) = sanitize_slug(q) {
-            let slug_key = workspace_key(&repo, &slug);
-            if state.workspaces.contains_key(&slug_key) {
-                return Ok(slug_key);
-            }
-        }
-        if let Some(ws) = state
-            .workspaces
-            .values()
-            .find(|ws| ws.repo == repo && ws.branch.as_deref() == Some(q))
-        {
-            return Ok(ws.key());
-        }
-        let q_path = Path::new(q);
-        let q_canon = fs::canonicalize(q_path).unwrap_or_else(|_| q_path.to_path_buf());
-        if let Some(ws) = state
-            .workspaces
-            .values()
-            .find(|ws| ws.repo == repo && path_equals_canon(&q_canon, &ws.mount_point))
-        {
-            return Ok(ws.key());
-        }
-        return Err(BayouError::WorkspaceNotFound(key));
+        return find_workspace_in_repo(state, &repo, q, &q_canon)
+            .ok_or_else(|| BayouError::WorkspaceNotFound(workspace_key(&repo, q)));
     }
 
-    // 2. Exact key match ("repo/id").
+    // 2. Exact key match ("repo/id") or unique mount_point path match.
     if state.workspaces.contains_key(q) {
         return Ok(q.to_string());
     }
-
-    // 3. Exact mount_point path match (safe because mount paths are unique per workspace ID).
-    let q_path = Path::new(q);
-    let q_canon = fs::canonicalize(q_path).unwrap_or_else(|_| q_path.to_path_buf());
     if let Some(ws) = state
         .workspaces
         .values()
@@ -2819,19 +2687,14 @@ pub fn resolve_workspace_key(
         return Ok(ws.key());
     }
 
-    if let Ok(inferred_repo) = resolve_repo_name(state, None, &canon_cwd) {
-        let key = workspace_key(&inferred_repo, q);
-        if state.workspaces.contains_key(&key) {
-            return Ok(key);
-        }
-        if let Ok(slug) = sanitize_slug(q) {
-            let slug_key = workspace_key(&inferred_repo, &slug);
-            if state.workspaces.contains_key(&slug_key) {
-                return Ok(slug_key);
-            }
-        }
+    // 3. Match within the inferred repository if `cwd` maps unambiguously to one.
+    if let Ok(inferred_repo) = resolve_repo_name(state, None, &canon_cwd)
+        && let Some(found) = find_workspace_in_repo(state, &inferred_repo, q, &q_canon)
+    {
+        return Ok(found);
     }
 
+    // 4. Cross-repo unambiguous match on id, slug, or branch name.
     let slug = sanitize_slug(q).ok();
     let matches: Vec<&WorkspaceRecord> = state
         .workspaces
@@ -3135,326 +2998,6 @@ mod tests {
         assert!(status.success(), "git {:?} failed", args);
     }
 
-    fn setup_host_with_remote(tmp: &Path) -> (PathBuf, PathBuf) {
-        let remote = tmp.join("origin.git");
-        fs::create_dir_all(&remote).unwrap();
-        run_git(&remote, &["init", "--bare", "-b", "main"]);
-
-        let host = tmp.join("monorepo");
-        fs::create_dir_all(host.join("node_modules/pkg")).unwrap();
-        run_git(&host, &["init", "-b", "main"]);
-        run_git(&host, &["config", "user.name", "Test"]);
-        run_git(&host, &["config", "user.email", "test@bayou.local"]);
-        fs::write(host.join("app.ts"), "export const v = 1;\n").unwrap();
-        fs::write(host.join(".gitignore"), "node_modules/\n").unwrap();
-        fs::write(host.join("node_modules/pkg/index.js"), "warm-dep\n").unwrap();
-        run_git(&host, &["add", "."]);
-        run_git(&host, &["commit", "-q", "-m", "v1"]);
-        run_git(
-            &host,
-            &["remote", "add", "origin", remote.to_str().unwrap()],
-        );
-        run_git(&host, &["push", "-q", "-u", "origin", "main"]);
-        (host, remote)
-    }
-
-    #[test]
-    fn reboot_preserves_unmounted_work_and_allows_resume_and_save() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-
-        let ws = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("feat/login".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-        assert_eq!(ws.workspace.id, "feat-login");
-        assert_eq!(ws.workspace.branch.as_deref(), Some("feat/login"));
-        assert!(ws.workspace.mount_point.ends_with("feat-login"));
-
-        // Commit work in workspace, then simulate reboot (all mounts disappear!)
-        fs::write(
-            ws.workspace.mount_point.join("app.ts"),
-            "export const v = 99;\n",
-        )
-        .unwrap();
-        run_git(&ws.workspace.mount_point, &["add", "app.ts"]);
-        run_git(
-            &ws.workspace.mount_point,
-            &["commit", "-q", "-m", "important work"],
-        );
-        engine.backend.simulate_reboot();
-
-        // 1. GC MUST preserve unmounted workspace with shadow intact!
-        let gc_res = engine.gc(false, false).unwrap();
-        assert!(gc_res.stale_workspaces_removed.is_empty());
-        assert_eq!(
-            gc_res.unmounted_workspaces_preserved,
-            vec!["monorepo/feat-login"]
-        );
-        assert!(ws.workspace.shadow_path.exists());
-
-        // 2. Ordinary burn without --force MUST refuse (re-attaches RO, detects unpushed commit!)
-        let burn_err = engine
-            .burn_workspace(BurnOptions {
-                target: Some("feat-login".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: None,
-                expected_instance_id: None,
-            })
-            .unwrap_err();
-        assert!(
-            matches!(burn_err, BayouError::DirtyWorkspace { .. }),
-            "expected DirtyWorkspace, got: {burn_err:?}"
-        );
-        assert!(ws.workspace.shadow_path.exists());
-
-        // 3. `burn --save recovered` on an unmounted workspace MUST recover the commit!
-        let saved = engine
-            .burn_workspace(BurnOptions {
-                target: Some("feat-login".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: Some("recovered".into()),
-                expected_instance_id: None,
-            })
-            .unwrap();
-        assert_eq!(saved.saved_branch.as_deref(), Some("recovered"));
-        assert!(saved.saved_commit.is_some());
-        assert!(git::resolve_ref(&host, "refs/heads/recovered").is_ok());
-    }
-
-    #[test]
-    fn case_alias_init_cannot_delete_existing_repo_base() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-
-        let init = engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: Some("Sample".into()),
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-        assert_eq!(init.repo.name, "sample");
-        let base_path = init.repo.active_generation().unwrap().base_image.clone();
-        assert!(base_path.exists());
-
-        let dup = engine.init_repo(InitOptions {
-            repo_path: host,
-            name: Some("SAMPLE".into()),
-            size: None,
-            warm_cmd: None,
-            remote: None,
-        });
-        assert!(matches!(dup, Err(BayouError::RepoAlreadyExists(_))));
-        assert!(
-            base_path.exists(),
-            "existing base image must never be deleted"
-        );
-    }
-
-    #[test]
-    fn busy_mount_refuses_ordinary_burn_until_forced() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-        let ws = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("active".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-
-        engine
-            .backend
-            .busy_pids
-            .lock()
-            .unwrap()
-            .insert(ws.workspace.mount_point.clone(), vec![4242]);
-
-        let err = engine
-            .burn_workspace(BurnOptions {
-                target: Some("active".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: None,
-                expected_instance_id: None,
-            })
-            .unwrap_err();
-        assert!(matches!(err, BayouError::BusyWorkspace { .. }));
-
-        // Forced burn succeeds
-        engine
-            .burn_workspace(BurnOptions {
-                target: Some("active".into()),
-                repo: None,
-                cwd: host,
-                force: true,
-                save_branch: None,
-                expected_instance_id: None,
-            })
-            .unwrap();
-    }
-
-    #[test]
-    fn full_engine_lifecycle_sync_compaction_and_gc() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        // Dirty host before init -> base image must still be pristine HEAD!
-        fs::write(host.join("app.ts"), "HOST UNCOMMITTED WIP\n").unwrap();
-
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-
-        let init = engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-        assert_eq!(init.repo.name, "monorepo");
-
-        let ws0 = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("fix-a".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-        assert_eq!(ws0.workspace.slot, 0);
-        // Must have clean v1 (NOT host's uncommitted WIP!) + warm node_modules
-        assert_eq!(
-            fs::read_to_string(ws0.workspace.mount_point.join("app.ts")).unwrap(),
-            "export const v = 1;\n"
-        );
-        assert!(
-            ws0.workspace
-                .mount_point
-                .join("node_modules/pkg/index.js")
-                .exists()
-        );
-
-        // Push & clean burn
-        fs::write(
-            ws0.workspace.mount_point.join("app.ts"),
-            "export const v = 2;\n",
-        )
-        .unwrap();
-        run_git(&ws0.workspace.mount_point, &["add", "app.ts"]);
-        run_git(&ws0.workspace.mount_point, &["commit", "-q", "-m", "pr"]);
-        let pushed = engine
-            .push_workspace(PushOptions {
-                target: Some("fix-a".into()),
-                repo: None,
-                cwd: host.clone(),
-                branch: None,
-                force_with_lease: false,
-            })
-            .unwrap();
-        assert_eq!(pushed.branch, "fix-a");
-
-        engine
-            .burn_workspace(BurnOptions {
-                target: Some("fix-a".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: None,
-                expected_instance_id: None,
-            })
-            .unwrap();
-
-        // Sync stacking + compaction
-        fs::write(
-            tmp.path().join("config.toml"),
-            "[repos.monorepo]\nmax_sync_depth = 2\n",
-        )
-        .unwrap();
-        run_git(&host, &["checkout", "--", "app.ts"]);
-        fs::write(host.join("app.ts"), "export const v = 10;\n").unwrap();
-        run_git(&host, &["add", "app.ts"]);
-        run_git(&host, &["commit", "-q", "-m", "upstream v10"]);
-        run_git(&host, &["push", "-q", "origin", "main"]);
-        let s1 = engine
-            .sync_repo(SyncOptions {
-                repo: None,
-                cwd: host.clone(),
-                branch: None,
-                no_compact: false,
-                force_warm: false,
-            })
-            .unwrap();
-        assert!(s1.updated && !s1.compacted && s1.sync_depth == 1);
-
-        fs::write(host.join("app.ts"), "export const v = 11;\n").unwrap();
-        run_git(&host, &["add", "app.ts"]);
-        run_git(&host, &["commit", "-q", "-m", "upstream v11"]);
-        run_git(&host, &["push", "-q", "origin", "main"]);
-        let s2 = engine
-            .sync_repo(SyncOptions {
-                repo: None,
-                cwd: host.clone(),
-                branch: None,
-                no_compact: false,
-                force_warm: false,
-            })
-            .unwrap();
-        assert!(s2.updated && s2.compacted && s2.sync_depth == 0);
-
-        let orphan = engine
-            .paths
-            .repo_shadows_dir("monorepo")
-            .join("orphan.shadow");
-        fs::write(&orphan, b"stale").unwrap();
-        let gc = engine.gc(false, false).unwrap();
-        assert_eq!(gc.orphan_files_removed, vec![orphan.clone()]);
-        assert!(!orphan.exists());
-    }
-
     fn git_output(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
             .arg("-C")
@@ -3473,389 +3016,452 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
-    #[test]
-    fn burn_save_protects_stashes_side_branches_and_tags() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
+    fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str) -> String {
+        fs::write(dir.join(rel), content).unwrap();
+        run_git(dir, &["add", "--", rel]);
+        run_git(dir, &["commit", "-q", "-m", msg]);
+        git_output(dir, &["rev-parse", "HEAD"])
+    }
 
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
+    fn init_simple_repo(dir: &Path, extra_init: &[&str]) {
+        fs::create_dir_all(dir).unwrap();
+        let mut args = vec!["init", "-b", "main"];
+        args.extend_from_slice(extra_init);
+        run_git(dir, &args);
+        run_git(dir, &["config", "user.name", "Test"]);
+        run_git(dir, &["config", "user.email", "test@bayou.local"]);
+    }
+
+    fn setup_host_with_remote(tmp: &Path) -> (PathBuf, PathBuf) {
+        let remote = tmp.join("origin.git");
+        fs::create_dir_all(&remote).unwrap();
+        run_git(&remote, &["init", "--bare", "-b", "main"]);
+
+        let host = tmp.join("monorepo");
+        fs::create_dir_all(host.join("node_modules/pkg")).unwrap();
+        init_simple_repo(&host, &[]);
+        fs::write(host.join("app.ts"), "export const v = 1;\n").unwrap();
+        fs::write(host.join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(host.join("node_modules/pkg/index.js"), "warm-dep\n").unwrap();
+        run_git(&host, &["add", "."]);
+        run_git(&host, &["commit", "-q", "-m", "v1"]);
+        run_git(
+            &host,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        run_git(&host, &["push", "-q", "-u", "origin", "main"]);
+        (host, remote)
+    }
+
+    struct TestCtx {
+        tmp: TempDir,
+        host: PathBuf,
+        remote: PathBuf,
+        engine: BayouEngine<MockBackend>,
+    }
+
+    impl TestCtx {
+        fn uninit() -> Self {
+            let tmp = TempDir::new().unwrap();
+            let (host, remote) = setup_host_with_remote(tmp.path());
+            let paths =
+                BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
+            Self {
+                tmp,
+                host,
+                remote,
+                engine: BayouEngine::new(paths, MockBackend::default()),
+            }
+        }
+
+        fn new() -> Self {
+            let ctx = Self::uninit();
+            ctx.init(&ctx.host, None).unwrap();
+            ctx
+        }
+
+        fn init(&self, repo_path: &Path, name: Option<&str>) -> Result<InitResult> {
+            self.engine.init_repo(InitOptions {
+                repo_path: repo_path.to_path_buf(),
+                name: name.map(str::to_owned),
                 size: None,
                 warm_cmd: None,
                 remote: None,
             })
-            .unwrap();
+        }
 
-        let ws = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("feat/guard".into()),
-                git_ref: None,
-                owner_pid: None,
+        fn new_ws(&self, name: &str) -> CreateWorkspaceResult {
+            self.new_ws_in(None, &self.host, name)
+        }
+
+        fn new_ws_in(&self, repo: Option<&str>, cwd: &Path, name: &str) -> CreateWorkspaceResult {
+            self.engine
+                .create_workspace(CreateWorkspaceOptions {
+                    repo: repo.map(str::to_owned),
+                    cwd: cwd.to_path_buf(),
+                    name: Some(name.into()),
+                    git_ref: None,
+                    owner_pid: None,
+                })
+                .unwrap()
+        }
+
+        fn burn(&self, target: &str) -> Result<BurnResult> {
+            self.engine.burn_workspace(BurnOptions {
+                target: Some(target.into()),
+                cwd: self.host.clone(),
+                ..Default::default()
             })
-            .unwrap();
-        let mnt = ws.workspace.mount_point.clone();
+        }
 
-        // Commit on HEAD, plus a stash on a clean working tree.
-        fs::write(mnt.join("app.ts"), "export const v = 2;\n").unwrap();
-        run_git(&mnt, &["add", "app.ts"]);
-        run_git(&mnt, &["commit", "-q", "-m", "head work"]);
-        let head_sha = git_output(&mnt, &["rev-parse", "HEAD"]);
-        fs::write(mnt.join("app.ts"), "export const v = 3;\n").unwrap();
-        run_git(&mnt, &["stash", "push", "-q", "-m", "wip stash"]);
-
-        // Mounted `burn --save` MUST refuse when a stash exists.
-        let err = engine
-            .burn_workspace(BurnOptions {
-                target: Some("feat/guard".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: Some("saved-head".into()),
-                expected_instance_id: None,
+        fn burn_force(&self, target: &str) -> Result<BurnResult> {
+            self.engine.burn_workspace(BurnOptions {
+                target: Some(target.into()),
+                cwd: self.host.clone(),
+                force: true,
+                ..Default::default()
             })
-            .unwrap_err();
-        assert!(matches!(err, BayouError::DirtyWorkspace { .. }));
+        }
 
-        // Unmounted `burn --save` MUST also refuse when a stash exists.
-        engine.backend.simulate_reboot();
-        let err = engine
-            .burn_workspace(BurnOptions {
-                target: Some("feat/guard".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: Some("saved-head".into()),
-                expected_instance_id: None,
+        fn burn_save(&self, target: &str, branch: &str, force: bool) -> Result<BurnResult> {
+            self.engine.burn_workspace(BurnOptions {
+                target: Some(target.into()),
+                cwd: self.host.clone(),
+                force,
+                save_branch: Some(branch.into()),
+                ..Default::default()
             })
-            .unwrap_err();
-        assert!(matches!(err, BayouError::DirtyWorkspace { .. }));
+        }
 
-        // Resume, drop stash, add a side branch commit, switch back to feat/guard.
-        engine
-            .resume_workspace(Some("feat/guard"), None, &host)
-            .unwrap();
-        run_git(&mnt, &["stash", "drop", "-q"]);
-        run_git(&mnt, &["checkout", "-q", "-b", "side-exp"]);
-        fs::write(mnt.join("side.txt"), "side\n").unwrap();
-        run_git(&mnt, &["add", "side.txt"]);
-        run_git(&mnt, &["commit", "-q", "-m", "side commit"]);
-        run_git(&mnt, &["checkout", "-q", "feat/guard"]);
-
-        let err = engine
-            .burn_workspace(BurnOptions {
-                target: Some("feat/guard".into()),
+        fn push(&self, target: &str) -> Result<PushResult> {
+            self.engine.push_workspace(PushOptions {
+                target: Some(target.into()),
                 repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: Some("saved-head".into()),
-                expected_instance_id: None,
-            })
-            .unwrap_err();
-        assert!(matches!(err, BayouError::DirtyWorkspace { .. }));
-
-        // Delete side branch, create a tag-only detached commit, switch back to feat/guard.
-        run_git(&mnt, &["branch", "-D", "side-exp"]);
-        run_git(&mnt, &["checkout", "-q", "--detach"]);
-        fs::write(mnt.join("tagged.txt"), "tagged\n").unwrap();
-        run_git(&mnt, &["add", "tagged.txt"]);
-        run_git(&mnt, &["commit", "-q", "-m", "tag-only work"]);
-        run_git(&mnt, &["tag", "keep-tag"]);
-        run_git(&mnt, &["checkout", "-q", "feat/guard"]);
-        // Push HEAD so only the tag-only commit remains unpushed.
-        engine
-            .push_workspace(PushOptions {
-                target: Some("feat/guard".into()),
-                repo: None,
-                cwd: host.clone(),
+                cwd: self.host.clone(),
                 branch: None,
                 force_with_lease: false,
             })
+        }
+
+        fn fork(&self, source: &str, new_name: &str) -> Result<CreateWorkspaceResult> {
+            self.engine.fork_workspace(ForkOptions {
+                source: Some(source.into()),
+                repo: None,
+                cwd: self.host.clone(),
+                new_name: Some(new_name.into()),
+            })
+        }
+
+        fn sync(&self) -> SyncResult {
+            self.engine
+                .sync_repo(SyncOptions {
+                    repo: None,
+                    cwd: self.host.clone(),
+                    branch: None,
+                    no_compact: false,
+                    force_warm: false,
+                })
+                .unwrap()
+        }
+    }
+
+    #[test]
+    fn reboot_preserves_unmounted_work_and_allows_resume_and_save() {
+        let ctx = TestCtx::new();
+        let ws = ctx.new_ws("feat/login");
+        assert_eq!(ws.workspace.id, "feat-login");
+        assert_eq!(ws.workspace.branch.as_deref(), Some("feat/login"));
+        assert!(ws.workspace.mount_point.ends_with("feat-login"));
+
+        commit_file(
+            &ws.workspace.mount_point,
+            "app.ts",
+            "export const v = 99;\n",
+            "important work",
+        );
+        ctx.engine.backend.simulate_reboot();
+
+        // 1. GC MUST preserve unmounted workspace with shadow intact!
+        let gc_res = ctx.engine.gc(false, false).unwrap();
+        assert!(gc_res.stale_workspaces_removed.is_empty());
+        assert_eq!(
+            gc_res.unmounted_workspaces_preserved,
+            vec!["monorepo/feat-login"]
+        );
+        assert!(ws.workspace.shadow_path.exists());
+
+        // 2. Ordinary burn without --force MUST refuse (re-attaches RO, detects unpushed commit!)
+        assert!(matches!(
+            ctx.burn("feat-login"),
+            Err(BayouError::DirtyWorkspace { .. })
+        ));
+        assert!(ws.workspace.shadow_path.exists());
+
+        // 3. `burn --save recovered` on an unmounted workspace MUST recover the commit!
+        let saved = ctx.burn_save("feat-login", "recovered", false).unwrap();
+        assert_eq!(saved.saved_branch.as_deref(), Some("recovered"));
+        assert!(saved.saved_commit.is_some());
+        assert!(git::resolve_ref(&ctx.host, "refs/heads/recovered").is_ok());
+    }
+
+    #[test]
+    fn case_alias_init_cannot_delete_existing_repo_base() {
+        let ctx = TestCtx::uninit();
+        let init = ctx.init(&ctx.host, Some("Sample")).unwrap();
+        assert_eq!(init.repo.name, "sample");
+        let base_path = init.repo.active_generation().unwrap().base_image.clone();
+        assert!(base_path.exists());
+
+        assert!(matches!(
+            ctx.init(&ctx.host, Some("SAMPLE")),
+            Err(BayouError::RepoAlreadyExists(_))
+        ));
+        assert!(
+            base_path.exists(),
+            "existing base image must never be deleted"
+        );
+    }
+
+    #[test]
+    fn busy_mount_refuses_ordinary_burn_until_forced() {
+        let ctx = TestCtx::new();
+        let ws = ctx.new_ws("active");
+        ctx.engine
+            .backend
+            .busy_pids
+            .lock()
+            .unwrap()
+            .insert(ws.workspace.mount_point.clone(), vec![4242]);
+
+        assert!(matches!(
+            ctx.burn("active"),
+            Err(BayouError::BusyWorkspace { .. })
+        ));
+        ctx.burn_force("active").unwrap();
+    }
+
+    #[test]
+    fn full_engine_lifecycle_sync_compaction_and_gc() {
+        let ctx = TestCtx::uninit();
+        // Dirty host before init -> base image must still be pristine HEAD!
+        fs::write(ctx.host.join("app.ts"), "HOST UNCOMMITTED WIP\n").unwrap();
+
+        let init = ctx.init(&ctx.host, None).unwrap();
+        assert_eq!(init.repo.name, "monorepo");
+
+        let ws0 = ctx.new_ws("fix-a");
+        assert_eq!(ws0.workspace.slot, 0);
+        assert_eq!(
+            fs::read_to_string(ws0.workspace.mount_point.join("app.ts")).unwrap(),
+            "export const v = 1;\n"
+        );
+        assert!(
+            ws0.workspace
+                .mount_point
+                .join("node_modules/pkg/index.js")
+                .exists()
+        );
+
+        commit_file(
+            &ws0.workspace.mount_point,
+            "app.ts",
+            "export const v = 2;\n",
+            "pr",
+        );
+        assert_eq!(ctx.push("fix-a").unwrap().branch, "fix-a");
+        ctx.burn("fix-a").unwrap();
+
+        // Sync stacking + compaction
+        fs::write(
+            ctx.tmp.path().join("config.toml"),
+            "[repos.monorepo]\nmax_sync_depth = 2\n",
+        )
+        .unwrap();
+        run_git(&ctx.host, &["checkout", "--", "app.ts"]);
+        commit_file(
+            &ctx.host,
+            "app.ts",
+            "export const v = 10;\n",
+            "upstream v10",
+        );
+        run_git(&ctx.host, &["push", "-q", "origin", "main"]);
+        let s1 = ctx.sync();
+        assert!(s1.updated && !s1.compacted && s1.sync_depth == 1);
+
+        commit_file(
+            &ctx.host,
+            "app.ts",
+            "export const v = 11;\n",
+            "upstream v11",
+        );
+        run_git(&ctx.host, &["push", "-q", "origin", "main"]);
+        let s2 = ctx.sync();
+        assert!(s2.updated && s2.compacted && s2.sync_depth == 0);
+
+        let orphan = ctx
+            .engine
+            .paths
+            .repo_shadows_dir("monorepo")
+            .join("orphan.shadow");
+        fs::write(&orphan, b"stale").unwrap();
+        let gc = ctx.engine.gc(false, false).unwrap();
+        assert_eq!(gc.orphan_files_removed, vec![orphan.clone()]);
+        assert!(!orphan.exists());
+    }
+
+    #[test]
+    fn burn_save_protects_stashes_side_branches_and_tags() {
+        let ctx = TestCtx::new();
+        let ws = ctx.new_ws("feat/guard");
+        let mnt = ws.workspace.mount_point.clone();
+
+        let head_sha = commit_file(&mnt, "app.ts", "export const v = 2;\n", "head work");
+        fs::write(mnt.join("app.ts"), "export const v = 3;\n").unwrap();
+        run_git(&mnt, &["stash", "push", "-q", "-m", "wip stash"]);
+
+        // Mounted & unmounted `burn --save` MUST refuse when a stash exists.
+        assert!(matches!(
+            ctx.burn_save("feat/guard", "saved-head", false),
+            Err(BayouError::DirtyWorkspace { .. })
+        ));
+        ctx.engine.backend.simulate_reboot();
+        assert!(matches!(
+            ctx.burn_save("feat/guard", "saved-head", false),
+            Err(BayouError::DirtyWorkspace { .. })
+        ));
+
+        // Resume, drop stash, add a side branch commit, switch back to feat/guard.
+        ctx.engine
+            .resume_workspace(Some("feat/guard"), None, &ctx.host)
             .unwrap();
+        run_git(&mnt, &["stash", "drop", "-q"]);
+        run_git(&mnt, &["checkout", "-q", "-b", "side-exp"]);
+        commit_file(&mnt, "side.txt", "side\n", "side commit");
+        run_git(&mnt, &["checkout", "-q", "feat/guard"]);
+        assert!(matches!(
+            ctx.burn_save("feat/guard", "saved-head", false),
+            Err(BayouError::DirtyWorkspace { .. })
+        ));
+
+        // Delete side branch, create a tag-only detached commit, switch back to feat/guard & push HEAD.
+        run_git(&mnt, &["branch", "-D", "side-exp"]);
+        run_git(&mnt, &["checkout", "-q", "--detach"]);
+        commit_file(&mnt, "tagged.txt", "tagged\n", "tag-only work");
+        run_git(&mnt, &["tag", "keep-tag"]);
+        run_git(&mnt, &["checkout", "-q", "feat/guard"]);
+        ctx.push("feat/guard").unwrap();
 
         // Ordinary burn AND `burn --save` MUST both protect the tag-only commit!
-        let err = engine
-            .burn_workspace(BurnOptions {
-                target: Some("feat/guard".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: None,
-                expected_instance_id: None,
-            })
-            .unwrap_err();
-        assert!(matches!(err, BayouError::DirtyWorkspace { .. }));
-
-        let err = engine
-            .burn_workspace(BurnOptions {
-                target: Some("feat/guard".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: Some("saved-head".into()),
-                expected_instance_id: None,
-            })
-            .unwrap_err();
-        assert!(matches!(err, BayouError::DirtyWorkspace { .. }));
+        assert!(matches!(
+            ctx.burn("feat/guard"),
+            Err(BayouError::DirtyWorkspace { .. })
+        ));
+        assert!(matches!(
+            ctx.burn_save("feat/guard", "saved-head", false),
+            Err(BayouError::DirtyWorkspace { .. })
+        ));
 
         // Explicit `--force` with `--save` saves HEAD and burns cleanly.
-        let burned = engine
-            .burn_workspace(BurnOptions {
-                target: Some("feat/guard".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: true,
-                save_branch: Some("saved-head".into()),
-                expected_instance_id: None,
-            })
-            .unwrap();
+        let burned = ctx.burn_save("feat/guard", "saved-head", true).unwrap();
         assert_eq!(burned.saved_commit.as_deref(), Some(head_sha.as_str()));
         assert_eq!(
-            git_output(&host, &["rev-parse", "refs/heads/saved-head"]),
+            git_output(&ctx.host, &["rev-parse", "refs/heads/saved-head"]),
             head_sha
         );
     }
 
     #[test]
     fn separate_relative_pushurl_publishes_to_push_repo() {
-        let tmp = TempDir::new().unwrap();
-        let (host, fetch_remote) = setup_host_with_remote(tmp.path());
-        let push_remote = tmp.path().join("push.git");
+        let ctx = TestCtx::uninit();
+        let push_remote = ctx.tmp.path().join("push.git");
         fs::create_dir_all(&push_remote).unwrap();
         run_git(&push_remote, &["init", "--bare", "-b", "main"]);
-        // Configure a host-relative pushurl (`../push.git`) distinct from fetch URL (`origin.git`).
         run_git(
-            &host,
+            &ctx.host,
             &["remote", "set-url", "--push", "origin", "../push.git"],
         );
+        ctx.init(&ctx.host, None).unwrap();
 
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
+        let ws = ctx.new_ws("feat/push-dest");
+        let expected_sha = commit_file(
+            &ws.workspace.mount_point,
+            "app.ts",
+            "export const v = 42;\n",
+            "push to pushurl",
+        );
+        ctx.push("feat/push-dest").unwrap();
 
-        let ws = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("feat/push-dest".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-        let mnt = ws.workspace.mount_point.clone();
-        fs::write(mnt.join("app.ts"), "export const v = 42;\n").unwrap();
-        run_git(&mnt, &["add", "app.ts"]);
-        run_git(&mnt, &["commit", "-q", "-m", "push to pushurl"]);
-        let expected_sha = git_output(&mnt, &["rev-parse", "HEAD"]);
-
-        engine
-            .push_workspace(PushOptions {
-                target: Some("feat/push-dest".into()),
-                repo: None,
-                cwd: host.clone(),
-                branch: None,
-                force_with_lease: false,
-            })
-            .unwrap();
-
-        // Branch MUST exist at expected_sha in push_remote and NOT exist in fetch_remote!
         assert_eq!(
             git_output(&push_remote, &["rev-parse", "refs/heads/feat/push-dest"]),
             expected_sha
         );
-        let fetch_has_branch = Command::new("git")
-            .arg("-C")
-            .arg(&fetch_remote)
-            .args(["rev-parse", "--verify", "refs/heads/feat/push-dest"])
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(!fetch_has_branch);
+        assert!(git::resolve_ref(&ctx.remote, "refs/heads/feat/push-dest").is_err());
     }
 
     #[test]
     fn explicit_repo_filter_prevents_cross_repo_slash_collision() {
-        let tmp = TempDir::new().unwrap();
-        let app_dir = tmp.path().join("app");
-        let feat_dir = tmp.path().join("feat");
-        for dir in [&app_dir, &feat_dir] {
-            fs::create_dir_all(dir).unwrap();
-            run_git(dir, &["init", "-b", "main"]);
-            run_git(dir, &["config", "user.name", "Test"]);
-            run_git(dir, &["config", "user.email", "test@bayou.local"]);
-            fs::write(dir.join("f.txt"), "init\n").unwrap();
-            run_git(dir, &["add", "."]);
-            run_git(dir, &["commit", "-q", "-m", "init"]);
-        }
-
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
+        let ctx = TestCtx::uninit();
+        let app_dir = ctx.tmp.path().join("app");
+        let feat_dir = ctx.tmp.path().join("feat");
         for (dir, name) in [(&app_dir, "app"), (&feat_dir, "feat")] {
-            engine
-                .init_repo(InitOptions {
-                    repo_path: dir.clone(),
-                    name: Some(name.into()),
-                    size: None,
-                    warm_cmd: None,
-                    remote: None,
-                })
-                .unwrap();
+            init_simple_repo(dir, &[]);
+            commit_file(dir, "f.txt", "init\n", "init");
+            ctx.init(dir, Some(name)).unwrap();
         }
+        ctx.new_ws_in(Some("app"), &app_dir, "feat/login");
+        ctx.new_ws_in(Some("feat"), &feat_dir, "login");
 
-        engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: Some("app".into()),
-                cwd: app_dir.clone(),
-                name: Some("feat/login".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-        engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: Some("feat".into()),
-                cwd: feat_dir.clone(),
-                name: Some("login".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-
-        let burned = engine
+        let burned = ctx
+            .engine
             .burn_workspace(BurnOptions {
                 target: Some("feat/login".into()),
                 repo: Some("app".into()),
-                cwd: tmp.path().to_path_buf(),
+                cwd: ctx.tmp.path().to_path_buf(),
                 force: true,
-                save_branch: None,
-                expected_instance_id: None,
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(burned.workspace_key, "app/feat-login");
-        let remaining = engine.list_workspaces(None, true).unwrap();
+        let remaining = ctx.engine.list_workspaces(None, true).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].key, "feat/login");
     }
 
     #[test]
     fn burn_force_discards_corrupted_git_head_and_refuses_foreign_mount() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
+        let ctx = TestCtx::new();
 
         // 1. Corrupted `.git/HEAD` can still be force-burned.
-        let ws1 = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("broken-git".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
+        let ws1 = ctx.new_ws("broken-git");
         fs::write(ws1.workspace.mount_point.join(".git/HEAD"), "garbage\n").unwrap();
-        assert!(
-            engine
-                .burn_workspace(BurnOptions {
-                    target: Some("broken-git".into()),
-                    repo: None,
-                    cwd: host.clone(),
-                    force: false,
-                    save_branch: None,
-                    expected_instance_id: None,
-                })
-                .is_err()
-        );
-        engine
-            .burn_workspace(BurnOptions {
-                target: Some("broken-git".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: true,
-                save_branch: None,
-                expected_instance_id: None,
-            })
-            .unwrap();
+        assert!(ctx.burn("broken-git").is_err());
+        ctx.burn_force("broken-git").unwrap();
 
         // 2. Foreign volume mounted at an ejected workspace path is refused by burn/fork/push/resume
         // AND preserved untouched by gc!
-        let ws2 = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("swap-test".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-        engine.backend.simulate_reboot();
-        engine.backend.mount_foreign(
+        let ws2 = ctx.new_ws("swap-test");
+        ctx.engine.backend.simulate_reboot();
+        ctx.engine.backend.mount_foreign(
             &ws2.workspace.mount_point,
-            tmp.path().join("stranger.asif"),
-            tmp.path().join("stranger.shadow"),
+            ctx.tmp.path().join("stranger.asif"),
+            ctx.tmp.path().join("stranger.shadow"),
         );
 
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("swap-test".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: true,
-                save_branch: None,
-                expected_instance_id: None,
-            }),
+            ctx.burn_force("swap-test"),
             Err(BayouError::Backend(_))
         ));
         assert!(matches!(
-            engine.resume_workspace(Some("swap-test"), None, &host),
+            ctx.engine
+                .resume_workspace(Some("swap-test"), None, &ctx.host),
             Err(BayouError::Backend(_))
         ));
+        assert!(matches!(ctx.push("swap-test"), Err(BayouError::Backend(_))));
         assert!(matches!(
-            engine.push_workspace(PushOptions {
-                target: Some("swap-test".into()),
-                repo: None,
-                cwd: host.clone(),
-                branch: None,
-                force_with_lease: false,
-            }),
+            ctx.fork("swap-test", "child"),
             Err(BayouError::Backend(_))
         ));
-        assert!(matches!(
-            engine.fork_workspace(ForkOptions {
-                source: Some("swap-test".into()),
-                repo: None,
-                cwd: host.clone(),
-                new_name: Some("child".into()),
-            }),
-            Err(BayouError::Backend(_))
-        ));
-        let gc = engine.gc(false, true).unwrap();
+        let gc = ctx.engine.gc(false, true).unwrap();
         assert!(
             gc.unmounted_workspaces_preserved
                 .contains(&"monorepo/swap-test".to_string())
@@ -3865,93 +3471,59 @@ mod tests {
 
     #[test]
     fn gc_skips_in_progress_files_while_repo_lock_is_held() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-
-        let pending_shadow = engine.paths.sync_shadow_path("monorepo", "sync-99");
-        let pending_index = engine.paths.index_path("monorepo", "sync-99");
+        let ctx = TestCtx::new();
+        let pending_shadow = ctx.engine.paths.sync_shadow_path("monorepo", "sync-99");
+        let pending_index = ctx.engine.paths.index_path("monorepo", "sync-99");
         fs::write(&pending_shadow, b"in-flight").unwrap();
         fs::write(&pending_index, b"in-flight").unwrap();
 
-        // While repo lock is held (simulating live `sync`), GC must NOT touch the repo's files.
-        let lock = engine.store().lock_repo("monorepo").unwrap();
-        let gc_during = engine.gc(false, false).unwrap();
-        assert!(gc_during.orphan_files_removed.is_empty());
-        assert!(pending_shadow.exists());
-        assert!(pending_index.exists());
+        let lock = ctx.engine.store().lock_repo("monorepo").unwrap();
+        assert!(
+            ctx.engine
+                .gc(false, false)
+                .unwrap()
+                .orphan_files_removed
+                .is_empty()
+        );
+        assert!(pending_shadow.exists() && pending_index.exists());
         drop(lock);
 
-        // Once lock is released, genuine orphans are swept cleanly.
-        let gc_after = engine.gc(false, false).unwrap();
+        let gc_after = ctx.engine.gc(false, false).unwrap();
         assert_eq!(gc_after.orphan_files_removed.len(), 2);
-        assert!(!pending_shadow.exists());
-        assert!(!pending_index.exists());
+        assert!(!pending_shadow.exists() && !pending_index.exists());
     }
 
     #[test]
     fn sha256_repository_full_lifecycle_works() {
-        let tmp = TempDir::new().unwrap();
-        let remote = tmp.path().join("origin256.git");
-        let host = tmp.path().join("repo256");
+        let ctx = TestCtx::uninit();
+        let remote = ctx.tmp.path().join("origin256.git");
+        let host = ctx.tmp.path().join("repo256");
         fs::create_dir_all(&remote).unwrap();
-        fs::create_dir_all(&host).unwrap();
         run_git(
             &remote,
             &["init", "--bare", "--object-format=sha256", "-b", "main"],
         );
-        run_git(&host, &["init", "--object-format=sha256", "-b", "main"]);
-        run_git(&host, &["config", "user.name", "Test"]);
-        run_git(&host, &["config", "user.email", "test@bayou.local"]);
-        fs::write(host.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
-        run_git(&host, &["add", "."]);
-        run_git(&host, &["commit", "-q", "-m", "init sha256"]);
+        init_simple_repo(&host, &["--object-format=sha256"]);
+        commit_file(&host, "lib.rs", "pub fn v() -> u32 { 1 }\n", "init sha256");
         run_git(
             &host,
             &["remote", "add", "origin", remote.to_str().unwrap()],
         );
         run_git(&host, &["push", "-q", "-u", "origin", "main"]);
 
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-        let init = engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
+        let init = ctx.init(&host, None).unwrap();
         assert_eq!(init.repo.object_format, "sha256");
 
-        let ws = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("feat/sha256".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-        let mnt = ws.workspace.mount_point.clone();
-        fs::write(mnt.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
-        run_git(&mnt, &["add", "lib.rs"]);
-        run_git(&mnt, &["commit", "-q", "-m", "sha256 change"]);
-        let expected_sha = git_output(&mnt, &["rev-parse", "HEAD"]);
+        let ws = ctx.new_ws_in(None, &host, "feat/sha256");
+        let expected_sha = commit_file(
+            &ws.workspace.mount_point,
+            "lib.rs",
+            "pub fn v() -> u32 { 2 }\n",
+            "sha256 change",
+        );
         assert_eq!(expected_sha.len(), 64);
 
-        engine
+        ctx.engine
             .push_workspace(PushOptions {
                 target: Some("feat/sha256".into()),
                 repo: None,
@@ -3964,61 +3536,28 @@ mod tests {
             git_output(&remote, &["rev-parse", "refs/heads/feat/sha256"]),
             expected_sha
         );
-
-        engine
+        ctx.engine
             .burn_workspace(BurnOptions {
                 target: Some("feat/sha256".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: None,
-                expected_instance_id: None,
+                cwd: host,
+                ..Default::default()
             })
             .unwrap();
     }
 
     #[test]
     fn strict_burn_catches_assume_unchanged_expired_stash_notes_and_late_write() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-
-        let ws = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("hardened".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
+        let ctx = TestCtx::new();
+        let ws = ctx.new_ws("hardened");
         let mnt = ws.workspace.mount_point.clone();
 
         // 1. `assume-unchanged` modified tracked file MUST block ordinary burn!
         run_git(&mnt, &["update-index", "--assume-unchanged", "app.ts"]);
         fs::write(mnt.join("app.ts"), "export const v = 999;\n").unwrap();
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("hardened".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: None,
-                expected_instance_id: None,
-            }),
+            ctx.burn("hardened"),
             Err(BayouError::DirtyWorkspace { .. })
         ));
-        // Restore file & clear assume-unchanged.
         fs::write(mnt.join("app.ts"), "export const v = 1;\n").unwrap();
         run_git(&mnt, &["update-index", "--no-assume-unchanged", "app.ts"]);
 
@@ -4027,64 +3566,42 @@ mod tests {
         run_git(&mnt, &["stash", "push", "-q", "-m", "expiring"]);
         run_git(&mnt, &["reflog", "expire", "--expire=now", "--all"]);
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("hardened".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: None,
-                expected_instance_id: None,
-            }),
+            ctx.burn("hardened"),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("hardened".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: Some("saved-after-stash".into()),
-                expected_instance_id: None,
-            }),
+            ctx.burn_save("hardened", "saved-after-stash", false),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         run_git(&mnt, &["update-ref", "-d", "refs/stash"]);
 
-        // 3. Git notes (`refs/notes/commits`) MUST block burn AND burn --save!
+        // 3. Git notes (`refs/notes/commits`) MUST block burn --save!
         run_git(&mnt, &["notes", "add", "-m", "important review note"]);
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("hardened".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: Some("saved-after-note".into()),
-                expected_instance_id: None,
-            }),
+            ctx.burn_save("hardened", "saved-after-note", false),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         run_git(&mnt, &["update-ref", "-d", "refs/notes/commits"]);
 
-        // 4. Late write arriving AFTER mounted check but BEFORE eject completes MUST be caught by
-        // frozen read-only verification and leave the workspace re-mounted with the edit intact!
-        *engine.backend.pre_detach_write.lock().unwrap() = Some((
+        // 4. Late write arriving AFTER mounted check but BEFORE eject completes MUST be caught!
+        *ctx.engine.backend.pre_detach_write.lock().unwrap() = Some((
             mnt.clone(),
             PathBuf::from("late-edit.txt"),
             b"do-not-lose-me\n".to_vec(),
         ));
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("hardened".into()),
-                repo: None,
-                cwd: host.clone(),
-                force: false,
-                save_branch: None,
-                expected_instance_id: None,
-            }),
+            ctx.burn("hardened"),
             Err(BayouError::DirtyWorkspace { .. })
         ));
-        assert!(engine.backend.pre_detach_write.lock().unwrap().is_none());
-        assert!(engine.backend.is_mounted(&mnt));
+        assert!(
+            ctx.engine
+                .backend
+                .pre_detach_write
+                .lock()
+                .unwrap()
+                .is_none()
+        );
+        assert!(ctx.engine.backend.is_mounted(&mnt));
         assert_eq!(
             fs::read_to_string(mnt.join("late-edit.txt")).unwrap(),
             "do-not-lose-me\n"
@@ -4094,94 +3611,43 @@ mod tests {
 
         // 5. Explicit `-r <other-repo>` with omitted target inside workspace MUST fail!
         assert!(
-            engine
+            ctx.engine
                 .burn_workspace(BurnOptions {
-                    target: None,
                     repo: Some("nowhere".into()),
                     cwd: mnt.clone(),
                     force: true,
-                    save_branch: None,
-                    expected_instance_id: None,
+                    ..Default::default()
                 })
                 .is_err()
         );
-        assert!(engine.backend.is_mounted(&mnt));
+        assert!(ctx.engine.backend.is_mounted(&mnt));
 
         // 6. When `mount_status` fails, `gc --prune-unmounted` MUST preserve workspace + shadow!
-        *engine.backend.fail_mount_status.lock().unwrap() = true;
-        let gc = engine.gc(false, true).unwrap();
+        *ctx.engine.backend.fail_mount_status.lock().unwrap() = true;
+        let gc = ctx.engine.gc(false, true).unwrap();
         assert!(
             gc.unmounted_workspaces_preserved
                 .contains(&"monorepo/hardened".to_string())
         );
         assert!(ws.workspace.shadow_path.exists());
-        *engine.backend.fail_mount_status.lock().unwrap() = false;
+        *ctx.engine.backend.fail_mount_status.lock().unwrap() = false;
 
-        // Clean burn succeeds once everything is clean.
-        engine
-            .burn_workspace(BurnOptions {
-                target: Some("hardened".into()),
-                repo: None,
-                cwd: host,
-                force: false,
-                save_branch: None,
-                expected_instance_id: None,
-            })
-            .unwrap();
+        ctx.burn("hardened").unwrap();
     }
 
     #[test]
     fn fork_rolls_back_on_branch_conflict_and_isolates_replacement_shadow_namespace() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
+        let ctx = TestCtx::new();
+        let parent = ctx.new_ws("topic/one");
 
-        let parent = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("topic/one".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-
-        // Forking `topic/one` as `topic` hits a Git ref D/F conflict (`refs/heads/topic/one` vs
-        // `refs/heads/topic`). Fork MUST fail cleanly without creating a misbranched child!
-        assert!(
-            engine
-                .fork_workspace(ForkOptions {
-                    source: Some("topic/one".into()),
-                    repo: None,
-                    cwd: host.clone(),
-                    new_name: Some("topic".into()),
-                })
-                .is_err()
-        );
-        let workspaces = engine.list_workspaces(None, true).unwrap();
+        // Forking `topic/one` as `topic` hits a Git ref D/F conflict; fork MUST fail cleanly.
+        assert!(ctx.fork("topic/one", "topic").is_err());
+        let workspaces = ctx.engine.list_workspaces(None, true).unwrap();
         assert_eq!(workspaces.len(), 1);
         assert_eq!(workspaces[0].key, "monorepo/topic-one");
 
-        // Valid fork succeeds and places parent's replacement writable shadow inside checkpoints/,
-        // NEVER in user-named shadows/!
-        let child = engine
-            .fork_workspace(ForkOptions {
-                source: Some("topic/one".into()),
-                repo: None,
-                cwd: host.clone(),
-                new_name: Some("topic/two".into()),
-            })
-            .unwrap();
+        // Valid fork places parent's replacement writable shadow inside checkpoints/, not shadows/.
+        let child = ctx.fork("topic/one", "topic/two").unwrap();
         assert_eq!(
             git_output(
                 &child.workspace.mount_point,
@@ -4189,148 +3655,65 @@ mod tests {
             ),
             "topic/two"
         );
-        let state = engine.store().load_readonly().unwrap();
+        let state = ctx.engine.store().load_readonly().unwrap();
         let updated_parent = state.workspaces.get("monorepo/topic-one").unwrap();
         assert!(
             updated_parent
                 .shadow_path
-                .starts_with(engine.paths.repo_checkpoints_dir("monorepo")),
-            "expected replacement shadow in checkpoints dir, got {:?}",
-            updated_parent.shadow_path
+                .starts_with(ctx.engine.paths.repo_checkpoints_dir("monorepo"))
         );
         assert_ne!(updated_parent.shadow_path, parent.workspace.shadow_path);
     }
 
     #[test]
     fn multiple_pushurls_publish_to_all_configured_push_destinations() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let push1 = tmp.path().join("push1.git");
-        let push2 = tmp.path().join("push2.git");
-        for p in [&push1, &push2] {
+        let ctx = TestCtx::uninit();
+        let push1 = ctx.tmp.path().join("push1.git");
+        let push2 = ctx.tmp.path().join("push2.git");
+        for (p, rel) in [(&push1, "../push1.git"), (&push2, "../push2.git")] {
             fs::create_dir_all(p).unwrap();
             run_git(p, &["init", "--bare", "-b", "main"]);
+            run_git(
+                &ctx.host,
+                &["remote", "set-url", "--push", "--add", "origin", rel],
+            );
         }
-        run_git(
-            &host,
-            &[
-                "remote",
-                "set-url",
-                "--push",
-                "--add",
-                "origin",
-                "../push1.git",
-            ],
-        );
-        run_git(
-            &host,
-            &[
-                "remote",
-                "set-url",
-                "--push",
-                "--add",
-                "origin",
-                "../push2.git",
-            ],
-        );
+        ctx.init(&ctx.host, None).unwrap();
 
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-
-        let ws = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("feat/multi-push".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
-        let mnt = ws.workspace.mount_point.clone();
-        fs::write(mnt.join("app.ts"), "export const v = 55;\n").unwrap();
-        run_git(&mnt, &["add", "app.ts"]);
-        run_git(&mnt, &["commit", "-q", "-m", "multi push"]);
-        let expected_sha = git_output(&mnt, &["rev-parse", "HEAD"]);
-
-        engine
-            .push_workspace(PushOptions {
-                target: Some("feat/multi-push".into()),
-                repo: None,
-                cwd: host,
-                branch: None,
-                force_with_lease: false,
-            })
-            .unwrap();
-        assert_eq!(
-            git_output(&push1, &["rev-parse", "refs/heads/feat/multi-push"]),
-            expected_sha
+        let ws = ctx.new_ws("feat/multi-push");
+        let expected_sha = commit_file(
+            &ws.workspace.mount_point,
+            "app.ts",
+            "export const v = 55;\n",
+            "multi push",
         );
-        assert_eq!(
-            git_output(&push2, &["rev-parse", "refs/heads/feat/multi-push"]),
-            expected_sha
-        );
+        ctx.push("feat/multi-push").unwrap();
+        for p in [&push1, &push2] {
+            assert_eq!(
+                git_output(p, &["rev-parse", "refs/heads/feat/multi-push"]),
+                expected_sha
+            );
+        }
     }
 
     #[test]
     fn burn_protects_annotated_tags_submodules_colon_files_and_run_instance_identity() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        // Add a tracked filename starting with `:` so assume-unchanged verification proves
-        // pathspec magic cannot skip it.
-        fs::write(host.join(":colon.txt"), "orig\n").unwrap();
-        run_git(&host, &["add", "--", "./:colon.txt"]);
-        run_git(&host, &["commit", "-q", "-m", "add colon file"]);
-        run_git(&host, &["push", "-q", "origin", "main"]);
+        let ctx = TestCtx::uninit();
+        commit_file(&ctx.host, "./:colon.txt", "orig\n", "add colon file");
+        run_git(&ctx.host, &["push", "-q", "origin", "main"]);
+        ctx.init(&ctx.host, None).unwrap();
 
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
-        engine
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-
-        let ws = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("round4".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
+        let ws = ctx.new_ws("round4");
         let mnt = ws.workspace.mount_point.clone();
 
         // 1. Annotated tag on base_commit MUST block ordinary burn AND burn --save!
         run_git(&mnt, &["tag", "-a", "v1.0-local", "-m", "release notes"]);
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("round4".into()),
-                cwd: host.clone(),
-                ..Default::default()
-            }),
+            ctx.burn("round4"),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("round4".into()),
-                cwd: host.clone(),
-                save_branch: Some("saved-tag".into()),
-                ..Default::default()
-            }),
+            ctx.burn_save("round4", "saved-tag", false),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         run_git(&mnt, &["tag", "-d", "v1.0-local"]);
@@ -4342,11 +3725,7 @@ mod tests {
         );
         fs::write(mnt.join(":colon.txt"), "edited\n").unwrap();
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("round4".into()),
-                cwd: host.clone(),
-                ..Default::default()
-            }),
+            ctx.burn("round4"),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         fs::write(mnt.join(":colon.txt"), "orig\n").unwrap();
@@ -4355,15 +3734,10 @@ mod tests {
             &["update-index", "--no-assume-unchanged", "--", ":colon.txt"],
         );
 
-        // 3. Initialized submodule under `.git/modules`, in-progress rebase autostash, and linked
-        // worktrees under `.git/worktrees` MUST all block burn AND burn --save!
+        // 3. Initialized submodule, in-progress rebase autostash, linked worktrees, and embedded repo!
         fs::create_dir_all(mnt.join(".git/modules/sub")).unwrap();
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("round4".into()),
-                cwd: host.clone(),
-                ..Default::default()
-            }),
+            ctx.burn("round4"),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         fs::remove_dir_all(mnt.join(".git/modules")).unwrap();
@@ -4371,35 +3745,22 @@ mod tests {
         fs::create_dir_all(mnt.join(".git/rebase-merge")).unwrap();
         fs::write(mnt.join(".git/rebase-merge/autostash"), "deadbeef\n").unwrap();
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("round4".into()),
-                cwd: host.clone(),
-                ..Default::default()
-            }),
+            ctx.burn("round4"),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("round4".into()),
-                cwd: host.clone(),
-                save_branch: Some("saved-rebase".into()),
-                ..Default::default()
-            }),
+            ctx.burn_save("round4", "saved-rebase", false),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         fs::remove_dir_all(mnt.join(".git/rebase-merge")).unwrap();
 
-        let ext_wt = tmp.path().join("linked-wt");
+        let ext_wt = ctx.tmp.path().join("linked-wt");
         run_git(
             &mnt,
             &["worktree", "add", "--detach", ext_wt.to_str().unwrap()],
         );
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("round4".into()),
-                cwd: host.clone(),
-                ..Default::default()
-            }),
+            ctx.burn("round4"),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         run_git(
@@ -4407,55 +3768,34 @@ mod tests {
             &["worktree", "remove", "--force", ext_wt.to_str().unwrap()],
         );
 
-        // Embedded nested Git repository (mode 160000 gitlink with inner `.git`, no `.gitmodules`)
-        // MUST block both ordinary burn and `burn --save`!
         let vendor = mnt.join("vendor");
-        fs::create_dir_all(&vendor).unwrap();
-        run_git(&vendor, &["init", "-b", "main"]);
-        run_git(&vendor, &["config", "user.name", "Test"]);
-        run_git(&vendor, &["config", "user.email", "test@bayou.local"]);
-        fs::write(vendor.join("mod.rs"), "pub fn inner() {}\n").unwrap();
-        run_git(&vendor, &["add", "."]);
-        run_git(&vendor, &["commit", "-q", "-m", "inner commit"]);
+        init_simple_repo(&vendor, &[]);
+        commit_file(&vendor, "mod.rs", "pub fn inner() {}\n", "inner commit");
         run_git(&mnt, &["add", "vendor"]);
         run_git(&mnt, &["commit", "-q", "-m", "add embedded repo"]);
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
-                target: Some("round4".into()),
-                cwd: host.clone(),
-                save_branch: Some("saved-nested".into()),
-                ..Default::default()
-            }),
+            ctx.burn_save("round4", "saved-nested", false),
             Err(BayouError::DirtyWorkspace { .. })
         ));
         run_git(&mnt, &["reset", "--hard", "HEAD~1"]);
         fs::remove_dir_all(&vendor).unwrap();
 
-        // 4. Stale `expected_instance_id` (simulating delayed `bayou run --force` cleanup after a
-        // workspace was burned and recreated with the same name) MUST NOT burn the replacement!
+        // 4. Stale `expected_instance_id` MUST NOT burn a same-named replacement workspace!
         let old_instance_id = ws.workspace.instance_id.clone();
-        engine
+        ctx.engine
             .burn_workspace(BurnOptions {
                 target: Some("round4".into()),
-                cwd: host.clone(),
+                cwd: ctx.host.clone(),
                 expected_instance_id: Some(old_instance_id.clone()),
                 ..Default::default()
             })
             .unwrap();
-        let replacement = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("round4".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
+        let replacement = ctx.new_ws("round4");
         assert_ne!(replacement.workspace.instance_id, old_instance_id);
         assert!(matches!(
-            engine.burn_workspace(BurnOptions {
+            ctx.engine.burn_workspace(BurnOptions {
                 target: Some("round4".into()),
-                cwd: host.clone(),
+                cwd: ctx.host.clone(),
                 force: true,
                 expected_instance_id: Some(old_instance_id),
                 ..Default::default()
@@ -4463,30 +3803,22 @@ mod tests {
             Err(BayouError::WorkspaceNotFound(_))
         ));
         assert!(
-            engine
+            ctx.engine
                 .backend
                 .is_mounted(&replacement.workspace.mount_point)
         );
 
-        // Clean up replacement, then mount a foreign volume under `mounts/monorepo/foreign` with
-        // ZERO registered workspaces -> `repos remove` MUST refuse and preserve foreign files!
-        engine
-            .burn_workspace(BurnOptions {
-                target: Some("round4".into()),
-                cwd: host,
-                force: true,
-                ..Default::default()
-            })
-            .unwrap();
-        let foreign_mnt = engine.paths.repo_mounts_dir("monorepo").join("foreign");
-        engine.backend.mount_foreign(
+        // Foreign volume under `mounts/monorepo/foreign` -> `repos remove` MUST refuse!
+        ctx.burn_force("round4").unwrap();
+        let foreign_mnt = ctx.engine.paths.repo_mounts_dir("monorepo").join("foreign");
+        ctx.engine.backend.mount_foreign(
             &foreign_mnt,
-            tmp.path().join("stranger.asif"),
-            tmp.path().join("stranger.shadow"),
+            ctx.tmp.path().join("stranger.asif"),
+            ctx.tmp.path().join("stranger.shadow"),
         );
         fs::write(foreign_mnt.join("precious.txt"), "keep-me\n").unwrap();
         assert!(matches!(
-            engine.remove_repo("monorepo", false),
+            ctx.engine.remove_repo("monorepo", false),
             Err(BayouError::Backend(_))
         ));
         assert_eq!(
@@ -4497,48 +3829,24 @@ mod tests {
 
     #[test]
     fn burn_save_preserves_local_lfs_objects_and_aliased_host_repos_require_explicit_repo() {
-        let tmp = TempDir::new().unwrap();
-        let (host, _) = setup_host_with_remote(tmp.path());
-        let paths = BayouPaths::with_root(tmp.path().join("bayou"), tmp.path().join("config.toml"));
-        let engine = BayouEngine::new(paths, MockBackend::default());
+        use std::os::unix::fs::PermissionsExt;
 
-        // Register TWO bayou repos (`alpha` and `beta`) backed by the same host directory.
+        let ctx = TestCtx::uninit();
         for name in ["alpha", "beta"] {
-            engine
-                .init_repo(InitOptions {
-                    repo_path: host.clone(),
-                    name: Some(name.into()),
-                    size: None,
-                    warm_cmd: None,
-                    remote: None,
-                })
-                .unwrap();
+            ctx.init(&ctx.host, Some(name)).unwrap();
         }
-
-        // From `host`, repo inference MUST reject ambiguity rather than silently picking `beta`.
-        let state = engine.store().load_readonly().unwrap();
+        let state = ctx.engine.store().load_readonly().unwrap();
         assert!(matches!(
-            resolve_repo_name(&state, None, &host),
+            resolve_repo_name(&state, None, &ctx.host),
             Err(BayouError::InvalidInput(_))
         ));
 
-        let ws_alpha = engine
-            .create_workspace(CreateWorkspaceOptions {
-                repo: Some("alpha".into()),
-                cwd: host.clone(),
-                name: Some("worker".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
+        let ws_alpha = ctx.new_ws_in(Some("alpha"), &ctx.host, "worker");
         let mnt = ws_alpha.workspace.mount_point.clone();
-
-        // From inside `alpha/worker`, repo inference unambiguously selects `alpha`.
-        let state = engine.store().load_readonly().unwrap();
+        let state = ctx.engine.store().load_readonly().unwrap();
         assert_eq!(resolve_repo_name(&state, None, &mnt).unwrap(), "alpha");
 
-        // Simulate an ABSOLUTE `lfs.storage` pointing inside the workspace's original mount path
-        // (which moves to `.inspect-*` during frozen burn-save verification) AND verify rebase works!
+        // Absolute `lfs.storage` inside workspace mount MUST rebase cleanly during frozen burn-save!
         let abs_ws_lfs = mnt.join(".git/custom-abs-lfs");
         run_git(
             &mnt,
@@ -4548,57 +3856,36 @@ mod tests {
         let ws_lfs_obj = abs_ws_lfs.join("objects").join(lfs_rel);
         fs::create_dir_all(ws_lfs_obj.parent().unwrap()).unwrap();
         fs::write(&ws_lfs_obj, b"binary-lfs-payload").unwrap();
-        fs::write(mnt.join("app.ts"), "export const v = 88;\n").unwrap();
-        run_git(&mnt, &["add", "app.ts"]);
-        run_git(&mnt, &["commit", "-q", "-m", "lfs asset commit"]);
+        commit_file(&mnt, "app.ts", "export const v = 88;\n", "lfs asset commit");
 
-        // An unreadable non-ignored directory inside the workspace MUST block ordinary burn!
-        use std::os::unix::fs::PermissionsExt;
+        // Unreadable non-ignored directory MUST block ordinary burn!
         let locked_dir = mnt.join("secret-drafts");
         fs::create_dir_all(&locked_dir).unwrap();
         fs::write(locked_dir.join("draft.txt"), "private\n").unwrap();
         fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
-        let burn_unreadable = engine.burn_workspace(BurnOptions {
-            target: Some("alpha/worker".into()),
-            cwd: host.clone(),
-            ..Default::default()
-        });
+        let burn_unreadable = ctx.burn("alpha/worker");
         let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700));
         let _ = fs::remove_dir_all(&locked_dir);
-        assert!(
-            burn_unreadable.is_err(),
-            "ordinary burn must refuse when git status cannot read a directory"
-        );
+        assert!(burn_unreadable.is_err());
 
-        engine
-            .burn_workspace(BurnOptions {
-                target: Some("alpha/worker".into()),
-                cwd: host.clone(),
-                save_branch: Some("saved-lfs".into()),
-                ..Default::default()
-            })
-            .unwrap();
-
-        let host_lfs_obj = host.join(".git/lfs/objects").join(lfs_rel);
+        ctx.burn_save("alpha/worker", "saved-lfs", false).unwrap();
         assert_eq!(
-            fs::read(&host_lfs_obj).unwrap(),
-            b"binary-lfs-payload",
-            "burn --save must copy custom lfs.storage objects into host .git/lfs/objects"
+            fs::read(ctx.host.join(".git/lfs/objects").join(lfs_rel)).unwrap(),
+            b"binary-lfs-payload"
         );
 
-        // A foreign volume mounted ABOVE `checkpoints/alpha` (at `BAYOU_HOME/checkpoints`) must
-        // NEVER have files inside `checkpoints/alpha` swept as orphans by GC!
-        let ckpt_parent = engine.paths.checkpoints_root();
-        let ckpt_dir = engine.paths.repo_checkpoints_dir("alpha");
-        engine.backend.mount_foreign(
+        // Foreign volume mounted ABOVE `checkpoints/alpha` MUST never be swept by GC!
+        let ckpt_parent = ctx.engine.paths.checkpoints_root();
+        let ckpt_dir = ctx.engine.paths.repo_checkpoints_dir("alpha");
+        ctx.engine.backend.mount_foreign(
             &ckpt_parent,
-            tmp.path().join("foreign-ckpt-root.asif"),
-            tmp.path().join("foreign-ckpt-root.shadow"),
+            ctx.tmp.path().join("foreign-ckpt-root.asif"),
+            ctx.tmp.path().join("foreign-ckpt-root.shadow"),
         );
         fs::create_dir_all(&ckpt_dir).unwrap();
         let foreign_file = ckpt_dir.join("unrelated.txt");
         fs::write(&foreign_file, "keep-foreign\n").unwrap();
-        let gc = engine.gc(false, false).unwrap();
+        let gc = ctx.engine.gc(false, false).unwrap();
         assert!(!gc.orphan_files_removed.contains(&foreign_file));
         assert_eq!(fs::read_to_string(&foreign_file).unwrap(), "keep-foreign\n");
     }
@@ -4615,53 +3902,38 @@ mod tests {
         symlink(&real_home, &alias_home).unwrap();
 
         let cfg = tmp.path().join("config.toml");
-        let engine_alias = BayouEngine::new(
-            BayouPaths::with_root(alias_home, cfg.clone()),
-            MockBackend::default(),
-        );
-        engine_alias
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-        let ws1 = engine_alias
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host.clone(),
-                name: Some("task".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
+        let ctx = TestCtx {
+            tmp,
+            host,
+            remote: PathBuf::new(),
+            engine: BayouEngine::new(
+                BayouPaths::with_root(alias_home, cfg.clone()),
+                MockBackend::default(),
+            ),
+        };
+        ctx.init(&ctx.host, None).unwrap();
+        let ws1 = ctx.new_ws("task");
         let first_instance_id = ws1.workspace.instance_id.clone();
 
-        // 1. Running GC through the canonical `real_home` path alias MUST find ZERO orphans!
+        // 1. Running GC through canonical `real_home` alias MUST find ZERO orphans!
         let engine_real = BayouEngine::new(
-            BayouPaths::with_root(real_home.clone(), cfg),
+            BayouPaths::with_root(real_home, cfg),
             MockBackend::default(),
         );
-        let gc_alias = engine_real.gc(true, false).unwrap();
         assert!(
-            gc_alias.orphan_files_removed.is_empty(),
-            "symlink path alias must never mark live files as orphans: {:?}",
-            gc_alias.orphan_files_removed
+            engine_real
+                .gc(true, false)
+                .unwrap()
+                .orphan_files_removed
+                .is_empty()
         );
 
-        // 2. Removing search permission (`0o600`) from shadows/<repo> makes `stat` return EACCES
-        // while `read_dir` still succeeds: GC MUST preserve the workspace record and delete nothing!
-        engine_alias.backend.simulate_reboot();
-        let shadows_dir = engine_alias.paths.repo_shadows_dir("monorepo");
+        // 2. Removing search permission (`0o600`) from shadows/<repo> MUST preserve workspace + shadow!
+        ctx.engine.backend.simulate_reboot();
+        let shadows_dir = ctx.engine.paths.repo_shadows_dir("monorepo");
         fs::set_permissions(&shadows_dir, fs::Permissions::from_mode(0o600)).unwrap();
-        let gc_no_search = engine_alias.gc(false, false).unwrap();
-        let burn_no_search = engine_alias.burn_workspace(BurnOptions {
-            target: Some("task".into()),
-            cwd: host.clone(),
-            ..Default::default()
-        });
+        let gc_no_search = ctx.engine.gc(false, false).unwrap();
+        let burn_no_search = ctx.burn("task");
         let _ = fs::set_permissions(&shadows_dir, fs::Permissions::from_mode(0o700));
         assert!(
             gc_no_search
@@ -4673,11 +3945,10 @@ mod tests {
         assert!(burn_no_search.is_err());
         assert!(ws1.workspace.shadow_path.exists());
 
-        // 2b. Moving the entire shadows/<repo> directory offline MUST also preserve the workspace
-        // record on plain `bayou gc`, so restoring it later does not orphan-delete the shadow!
-        let offline_dir = tmp.path().join("shadows-offline");
+        // 2b. Moving shadows/<repo> offline MUST also preserve workspace record on plain `gc`!
+        let offline_dir = ctx.tmp.path().join("shadows-offline");
         fs::rename(&shadows_dir, &offline_dir).unwrap();
-        let gc_offline = engine_alias.gc(false, false).unwrap();
+        let gc_offline = ctx.engine.gc(false, false).unwrap();
         fs::rename(&offline_dir, &shadows_dir).unwrap();
         assert!(
             gc_offline
@@ -4685,31 +3956,19 @@ mod tests {
                 .contains(&"monorepo/task".to_string())
         );
         assert!(gc_offline.stale_workspaces_removed.is_empty());
-        let gc_restored = engine_alias.gc(false, false).unwrap();
-        assert!(gc_restored.orphan_files_removed.is_empty());
+        assert!(
+            ctx.engine
+                .gc(false, false)
+                .unwrap()
+                .orphan_files_removed
+                .is_empty()
+        );
         assert!(ws1.workspace.shadow_path.exists());
 
-        // 3. Removing and reinitializing the same repo MUST produce a distinct `instance_id` for a
-        // new workspace with the exact same name!
-        engine_alias.remove_repo("monorepo", true).unwrap();
-        engine_alias
-            .init_repo(InitOptions {
-                repo_path: host.clone(),
-                name: None,
-                size: None,
-                warm_cmd: None,
-                remote: None,
-            })
-            .unwrap();
-        let ws2 = engine_alias
-            .create_workspace(CreateWorkspaceOptions {
-                repo: None,
-                cwd: host,
-                name: Some("task".into()),
-                git_ref: None,
-                owner_pid: None,
-            })
-            .unwrap();
+        // 3. Removing and reinitializing same repo MUST produce a distinct `instance_id`!
+        ctx.engine.remove_repo("monorepo", true).unwrap();
+        ctx.init(&ctx.host, None).unwrap();
+        let ws2 = ctx.new_ws("task");
         assert_ne!(ws2.workspace.instance_id, first_instance_id);
     }
 }
