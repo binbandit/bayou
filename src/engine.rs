@@ -1608,6 +1608,17 @@ impl<B: StorageBackend> BayouEngine<B> {
         cmd.args(&opts.command[1..])
             .current_dir(&mount_point)
             .envs(&created.env.vars)
+            .env(
+                "BAYOU_EXPORTED_VARS",
+                created
+                    .env
+                    .vars
+                    .keys()
+                    .map(String::as_str)
+                    .chain(std::iter::once("BAYOU_EXPORTED_VARS"))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            )
             .stdin(Stdio::inherit())
             .stderr(Stdio::inherit());
         if opts.redirect_child_stdout_to_stderr {
@@ -1660,6 +1671,18 @@ impl<B: StorageBackend> BayouEngine<B> {
                 burned: true,
                 kept_reason: None,
             }),
+            Err(BayouError::WorkspaceNotFound(_))
+                if !self.store().load_readonly()?.workspaces.contains_key(&key) =>
+            {
+                // The command may have explicitly burned its own workspace before exiting.
+                Ok(RunResult {
+                    workspace_key: key,
+                    mount_point,
+                    exit_code,
+                    burned: true,
+                    kept_reason: None,
+                })
+            }
             Err(BayouError::WorkspaceNotFound(_)) => Ok(RunResult {
                 workspace_key: key,
                 mount_point,
@@ -3400,7 +3423,8 @@ mod tests {
         let gc = ctx.engine.gc(false, true).unwrap();
         assert!(
             gc.unmounted_workspaces_preserved
-                .contains(&"monorepo/swap-test".to_string())
+                .iter()
+                .any(|key| key == "monorepo/swap-test")
         );
         assert!(ws2.workspace.shadow_path.exists());
     }
@@ -3563,7 +3587,8 @@ mod tests {
         let gc = ctx.engine.gc(false, true).unwrap();
         assert!(
             gc.unmounted_workspaces_preserved
-                .contains(&"monorepo/hardened".to_string())
+                .iter()
+                .any(|key| key == "monorepo/hardened")
         );
         assert!(ws.workspace.shadow_path.exists());
         *ctx.engine.backend.fail_mount_status.lock().unwrap() = false;
@@ -3874,7 +3899,8 @@ mod tests {
         assert!(
             gc_no_search
                 .unmounted_workspaces_preserved
-                .contains(&"monorepo/task".to_string())
+                .iter()
+                .any(|key| key == "monorepo/task")
         );
         assert!(gc_no_search.stale_workspaces_removed.is_empty());
         assert!(gc_no_search.orphan_files_removed.is_empty());
@@ -3889,7 +3915,8 @@ mod tests {
         assert!(
             gc_offline
                 .unmounted_workspaces_preserved
-                .contains(&"monorepo/task".to_string())
+                .iter()
+                .any(|key| key == "monorepo/task")
         );
         assert!(gc_offline.stale_workspaces_removed.is_empty());
         assert!(

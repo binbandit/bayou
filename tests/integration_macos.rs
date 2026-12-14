@@ -4,13 +4,18 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+// DiskImages operations can intermittently fail while other tests create/attach images.
+static DISK_IMAGES: Mutex<()> = Mutex::new(());
 
 use serde_json::Value;
 use tempfile::TempDir;
 
 struct E2eHarness {
     _tmp: TempDir,
+    _disk_images: MutexGuard<'static, ()>,
     bayou_home: PathBuf,
     bayou_config: PathBuf,
     host_repo: PathBuf,
@@ -19,6 +24,7 @@ struct E2eHarness {
 
 impl E2eHarness {
     fn new() -> Self {
+        let disk_images = DISK_IMAGES.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = TempDir::new().expect("tempdir");
         let bayou_home = tmp.path().join("bayou-home");
         let bayou_config = tmp.path().join("config.toml");
@@ -72,6 +78,7 @@ APP_DB = "bayou_slot_{{slot}}"
 
         Self {
             _tmp: tmp,
+            _disk_images: disk_images,
             bayou_home,
             bayou_config,
             host_repo,
@@ -699,4 +706,88 @@ fn real_macos_asif_volume_modtime_backdated_edit_kite_refs_and_dirty_base() {
     h.bayou_err_json(&h.host_repo, &["burn", "dirty-base"], 3);
     assert!(ws_dirty_base.exists());
     h.bayou_ok(&h.host_repo, &["burn", "dirty-base", "--force"]);
+}
+
+#[test]
+fn real_macos_burn_from_spawned_shell() {
+    let h = E2eHarness::new();
+    h.bayou_ok(&h.host_repo, &["init"]);
+    let startup = h._tmp.path().join("zsh-startup");
+    fs::create_dir(&startup).unwrap();
+    fs::write(startup.join(".zshenv"), "export USER_ENV_LOADED=yes\n").unwrap();
+    fs::write(startup.join(".zshrc"), "export USER_RC_LOADED=yes\n").unwrap();
+    let bin_dir = Path::new(env!("CARGO_BIN_EXE_bayou")).parent().unwrap();
+    let mut child = h
+        .bayou_cmd(&h.host_repo, &["run", "shell-burn", "--", "/bin/zsh", "-i"])
+        .env("ZDOTDIR", &startup)
+        .env("EXPECTED_ZDOTDIR", &startup)
+        .env(
+            "PATH",
+            format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap()),
+        )
+        .env("EXPECTED_HOST", fs::canonicalize(&h.host_repo).unwrap())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            br#"
+test "$USER_ENV_LOADED" = yes || exit 25
+test "$USER_RC_LOADED" = yes || exit 10
+test "$ZDOTDIR" = "$EXPECTED_ZDOTDIR" || exit 26
+workspace="$PWD"
+test "$BAYOU_SLOT" = 0 || exit 11
+cd packages/billing || exit 16
+previous="$PWD"
+echo unsaved > note.txt
+bayou burn
+rc=$?
+test "$rc" = 3 || exit 17
+test "$PWD" = "$previous" || exit 18
+test "$(cat note.txt)" = unsaved || exit 19
+test "$BAYOU_SLOT" = 0 || exit 20
+rm note.txt
+sleep 60 &
+sleeper=$!
+bayou burn
+rc=$?
+kill "$sleeper"
+wait "$sleeper" 2>/dev/null
+test "$rc" = 6 || exit 21
+test "$PWD" = "$previous" || exit 22
+bayou burn || exit 12
+test "$PWD" = "$EXPECTED_HOST" || exit 13
+test ! -e "$workspace" || exit 14
+test -z "${BAYOU_SLOT:-}" || exit 15
+test -z "${APP_PORT:-}" || exit 23
+test -z "${BAYOU_EXPORTED_VARS:-}" || exit 24
+exit 0
+"#,
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "spawned-shell burn failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!h.bayou_home.join("mnt/monorepo/shell-burn").exists());
+    assert!(
+        !h.bayou_home
+            .join("shadows/monorepo/shell-burn.shadow")
+            .exists()
+    );
+    assert!(
+        h.bayou_json(&h.host_repo, &["ls", "--fast"])
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("Kept"));
 }

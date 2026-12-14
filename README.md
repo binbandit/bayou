@@ -40,12 +40,17 @@ bayou burn                     # Verifies clean & pushed, ejects shadow, unlinks
 # 4. Run an AI agent ephemerally (auto-burns if clean, keeps workspace if unsaved work remains)
 bayou run -- claude
 
+# Or work interactively, then burn from inside the shell
+bayou run -- zsh
+
 # 5. Checkpoint & fork an active workspace into parallel attempts
 bayou fork feat/billing-fix --name feat/billing-alt
 
 # 6. Keep bases fresh across all repos without disturbing active workspaces
 bayou sync --all
 ```
+
+`bayou run -- zsh` (also `bash` or `fish`) loads the shell helper automatically when started from a terminal, or with an explicit `-i` / `--interactive`. Running `bayou burn` returns the shell to the host repo and clears its slot environment. Commands with other shell arguments run as supplied; load `bayou shell-init` yourself for in-place burn in those shells.
 
 ## Safety & Burn Guarantees
 

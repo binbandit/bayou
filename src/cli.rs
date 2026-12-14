@@ -12,7 +12,7 @@ use crate::engine::{
     InitOptions, PushOptions, RunOptions, SyncOptions, resolve_repo_name, resolve_workspace_key,
 };
 use crate::error::BayouError;
-use crate::paths::BayouPaths;
+use crate::paths::{BayouPaths, PrivateTempDir};
 use crate::ui::{self, Align, Palette, Table, plural};
 
 fn cli_styles() -> clap::builder::styling::Styles {
@@ -542,7 +542,8 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         )
         .into()),
 
-        Commands::Run { spawn, force, cmd } => {
+        Commands::Run { spawn, force, mut cmd } => {
+            let _shell_startup = prepare_run_shell(&mut cmd)?;
             let res = engine.run_in_workspace(RunOptions {
                 repo: spawn.repo,
                 cwd,
@@ -1325,6 +1326,95 @@ fn fish_quote(s: &str) -> String {
     format!("'{escaped}'")
 }
 
+/// Bare interactive shells need the same CWD handoff as `bayou go`. A child binary cannot
+/// release its parent shell's working directory before unmounting the workspace.
+fn prepare_run_shell(command: &mut Vec<String>) -> anyhow::Result<Option<PrivateTempDir>> {
+    let interactive = match command.as_slice() {
+        [_] => io::stdin().is_terminal(),
+        [_, flag] => flag == "-i" || flag == "--interactive",
+        _ => false,
+    };
+    if !interactive {
+        return Ok(None);
+    }
+    let shell = match Path::new(&command[0]).file_name().and_then(|s| s.to_str()) {
+        Some("zsh") => ShellKind::Zsh,
+        Some("bash") => ShellKind::Bash,
+        Some("fish") => ShellKind::Fish,
+        _ => return Ok(None),
+    };
+    let binary = command[0].clone();
+    let script = shell_init_script(shell);
+    if matches!(shell, ShellKind::Fish) {
+        *command = vec![
+            binary,
+            "--interactive".into(),
+            "--init-command".into(),
+            script.into(),
+        ];
+        return Ok(None);
+    }
+
+    let startup = PrivateTempDir::new(&std::env::temp_dir(), "shell")?;
+    match shell {
+        ShellKind::Bash => {
+            let rc = startup.path().join("bashrc");
+            std::fs::write(
+                &rc,
+                format!("[ ! -r \"$HOME/.bashrc\" ] || . \"$HOME/.bashrc\"\n{script}"),
+            )?;
+            *command = vec![
+                binary,
+                "--rcfile".into(),
+                rc.to_string_lossy().into_owned(),
+                "-i".into(),
+            ];
+        }
+        ShellKind::Zsh => {
+            // Forward user startup files and restore ZDOTDIR before their .zshrc runs. Keep
+            // this private startup directory alive until the interactive shell has exited.
+            let user_dir = std::env::var_os("ZDOTDIR");
+            let restore = match &user_dir {
+                Some(dir) => format!("export ZDOTDIR={}\n", shell_quote(&dir.to_string_lossy())),
+                None => "unset ZDOTDIR\n".into(),
+            };
+            let zdotdir = shell_quote(&startup.path().to_string_lossy());
+            std::fs::write(
+                startup.path().join(".zshenv"),
+                format!(
+                    r#"{restore}
+[[ ! -r "${{ZDOTDIR-$HOME}}/.zshenv" ]] || source "${{ZDOTDIR-$HOME}}/.zshenv"
+_bayou_user_zdotdir="${{ZDOTDIR-$HOME}}"
+_bayou_zdotdir_set="${{ZDOTDIR+x}}"
+export ZDOTDIR={zdotdir}
+"#
+                ),
+            )?;
+            std::fs::write(
+                startup.path().join(".zshrc"),
+                format!(
+                    r#"if [[ -n "$_bayou_zdotdir_set" ]]; then
+  export ZDOTDIR="$_bayou_user_zdotdir"
+else
+  unset ZDOTDIR
+fi
+[[ ! -r "$_bayou_user_zdotdir/.zshrc" ]] || source "$_bayou_user_zdotdir/.zshrc"
+unset _bayou_user_zdotdir _bayou_zdotdir_set
+{script}"#
+                ),
+            )?;
+            *command = vec![
+                "/usr/bin/env".into(),
+                format!("ZDOTDIR={}", startup.path().display()),
+                binary,
+                "-i".into(),
+            ];
+        }
+        ShellKind::Fish => unreachable!(),
+    }
+    Ok(Some(startup))
+}
+
 fn shell_init_script(shell: ShellKind) -> &'static str {
     match shell {
         ShellKind::Zsh | ShellKind::Bash => {
@@ -1465,6 +1555,22 @@ end
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_shell_setup_leaves_scripts_and_custom_invocations_unchanged() {
+        for args in [
+            vec!["zsh", "-c", "echo hello"],
+            vec!["bash", "script.sh"],
+            vec!["fish", "--login", "-i"],
+            vec!["zsh", "-f"],
+            vec!["some-agent", "-i"],
+        ] {
+            let original: Vec<String> = args.into_iter().map(String::from).collect();
+            let mut command = original.clone();
+            assert!(prepare_run_shell(&mut command).unwrap().is_none());
+            assert_eq!(command, original);
+        }
+    }
 
     #[test]
     fn cli_parses_consistent_positional_workflows() {
