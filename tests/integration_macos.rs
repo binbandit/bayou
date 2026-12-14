@@ -135,34 +135,24 @@ APP_DB = "bayou_slot_{{slot}}"
     fn run_shell(&self, shell: &str, script: &str) -> Output {
         let startup = self._tmp.path().join("startup");
         fs::create_dir_all(&startup).unwrap();
-        let bin_dir = Path::new(env!("CARGO_BIN_EXE_bayou")).parent().unwrap();
-        let mut child = self
-            .bayou_cmd(&self.host_repo, &["run", "shell-burn", "--", shell, "-i"])
-            .env("HOME", &startup)
+        let mut cmd = self.bayou_cmd(&self.host_repo, &["run", "shell-burn", "--", shell, "-i"]);
+        cmd.env("HOME", self._tmp.path())
             .env("ZDOTDIR", &startup)
+            .env("XDG_CONFIG_HOME", &startup)
             .env("EXPECTED_ZDOTDIR", &startup)
-            .env(
-                "PATH",
-                format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap()),
-            )
-            .env("EXPECTED_HOST", fs::canonicalize(&self.host_repo).unwrap())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(script.as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+            .env("TERM", "dumb")
+            // A locally built bayou need not be installed on PATH.
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("EXPECTED_HOST", fs::canonicalize(&self.host_repo).unwrap());
+        Self::with_stdin(cmd, script)
     }
 
     fn bayou_with_stdin(&self, cwd: &Path, args: &[&str], stdin_data: &str) -> Output {
-        let mut child = self
-            .bayou_cmd(cwd, args)
+        Self::with_stdin(self.bayou_cmd(cwd, args), stdin_data)
+    }
+
+    fn with_stdin(mut cmd: Command, stdin_data: &str) -> Output {
+        let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -743,21 +733,32 @@ fn real_macos_burn_from_spawned_shell() {
     let startup = h._tmp.path().join("startup");
     fs::create_dir(&startup).unwrap();
     fs::write(startup.join(".zshenv"), "export USER_ENV_LOADED=yes\n").unwrap();
-    fs::write(startup.join(".zshrc"), "export USER_RC_LOADED=yes\n").unwrap();
-    let out = h.run_shell(
-        "/bin/zsh",
-        r#"
-test "$USER_ENV_LOADED" = yes || exit 25
+    let rc = "export USER_RC_LOADED=yes\nalias bayou=false\n";
+    fs::write(startup.join(".zshrc"), rc).unwrap();
+    fs::write(h._tmp.path().join(".bashrc"), rc).unwrap();
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(&h.bayou_config)
+        .unwrap();
+    writeln!(config, "rc = 'slot'\n_vars = 'slot'").unwrap();
+    for shell in ["/bin/zsh", "/bin/bash"] {
+        let out = h.run_shell(
+            shell,
+            r#"
+if [ -n "${ZSH_VERSION:-}" ]; then
+  test "$USER_ENV_LOADED" = yes || exit 25
+  test "$ZDOTDIR" = "$EXPECTED_ZDOTDIR" || exit 26
+fi
 test "$USER_RC_LOADED" = yes || exit 10
-test "$ZDOTDIR" = "$EXPECTED_ZDOTDIR" || exit 26
+test "$rc" = slot && test "$_vars" = slot || exit 27
 workspace="$PWD"
 test "$BAYOU_SLOT" = 0 || exit 11
 cd packages/billing || exit 16
 previous="$PWD"
 echo unsaved > note.txt
 bayou burn
-rc=$?
-test "$rc" = 3 || exit 17
+burn_status=$?
+test "$burn_status" = 3 || exit 17
 test "$PWD" = "$previous" || exit 18
 test "$(cat note.txt)" = unsaved || exit 19
 test "$BAYOU_SLOT" = 0 || exit 20
@@ -765,10 +766,10 @@ rm note.txt
 sleep 60 &
 sleeper=$!
 bayou burn
-rc=$?
+burn_status=$?
 kill "$sleeper"
 wait "$sleeper" 2>/dev/null
-test "$rc" = 6 || exit 21
+test "$burn_status" = 6 || exit 21
 test "$PWD" = "$previous" || exit 22
 bayou burn || exit 12
 test "$PWD" = "$EXPECTED_HOST" || exit 13
@@ -776,28 +777,62 @@ test ! -e "$workspace" || exit 14
 test -z "${BAYOU_SLOT:-}" || exit 15
 test -z "${APP_PORT:-}" || exit 23
 test -z "${BAYOU_EXPORTED_VARS:-}" || exit 24
+test -z "${rc+x}${_vars+x}" || exit 28
 exit 0
 "#,
+        );
+        assert!(
+            out.status.success(),
+            "{shell} burn failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!h.bayou_home.join("mnt/monorepo/shell-burn").exists());
+        assert!(
+            !h.bayou_home
+                .join("shadows/monorepo/shell-burn.shadow")
+                .exists()
+        );
+        assert!(
+            h.bayou_json(&h.host_repo, &["ls", "--fast"])
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("Kept"));
+    }
+}
+
+#[test]
+fn burn_from_spawned_fish_when_installed() {
+    let fish = Command::new("/usr/bin/which").arg("fish").output().unwrap();
+    if !fish.status.success() {
+        return;
+    }
+    let fish = String::from_utf8(fish.stdout).unwrap();
+    let h = E2eHarness::new();
+    h.bayou_ok(&h.host_repo, &["init"]);
+    let config = h._tmp.path().join("startup/fish");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(config.join("config.fish"), "set -gx USER_RC_LOADED yes\n").unwrap();
+    let out = h.run_shell(
+        fish.trim(),
+        r#"
+test "$USER_RC_LOADED" = yes; or exit 10
+test "$BAYOU_SLOT" = 0; or exit 11
+set workspace "$PWD"
+bayou burn; or exit 12
+test "$PWD" = "$EXPECTED_HOST"; or exit 13
+test ! -e "$workspace"; or exit 14
+set -q BAYOU_SLOT; and exit 15
+set -q APP_PORT; and exit 16
+set -q BAYOU_EXPORTED_VARS; and exit 17
+exit 19
+"#,
     );
-    assert!(
-        out.status.success(),
-        "spawned-shell burn failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(!h.bayou_home.join("mnt/monorepo/shell-burn").exists());
-    assert!(
-        !h.bayou_home
-            .join("shadows/monorepo/shell-burn.shadow")
-            .exists()
-    );
-    assert!(
-        h.bayou_json(&h.host_repo, &["ls", "--fast"])
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("Kept"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(19), "{stderr}");
+    assert!(!stderr.contains("Kept"), "{stderr}");
 }
 
 #[test]

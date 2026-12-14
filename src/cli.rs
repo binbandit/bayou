@@ -1095,7 +1095,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         }
 
         Commands::ShellInit { shell } => {
-            print!("{}", shell_init_script(shell));
+            print!("{}", shell_init_script(shell, "bayou"));
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1355,13 +1355,25 @@ fn prepare_run_shell(command: &mut Vec<String>) -> anyhow::Result<Option<Private
         _ => return Ok(None),
     };
     let binary = command[0].clone();
-    let script = shell_init_script(shell);
+    // The caller may have used a local build, or the user's rc may change PATH.
+    // Both planning and burning must use this same executable.
+    let exe = std::env::current_exe()?;
+    let exe = exe.to_str().ok_or_else(|| {
+        BayouError::InvalidInput("shell integration requires a UTF-8 executable path".into())
+    })?;
+    let script = match shell {
+        ShellKind::Fish => shell_init_script(shell, &fish_quote(exe)),
+        ShellKind::Bash | ShellKind::Zsh => format!(
+            "unalias bayou 2>/dev/null || true\n{}",
+            shell_init_script(shell, &shell_quote(exe))
+        ),
+    };
     if matches!(shell, ShellKind::Fish) {
         *command = vec![
             binary,
             "--interactive".into(),
             "--init-command".into(),
-            script.into(),
+            script,
         ];
         return Ok(None);
     }
@@ -1426,71 +1438,73 @@ unset _bayou_user_zdotdir _bayou_zdotdir_set
     Ok(Some(startup))
 }
 
-fn shell_init_script(shell: ShellKind) -> &'static str {
+fn shell_init_script(shell: ShellKind, executable: &str) -> String {
     match shell {
         ShellKind::Zsh | ShellKind::Bash => {
             r#"# Bayou shell integration - add `eval "$(bayou shell-init zsh)"` to your rc file
+# Local variables are dynamically scoped in bash and zsh. Keep them out of
+# the way of slot variables such as "rc" when unsetting or exporting them.
 _bayou_unset_env() {
-  local _k _vars="${BAYOU_EXPORTED_VARS:-}"
-  while [ -n "$_vars" ]; do
-    _k="${_vars%% *}"
-    unset "$_k"
-    case "$_vars" in *" "*) _vars="${_vars#* }" ;; *) _vars="" ;; esac
+  local _bayou_k _bayou_vars="${BAYOU_EXPORTED_VARS:-}"
+  while [ -n "$_bayou_vars" ]; do
+    _bayou_k="${_bayou_vars%% *}"
+    unset "$_bayou_k"
+    case "$_bayou_vars" in *" "*) _bayou_vars="${_bayou_vars#* }" ;; *) _bayou_vars="" ;; esac
   done
 }
 
 bayou() {
-  local sub="" seen_sub=0 has_json=0 arg
-  local pre_args=() post_args=()
-  for arg in "$@"; do
-    [ "$arg" = "--json" ] && has_json=1
-    if [ "$seen_sub" -eq 0 ]; then
-      case "$arg" in
-        -q|--quiet|--json) pre_args+=("$arg") ;;
-        *) sub="$arg"; seen_sub=1 ;;
+  local _bayou_sub="" _bayou_seen_sub=0 _bayou_has_json=0 _bayou_arg
+  local _bayou_pre_args=() _bayou_post_args=()
+  for _bayou_arg in "$@"; do
+    [ "$_bayou_arg" = "--json" ] && _bayou_has_json=1
+    if [ "$_bayou_seen_sub" -eq 0 ]; then
+      case "$_bayou_arg" in
+        -q|--quiet|--json) _bayou_pre_args+=("$_bayou_arg") ;;
+        *) _bayou_sub="$_bayou_arg"; _bayou_seen_sub=1 ;;
       esac
     else
-      post_args+=("$arg")
+      _bayou_post_args+=("$_bayou_arg")
     fi
   done
 
-  if [ "$sub" = "cd" ] || [ "$sub" = "go" ]; then
-    if [ "$has_json" -eq 1 ]; then
-      printf '{"error":{"kind":"invalid_input","message":"--json is not supported with `bayou %s` (use `bayou --json new` or `bayou --json path` instead)"}}\n' "$sub"
+  if [ "$_bayou_sub" = "cd" ] || [ "$_bayou_sub" = "go" ]; then
+    if [ "$_bayou_has_json" -eq 1 ]; then
+      printf '{"error":{"kind":"invalid_input","message":"--json is not supported with `bayou %s` (use `bayou --json new` or `bayou --json path` instead)"}}\n' "$_bayou_sub"
       return 2
     fi
-    local action="path" target env_script
-    [ "$sub" = "go" ] && action="new"
-    target="$(command bayou ${pre_args[@]+"${pre_args[@]}"} "$action" ${post_args[@]+"${post_args[@]}"})" || return $?
-    env_script="$(command bayou env "$target")" || return $?
-    cd "$target" || return $?
+    local _bayou_action="path" _bayou_target _bayou_env_script
+    [ "$_bayou_sub" = "go" ] && _bayou_action="new"
+    _bayou_target="$(command @BAYOU@ ${_bayou_pre_args[@]+"${_bayou_pre_args[@]}"} "$_bayou_action" ${_bayou_post_args[@]+"${_bayou_post_args[@]}"})" || return $?
+    _bayou_env_script="$(command @BAYOU@ env "$_bayou_target")" || return $?
+    cd "$_bayou_target" || return $?
     _bayou_unset_env
-    eval "$env_script"
+    eval "$_bayou_env_script"
     return 0
   fi
 
-  if [ "$sub" = "burn" ] || [ "$sub" = "rm" ]; then
-    local cur_pwd="$PWD" host_dir="" item
-    local plan=()
+  if [ "$_bayou_sub" = "burn" ] || [ "$_bayou_sub" = "rm" ]; then
+    local _bayou_cur_pwd="$PWD" _bayou_host_dir="" _bayou_item
+    local _bayou_plan=()
     {
-      if IFS= read -r -d '' host_dir; then
-        while IFS= read -r -d '' item; do plan+=("$item"); done
+      if IFS= read -r -d '' _bayou_host_dir; then
+        while IFS= read -r -d '' _bayou_item; do _bayou_plan+=("$_bayou_item"); done
       fi
-    } < <(command bayou __burn-plan -- "$@" 2>/dev/null)
-    if [ "${#plan[@]}" -gt 0 ]; then
-      cd "${host_dir:-$HOME}" || return $?
-      command bayou "${plan[@]}"
-      local rc=$?
-      if [ "$rc" -eq 0 ] || [ "$rc" -eq 4 ] || [ ! -d "$cur_pwd" ]; then
+    } < <(command @BAYOU@ __burn-plan -- "$@" 2>/dev/null)
+    if [ "${#_bayou_plan[@]}" -gt 0 ]; then
+      cd "${_bayou_host_dir:-$HOME}" || return $?
+      local _bayou_rc=0
+      command @BAYOU@ "${_bayou_plan[@]}" || _bayou_rc=$?
+      if [ "$_bayou_rc" -eq 0 ] || [ "$_bayou_rc" -eq 4 ] || [ ! -d "$_bayou_cur_pwd" ]; then
         _bayou_unset_env
       else
-        cd "$cur_pwd" || true
+        cd "$_bayou_cur_pwd" || true
       fi
-      return $rc
+      return $_bayou_rc
     fi
   fi
 
-  command bayou "$@"
+  command @BAYOU@ "$@"
 }
 "#
         }
@@ -1499,7 +1513,7 @@ bayou() {
 function _bayou_unset_env
   if set -q BAYOU_EXPORTED_VARS
     for _k in (string split ' ' -- $BAYOU_EXPORTED_VARS)
-      test -n "$_k"; and set -e $_k
+      test -n "$_k"; and set -eg $_k
     end
   end
 end
@@ -1531,8 +1545,8 @@ function bayou
       return 2
     end
     set -l action (test "$sub" = "go"; and echo new; or echo path)
-    set -l target (command bayou $pre_args $action $post_args); or return $status
-    set -l env_lines (command bayou env --shell fish $target); or return $status
+    set -l target (command @BAYOU@ $pre_args $action $post_args); or return $status
+    set -l env_lines (command @BAYOU@ env --shell fish $target); or return $status
     cd $target; or return $status
     _bayou_unset_env
     printf '%s\n' $env_lines | source; or return $status
@@ -1541,11 +1555,11 @@ function bayou
 
   if test "$sub" = "burn"; or test "$sub" = "rm"
     set -l cur_pwd $PWD
-    set -l plan (command bayou __burn-plan -- $argv 2>/dev/null | string split0)
+    set -l plan (command @BAYOU@ __burn-plan -- $argv 2>/dev/null | string split0)
     if test (count $plan) -ge 2
       set -l host_dir $plan[1]
       cd (test -n "$host_dir"; and echo $host_dir; or echo $HOME); or return $status
-      command bayou $plan[2..-1]
+      command @BAYOU@ $plan[2..-1]
       set -l rc $status
       if test $rc -eq 0; or test $rc -eq 4; or not test -d "$cur_pwd"
         _bayou_unset_env
@@ -1556,11 +1570,12 @@ function bayou
     end
   end
 
-  command bayou $argv
+  command @BAYOU@ $argv
 end
 "#
         }
     }
+    .replace("@BAYOU@", executable)
 }
 
 #[cfg(test)]

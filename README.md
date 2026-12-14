@@ -50,7 +50,7 @@ bayou fork feat/billing-fix --name feat/billing-alt
 bayou sync --all
 ```
 
-`bayou run -- zsh` (also `bash` or `fish`) loads the shell helper automatically when started from a terminal, or with an explicit `-i` / `--interactive`. Running `bayou burn` returns the shell to the host repo and clears its slot environment. Commands with other shell arguments run as supplied; load `bayou shell-init` yourself for in-place burn in those shells.
+`bayou run -- zsh` (also `bash` or `fish`) loads the shell helper automatically when started from a terminal, or with an explicit `-i` / `--interactive`. The helper uses the executable that started the shell, so local builds work even when `bayou` is missing from `PATH`. Running `bayou burn` returns the shell to the host repo and clears its slot environment. Commands with other shell arguments run as supplied; load `bayou shell-init` yourself for in-place burn in those shells.
 
 ## Safety & Burn Guarantees
 
