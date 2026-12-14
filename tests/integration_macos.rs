@@ -270,6 +270,12 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
         "export const version = 2;\n",
     )
     .unwrap();
+    let listed = h.bayou_json(&h.host_repo, &["ls"]);
+    let listed = listed.as_array().unwrap();
+    assert_eq!(listed[0]["key"], "monorepo/feat-billing-fix");
+    assert_eq!(listed[0]["git_status"]["dirty_files"], 1);
+    assert_eq!(listed[1]["key"], "monorepo/fix-b");
+    assert_eq!(listed[1]["git_status"]["dirty_files"], 0);
     assert_eq!(
         fs::read_to_string(ws_b.join("packages/billing/index.ts")).unwrap(),
         "export const version = 1;\n"
@@ -317,6 +323,9 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
     );
     diskutil(&["eject".as_ref(), ws_b.as_os_str()]);
     assert!(!ws_b.exists());
+    let listed = h.bayou_json(&h.host_repo, &["ls", "--fast"]);
+    assert_eq!(listed[0]["mounted"], false);
+    assert!(listed[0]["git_error"].is_null());
 
     let gc_json = h.bayou_json(&h.host_repo, &["gc"]);
     assert_eq!(
@@ -390,6 +399,9 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
         ws_b.as_os_str(),
         stranger_img.as_os_str(),
     ]);
+    let listed = h.bayou_json(&h.host_repo, &["ls"]);
+    assert_eq!(listed[0]["mounted"], false);
+    assert_eq!(listed[0]["git_error"], "foreign volume mounted at path");
     assert!(
         !h.bayou(&h.host_repo, &["--json", "burn", "fix-b", "--force"])
             .status
@@ -479,6 +491,8 @@ warm_cmd = "{bin_exe} gc && echo warmed >> node_modules/.warm_log"
         ),
     )
     .unwrap();
+    fs::write(h.host_repo.join("from-first-layer.txt"), "keep me\n").unwrap();
+    git(&h.host_repo, &["add", "from-first-layer.txt"]);
     commit_file(
         &h.host_repo,
         "packages/billing/index.ts",
@@ -497,8 +511,6 @@ warm_cmd = "{bin_exe} gc && echo warmed >> node_modules/.warm_log"
         fs::read_to_string(ws_after_sync1.join("packages/billing/index.ts")).unwrap(),
         "export const version = 10;\n"
     );
-    h.bayou_ok(&h.host_repo, &["burn", "post-sync1"]);
-
     commit_file(
         &h.host_repo,
         "packages/billing/index.ts",
@@ -510,6 +522,12 @@ warm_cmd = "{bin_exe} gc && echo warmed >> node_modules/.warm_log"
     assert_eq!(sync2["updated"], true);
     assert_eq!(sync2["compacted"], true);
     assert_eq!(sync2["sync_depth"], 0);
+    // Compacting the stack must leave the first layer usable by its live workspace.
+    assert_eq!(
+        fs::read_to_string(ws_after_sync1.join("packages/billing/index.ts")).unwrap(),
+        "export const version = 10;\n"
+    );
+    h.bayou_ok(&h.host_repo, &["burn", "post-sync1"]);
 
     // 8. `bayou --json run` keeps stdout strictly valid JSON even when child prints noisy output,
     // and verifies persisted warm_cmd ran during init + sync1 + sync2 (3 lines in .warm_log)!
@@ -520,7 +538,7 @@ warm_cmd = "{bin_exe} gc && echo warmed >> node_modules/.warm_log"
             "--",
             "/bin/sh",
             "-c",
-            "echo NOISY_STDOUT; test $(wc -l < node_modules/.warm_log) -eq 3 && grep -q 'version = 11' packages/billing/index.ts",
+            "echo NOISY_STDOUT; test $(wc -l < node_modules/.warm_log) -eq 3 && grep -q 'version = 11' packages/billing/index.ts && grep -q 'keep me' from-first-layer.txt",
         ],
     );
     assert_eq!(run_json["exit_code"], 0);

@@ -174,25 +174,20 @@ impl StorageBackend for AsifShadowBackend {
         }
 
         let scratch = PrivateTempDir::new(parent, "compact")?;
-        let mut current = base_image.to_path_buf();
+        let compacted = scratch.path().join("compacted.asif");
         if shadows.is_empty() {
-            current = scratch.path().join("copy.asif");
-            fast_git::clone_or_copy_file(base_image, &current)?;
+            fast_git::clone_or_copy_file(base_image, &compacted)?;
         } else {
-            for (index, shadow) in shadows.iter().enumerate() {
-                let next = scratch.path().join(format!("{index}.asif"));
-                run(Command::new(DISKUTIL)
-                    .args(["image", "create", "from", "--format", "ASIF", "--shadow"])
-                    .arg(shadow)
-                    .arg(&current)
-                    .arg(&next))?;
-                if index != 0 {
-                    fs::remove_file(&current)?;
-                }
-                current = next;
+            // diskutil accepts the whole stack in attach order. Flatten it once
+            // instead of materializing a full intermediate image per layer.
+            let mut cmd = Command::new(DISKUTIL);
+            cmd.args(["image", "create", "from", "--format", "ASIF"]);
+            for shadow in shadows {
+                cmd.arg("--shadow").arg(shadow);
             }
+            run(cmd.arg(base_image).arg(&compacted))?;
         }
-        fs::rename(current, dest_image)?;
+        fs::rename(compacted, dest_image)?;
         Ok(())
     }
 
@@ -233,6 +228,64 @@ impl StorageBackend for AsifShadowBackend {
             .into_iter()
             .filter_map(|p| u32::try_from(p).ok())
             .collect()
+    }
+
+    fn mount_statuses(&self, mounts: &[(&Path, ExpectedBacking)]) -> Vec<Result<MountStatus>> {
+        let mut statuses: Vec<_> = mounts
+            .iter()
+            .map(|(path, _)| {
+                check_mount_boundary(path).map(|mounted| {
+                    if mounted {
+                        MountStatus::MountedForeign
+                    } else {
+                        MountStatus::NotMounted
+                    }
+                })
+            })
+            .collect();
+        let mut pending: Vec<_> = statuses
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| matches!(s, Ok(MountStatus::MountedForeign)).then_some(i))
+            .collect();
+        // Query once for the whole listing, only retrying unresolved mounts when the
+        // image registry lags a concurrent attach. Unmounted paths need no registry read.
+        for attempt in 0..4 {
+            if pending.is_empty() {
+                break;
+            }
+            let snapshot = match read_attached_images() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    // Preserve the original error and check the remaining paths
+                    // independently in case the registry failure was transient.
+                    statuses[pending[0]] = Err(error);
+                    for &i in &pending[1..] {
+                        let (path, expected) = &mounts[i];
+                        statuses[i] = self.mount_status(path, expected);
+                    }
+                    break;
+                }
+            };
+            pending.retain(|&i| {
+                let (path, expected) = &mounts[i];
+                let device = statfs_mount_device(path);
+                if let Some(info) = find_attached_image(&snapshot, path, device.as_deref()) {
+                    statuses[i] = Ok(if info.matches(expected) {
+                        MountStatus::MountedExpected
+                    } else {
+                        MountStatus::MountedForeign
+                    });
+                    false
+                } else {
+                    true
+                }
+            });
+            if !pending.is_empty() && attempt < 3 {
+                thread::sleep(Duration::from_millis(50 * (attempt + 1) as u64));
+            }
+        }
+        statuses
     }
 
     fn physical_bytes(&self, path: &Path) -> u64 {
@@ -626,23 +679,22 @@ fn find_attached_image_for_mount(
     plist_bytes: &[u8],
     mount_point: &Path,
 ) -> Result<Option<AttachedImageInfo>> {
-    find_attached_image_for_mount_with_dev(plist_bytes, mount_point, None)
+    Ok(find_attached_image(
+        &parse_attached_images(plist_bytes)?,
+        mount_point,
+        None,
+    ))
 }
 
-fn find_attached_image_for_mount_with_dev(
-    plist_bytes: &[u8],
+fn find_attached_image(
+    plist: &Value,
     mount_point: &Path,
     mounted_dev: Option<&str>,
-) -> Result<Option<AttachedImageInfo>> {
-    let plist = Value::from_reader_xml(plist_bytes)
-        .map_err(|e| BayouError::Backend(format!("invalid hdiutil info plist: {e}")))?;
-    let Some(images) = plist
+) -> Option<AttachedImageInfo> {
+    let images = plist
         .as_dictionary()
         .and_then(|d| d.get("images"))
-        .and_then(Value::as_array)
-    else {
-        return Ok(None);
-    };
+        .and_then(Value::as_array)?;
 
     let target_mount = normalize_path(mount_point);
     for entry in images {
@@ -683,14 +735,24 @@ fn find_attached_image_for_mount_with_dev(
             .or(slice_disk)
             .map(|d| format!("/dev/{d}"));
 
-        return Ok(Some(AttachedImageInfo {
+        return Some(AttachedImageInfo {
             image_path: PathBuf::from(image_path),
             shadow_path,
             whole_disk,
-        }));
+        });
     }
 
-    Ok(None)
+    None
+}
+
+fn read_attached_images() -> Result<Value> {
+    let output = run(Command::new(HDIUTIL).args(["info", "-plist"]))?;
+    parse_attached_images(&output.stdout)
+}
+
+fn parse_attached_images(bytes: &[u8]) -> Result<Value> {
+    Value::from_reader_xml(bytes)
+        .map_err(|e| BayouError::Backend(format!("invalid hdiutil info plist: {e}")))
 }
 
 /// Query `hdiutil info -plist` to identify the disk image mounted at `mount_point`, matching by
@@ -699,12 +761,8 @@ fn find_attached_image_for_mount_with_dev(
 fn lookup_attached_image_for_mount(mount_point: &Path) -> Result<Option<AttachedImageInfo>> {
     let mounted_dev = statfs_mount_device(mount_point);
     for attempt in 0..4 {
-        let output = run(Command::new(HDIUTIL).args(["info", "-plist"]))?;
-        if let Some(info) = find_attached_image_for_mount_with_dev(
-            &output.stdout,
-            mount_point,
-            mounted_dev.as_deref(),
-        )? {
+        let snapshot = read_attached_images()?;
+        if let Some(info) = find_attached_image(&snapshot, mount_point, mounted_dev.as_deref()) {
             return Ok(Some(info));
         }
         if attempt < 3 {

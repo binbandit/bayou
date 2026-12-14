@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -712,15 +712,18 @@ impl<B: StorageBackend> BayouEngine<B> {
         let sync_backing =
             ExpectedBacking::workspace(active_gen.base_image.clone(), layer_shadow.clone());
         let sync_res = (|| -> Result<git::BaseIndexMetadata> {
-            let sync_meta = git::sync_mount_to_commit(
+            let sync_meta = git::sync_base_to_commit(
                 &vol.mount_point,
                 git::RepoGitContext {
                     objects_dir: &repo_snapshot.git_objects_dir,
                     object_format: &repo_snapshot.object_format,
                     host_exclude: host_exclude.as_deref(),
                 },
-                &active_gen.index_path,
-                &prev_commit,
+                git::BaseSyncSource {
+                    index_path: &active_gen.index_path,
+                    commit: &prev_commit,
+                    is_clean: active_gen.base_is_clean,
+                },
                 &new_commit,
                 &new_index,
             )?;
@@ -1740,14 +1743,22 @@ impl<B: StorageBackend> BayouEngine<B> {
     ) -> Result<Vec<WorkspaceView>> {
         let state = self.store().load_readonly()?;
         let now = now_epoch();
-        let mut views = Vec::new();
-        for ws in state.workspaces.values() {
-            if let Some(filter) = repo_filter
-                && !ws.repo.eq_ignore_ascii_case(filter)
-            {
-                continue;
-            }
-            let mount_res = self.backend.mount_status(&ws.mount_point, &ws.backing());
+        let workspaces: Vec<_> = state
+            .workspaces
+            .values()
+            .filter(|ws| repo_filter.is_none_or(|filter| ws.repo.eq_ignore_ascii_case(filter)))
+            .collect();
+        let mounts: Vec<_> = workspaces
+            .iter()
+            .map(|ws| (ws.mount_point.as_path(), ws.backing()))
+            .collect();
+        let mut configs = HashMap::new();
+        let mut views = Vec::with_capacity(workspaces.len());
+        let mut pending = Vec::new();
+        for (ws, mount_res) in workspaces
+            .into_iter()
+            .zip(self.backend.mount_statuses(&mounts))
+        {
             let mounted = matches!(mount_res, Ok(MountStatus::MountedExpected));
             let shadow_bytes = self.backend.physical_bytes(&ws.shadow_path);
             let (git_status, git_error) = match mount_res {
@@ -1767,15 +1778,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                             .repos
                             .get(&ws.repo)
                             .and_then(|r| ws_base_tree_oid(r, ws));
-                        match git::inspect_workspace_git_with_tree(
-                            &ws.mount_point,
-                            &ws.base_commit,
-                            base_tree_oid,
-                            false,
-                        ) {
-                            Ok(st) => (Some(st), None),
-                            Err(e) => (None, Some(e.to_string())),
-                        }
+                        pending.push((views.len(), ws, base_tree_oid));
+                        (None, None)
                     }
                 }
                 Ok(MountStatus::MountedForeign) => {
@@ -1784,28 +1788,28 @@ impl<B: StorageBackend> BayouEngine<B> {
                 Err(e) => (None, Some(format!("mount check failed: {e}"))),
                 _ => (None, None),
             };
-            let host_path = state
-                .repos
-                .get(&ws.repo)
-                .map_or(Path::new("."), |r| r.host_path.as_path());
-            let port = config::resolve_effective_config(
-                &self.paths.global_config_path,
-                &ws.repo,
-                host_path,
-            )
-            .map(|c| config::build_slot_env(&c, &ws.repo, &ws.id, ws.slot, &ws.mount_point).port)
-            .unwrap_or(3000 + (ws.slot % 5000) as u16 * 10);
-
-            let branch = git_status
+            let config = configs.entry(&ws.repo).or_insert_with(|| {
+                let host_path = state
+                    .repos
+                    .get(&ws.repo)
+                    .map_or(Path::new("."), |r| r.host_path.as_path());
+                config::resolve_effective_config(
+                    &self.paths.global_config_path,
+                    &ws.repo,
+                    host_path,
+                )
+                .ok()
+            });
+            let port = config
                 .as_ref()
-                .and_then(|s| s.current_branch.clone())
-                .or_else(|| ws.branch.clone());
+                .map(|c| config::build_slot_env(c, &ws.repo, &ws.id, ws.slot, &ws.mount_point).port)
+                .unwrap_or(3000 + (ws.slot % 5000) as u16 * 10);
 
             views.push(WorkspaceView {
                 key: ws.key(),
                 id: ws.id.clone(),
                 repo: ws.repo.clone(),
-                branch,
+                branch: ws.branch.clone(),
                 slot: ws.slot,
                 port,
                 mount_point: ws.mount_point.clone(),
@@ -1818,7 +1822,43 @@ impl<B: StorageBackend> BayouEngine<B> {
                 git_error,
             });
         }
-        Ok(views)
+        if pending.is_empty() {
+            return Ok(views);
+        }
+
+        // Only scan workspaces that missed the clean-volume shortcut. Divide the
+        // directory workers between scans and fill the rows in their original order.
+        let budget = crate::fast_git::worker_count(16);
+        let scans = pending.len().min(6).min(budget);
+        let views = std::sync::Mutex::new(views);
+        crate::fast_git::parallel_slice(
+            &pending,
+            scans,
+            || (),
+            |&(index, ws, base_tree_oid), ()| {
+                let status = git::inspect_workspace_git_with_workers(
+                    &ws.mount_point,
+                    &ws.base_commit,
+                    base_tree_oid,
+                    false,
+                    budget / scans,
+                );
+                let mut rows = views.lock().unwrap();
+                let row = &mut rows[index];
+                match status {
+                    Ok(st) => {
+                        if let Some(branch) = &st.current_branch {
+                            row.branch = Some(branch.clone());
+                        }
+                        row.git_status = Some(st);
+                    }
+                    Err(e) => row.git_error = Some(e.to_string()),
+                }
+                true
+            },
+            |()| (),
+        );
+        Ok(views.into_inner().unwrap())
     }
 
     pub fn list_repos(&self) -> Result<Vec<RepoView>> {
@@ -3208,6 +3248,107 @@ mod tests {
             Err(BayouError::BusyWorkspace { .. })
         ));
         ctx.burn_force("active").unwrap();
+    }
+
+    #[test]
+    fn listing_keeps_order_filter_config_and_git_status() {
+        let ctx = TestCtx::new();
+        let z = ctx.new_ws("z-last");
+        let a = ctx.new_ws("a-first");
+        fs::write(a.workspace.mount_point.join("app.ts"), "modified\n").unwrap();
+        fs::write(
+            &ctx.engine.paths.global_config_path,
+            "[repos.monorepo]\nport_base = 4200\nport_stride = 5\n",
+        )
+        .unwrap();
+        let views = ctx.engine.list_workspaces(Some("MONOREPO"), false).unwrap();
+        assert_eq!(
+            views.iter().map(|v| v.key.as_str()).collect::<Vec<_>>(),
+            ["monorepo/a-first", "monorepo/z-last"]
+        );
+        assert_eq!(views[0].git_status.as_ref().unwrap().dirty_files, 1);
+        assert!(!views[1].git_status.as_ref().unwrap().has_unsaved_work());
+        assert_eq!(views[0].port, 4205);
+        assert_eq!(views[1].port, 4200);
+        let fast = ctx.engine.list_workspaces(None, true).unwrap();
+        assert!(fast.iter().all(|v| v.mounted && v.git_status.is_none()));
+        assert!(
+            ctx.engine
+                .list_workspaces(Some("other"), false)
+                .unwrap()
+                .is_empty()
+        );
+        ctx.engine.backend.simulate_reboot();
+        ctx.engine.backend.mount_foreign(
+            &z.workspace.mount_point,
+            ctx.tmp.path().join("other.asif"),
+            ctx.tmp.path().join("other.shadow"),
+        );
+        let views = ctx.engine.list_workspaces(None, false).unwrap();
+        assert!(!views[0].mounted && views[0].git_error.is_none());
+        assert!(!views[1].mounted);
+        assert_eq!(
+            views[1].git_error.as_deref(),
+            Some("foreign volume mounted at path")
+        );
+        *ctx.engine.backend.fail_mount_status.lock().unwrap() = true;
+        assert!(
+            ctx.engine
+                .list_workspaces(None, false)
+                .unwrap()
+                .iter()
+                .all(|v| v.git_error.is_some())
+        );
+    }
+
+    #[test]
+    fn sync_all_preserves_order_and_stops_at_first_failure() {
+        let ctx = TestCtx::new();
+        let (host, _) = setup_host_with_remote(&ctx.tmp.path().join("second"));
+        ctx.init(&host, Some("another")).unwrap();
+        for dir in [&ctx.host, &host] {
+            commit_file(dir, "app.ts", "upstream\n", "update");
+            run_git(dir, &["push", "-q", "origin", "main"]);
+        }
+        let results = ctx.engine.sync_all(true, false).unwrap();
+        assert_eq!(
+            results.iter().map(|r| r.repo.as_str()).collect::<Vec<_>>(),
+            ["another", "monorepo"]
+        );
+        assert!(results.iter().all(|r| r.updated));
+        let state = ctx.engine.store().load_readonly().unwrap();
+        for r in &results {
+            assert_eq!(
+                state.repos[&r.repo]
+                    .active_generation()
+                    .unwrap()
+                    .head_commit,
+                r.new_commit
+            );
+        }
+        fs::write(
+            &ctx.engine.paths.global_config_path,
+            "[repos.another]\nwarm_cmd = 'exit 7'\n",
+        )
+        .unwrap();
+        commit_file(&ctx.host, "app.ts", "newer upstream\n", "update again");
+        run_git(&ctx.host, &["push", "-q", "origin", "main"]);
+        assert!(ctx.engine.sync_all(true, true).is_err());
+        let state = ctx.engine.store().load_readonly().unwrap();
+        assert_eq!(
+            state.repos["monorepo"]
+                .active_generation()
+                .unwrap()
+                .head_commit,
+            results[1].new_commit
+        );
+        assert_eq!(
+            state.repos["another"]
+                .active_generation()
+                .unwrap()
+                .head_commit,
+            results[0].new_commit
+        );
     }
 
     #[test]

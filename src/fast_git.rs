@@ -431,7 +431,10 @@ pub(crate) fn parallel_bfs<J: Send, L>(
                         }
                     }
                     st.active -= 1;
-                    cvar.notify_all();
+                    // Finishing a leaf while other workers are busy creates no work for sleepers.
+                    if st.failed || st.active == 0 || !st.queue.is_empty() {
+                        cvar.notify_all();
+                    }
                     if st.failed {
                         break;
                     }
@@ -446,16 +449,26 @@ pub(crate) fn parallel_bfs<J: Send, L>(
     }
 }
 
-fn parallel_slice<T: Sync, L>(
+pub(crate) fn parallel_slice<T: Sync, L>(
     items: &[T],
     workers: usize,
     init_local: impl Fn() -> L + Sync,
     mut_step: impl Fn(&T, &mut L) -> bool + Sync,
     finish_local: impl Fn(L) + Sync,
 ) {
+    if workers <= 1 {
+        let mut local = init_local();
+        for item in items {
+            if !mut_step(item, &mut local) {
+                break;
+            }
+        }
+        finish_local(local);
+        return;
+    }
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..workers.max(1) {
+        for _ in 0..workers {
             scope.spawn(|| {
                 let mut local = init_local();
                 loop {
@@ -969,6 +982,24 @@ pub fn inspect_workspace_fast(
     strict: bool,
     git_cmd_builder: fn(&Path) -> Command,
 ) -> Result<Option<WorkspaceGitStatus>> {
+    inspect_workspace_fast_with_workers(
+        mount_point,
+        base_commit,
+        base_tree_oid,
+        strict,
+        git_cmd_builder,
+        worker_count(16),
+    )
+}
+
+pub(crate) fn inspect_workspace_fast_with_workers(
+    mount_point: &Path,
+    base_commit: &str,
+    base_tree_oid: Option<&str>,
+    strict: bool,
+    git_cmd_builder: fn(&Path) -> Command,
+    workers: usize,
+) -> Result<Option<WorkspaceGitStatus>> {
     let git_dir = mount_point.join(".git");
     if !git_dir.is_dir() || git_dir.join("reftable").is_dir() {
         return Ok(None);
@@ -1051,7 +1082,7 @@ pub fn inspect_workspace_fast(
     let workers = if dir_index.tracked_dirs.len() <= 8 {
         1
     } else {
-        worker_count(16)
+        workers
     };
     parallel_bfs(
         workers,
@@ -1181,7 +1212,7 @@ pub fn inspect_workspace_fast(
     // 3. Content-verify the small candidate set of stat-mismatched/racy tracked files using real git.
     let candidates = dirty_candidates.into_inner().unwrap();
     if !candidates.is_empty() {
-        dirty_files += verify_dirty_candidates(mount_point, &candidates, git_cmd_builder)?;
+        dirty_files += verify_dirty_candidates(mount_point, &candidates, strict, git_cmd_builder)?;
     }
 
     // 4. Filter untracked candidates through `.gitignore` / `.git/info/exclude` (pruning ignored dirs!).
@@ -1318,9 +1349,31 @@ pub fn entry_matches_worktree(
     }
 }
 
+// Bound argv bytes including argument pointers. Keep room for the environment
+// and fall back to individual checks if Git cannot process a batch.
+fn hash_batches(candidates: &[DirtyCandidate]) -> Vec<&[DirtyCandidate]> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    let mut bytes = 0;
+    for (i, c) in candidates.iter().enumerate() {
+        let size = c.path.len() + 1 + std::mem::size_of::<usize>();
+        if i > start && bytes + size > 64 * 1024 {
+            batches.push(&candidates[start..i]);
+            start = i;
+            bytes = 0;
+        }
+        bytes += size;
+    }
+    if start < candidates.len() {
+        batches.push(&candidates[start..]);
+    }
+    batches
+}
+
 fn verify_dirty_candidates(
     mount_point: &Path,
     candidates: &[DirtyCandidate],
+    strict: bool,
     git_cmd_builder: fn(&Path) -> Command,
 ) -> Result<usize> {
     let is_dirty = |c: &DirtyCandidate| {
@@ -1329,24 +1382,70 @@ fn verify_dirty_candidates(
     if candidates.len() <= 4 {
         return Ok(candidates.iter().filter(|c| is_dirty(c)).count());
     }
+    // Keep strict pre-burn checks independent. For listings a timestamp-only
+    // rewrite can invalidate thousands of entries, so hash regular files together.
+    let batches = if strict {
+        candidates.chunks(1).collect()
+    } else {
+        hash_batches(candidates)
+    };
     let dirty_total = std::sync::atomic::AtomicUsize::new(0);
     parallel_slice(
-        candidates,
-        worker_count(8).min(candidates.len()),
+        &batches,
+        worker_count(if strict { 8 } else { 4 }).min(batches.len()),
         || 0usize,
-        |c, local| {
-            if is_dirty(c) {
-                *local += 1;
+        |batch, local| {
+            if let [c] = *batch {
+                *local += usize::from(is_dirty(c));
+                return true;
+            }
+            let mut regular = Vec::new();
+            for c in *batch {
+                let full = join_mount_rel(mount_point, &c.path);
+                let can_batch = matches!(c.mode, 0o100644 | 0o100755)
+                    && fs::symlink_metadata(full).is_ok_and(|m| {
+                        m.is_file() && ((m.mode() & 0o111 != 0) == (c.mode == 0o100755))
+                    });
+                if can_batch {
+                    regular.push(c);
+                } else if is_dirty(c) {
+                    *local += 1;
+                }
+            }
+            if !regular.is_empty() {
+                *local += count_changed_blobs(mount_point, &regular, git_cmd_builder)
+                    .unwrap_or_else(|| regular.iter().filter(|c| is_dirty(c)).count());
             }
             true
         },
         |local| {
-            if local > 0 {
-                dirty_total.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
-            }
+            dirty_total.fetch_add(local, std::sync::atomic::Ordering::Relaxed);
         },
     );
     Ok(dirty_total.into_inner())
+}
+
+// Git applies the attributes and clean filters for each path. A failed filter,
+// vanished file or partial response must trigger the per-path fallback.
+fn count_changed_blobs(
+    mount_point: &Path,
+    regular: &[&DirtyCandidate],
+    git_cmd_builder: fn(&Path) -> Command,
+) -> Option<usize> {
+    let output = git_cmd_builder(mount_point)
+        .args(["hash-object", "--"])
+        .args(regular.iter().map(|c| OsStr::from_bytes(&c.path)))
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut hashes = output.stdout.strip_suffix(b"\n")?.split(|b| *b == b'\n');
+    let mut dirty = 0;
+    for c in regular {
+        dirty += usize::from(hashes.next()? != c.oid_hex.as_bytes());
+    }
+    hashes.next().is_none().then_some(dirty)
 }
 
 fn count_non_ignored_untracked(
@@ -1811,6 +1910,95 @@ pub fn escape_git_config_value(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_hashing_keeps_filters_modes_and_unusual_paths() {
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static COMMANDS: AtomicUsize = AtomicUsize::new(0);
+        fn git(dir: &Path) -> Command {
+            let mut cmd = Command::new("git");
+            cmd.arg("-C")
+                .arg(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
+            cmd
+        }
+        fn counted_git(dir: &Path) -> Command {
+            COMMANDS.fetch_add(1, Ordering::Relaxed);
+            git(dir)
+        }
+        for format in ["sha1", "sha256"] {
+            let tmp = tempfile::TempDir::new().unwrap();
+            let root = tmp.path();
+            let run = |args: &[&str]| {
+                let out = git(root).args(args).output().unwrap();
+                assert!(out.status.success(), "{:?}: {:?}", args, out);
+            };
+            run(&["init", &format!("--object-format={format}")]);
+            run(&["config", "filter.upper.clean", "tr a-z A-Z"]);
+            fs::write(
+                root.join(".gitattributes"),
+                "*.txt text eol=lf\n*.filtered filter=upper\n",
+            )
+            .unwrap();
+            for i in 0..70 {
+                fs::write(root.join(format!("file-{i}.txt")), "clean\n").unwrap();
+            }
+            for name in [
+                b"space name".as_slice(),
+                b"line\nbreak",
+                b"quote\"name",
+                b"-option",
+                b":colon",
+            ] {
+                fs::write(root.join(OsStr::from_bytes(name)), "clean\n").unwrap();
+            }
+            // APFS rejects invalid UTF-8 filenames; exercise byte paths on other filesystems.
+            #[cfg(not(target_os = "macos"))]
+            fs::write(root.join(OsStr::from_bytes(b"non-utf8-\xff")), "clean\n").unwrap();
+            fs::write(root.join("value.filtered"), "lowercase\n").unwrap();
+            symlink("file-0.txt", root.join("link")).unwrap();
+            run(&["add", "."]);
+            let bytes = fs::read(root.join(".git/index")).unwrap();
+            let index = parse_git_index(&bytes, if format == "sha256" { 32 } else { 20 }).unwrap();
+            let candidates: Vec<_> = index
+                .entries
+                .iter()
+                .map(|e| DirtyCandidate {
+                    path: e.path.to_vec(),
+                    mode: e.mode,
+                    oid_hex: hex_encode(&e.oid[..index.hash_len]),
+                })
+                .collect();
+            fs::write(root.join("file-0.txt"), "changed\n").unwrap();
+            fs::set_permissions(root.join("file-1.txt"), fs::Permissions::from_mode(0o755))
+                .unwrap();
+            fs::remove_file(root.join("file-2.txt")).unwrap();
+            fs::write(root.join("file-3.txt"), "clean\r\n").unwrap();
+            fs::remove_file(root.join("link")).unwrap();
+            symlink("file-1.txt", root.join("link")).unwrap();
+            COMMANDS.store(0, Ordering::Relaxed);
+            assert_eq!(
+                verify_dirty_candidates(root, &candidates, false, counted_git).unwrap(),
+                4
+            );
+            assert!(
+                COMMANDS.load(Ordering::Relaxed) <= 8,
+                "content checks must be batched"
+            );
+            assert_eq!(
+                verify_dirty_candidates(root, &candidates, true, git).unwrap(),
+                4
+            );
+            run(&["config", "filter.upper.required", "true"]);
+            run(&["config", "filter.upper.clean", "false"]);
+            assert_eq!(
+                verify_dirty_candidates(root, &candidates, false, git).unwrap(),
+                5
+            );
+        }
+    }
 
     #[test]
     fn fast_branch_name_validator_matches_git_rules() {
