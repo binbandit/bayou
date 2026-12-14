@@ -132,6 +132,34 @@ APP_DB = "bayou_slot_{{slot}}"
         PathBuf::from(self.bayou_ok(&self.host_repo, &["new", name]))
     }
 
+    fn run_shell(&self, shell: &str, script: &str) -> Output {
+        let startup = self._tmp.path().join("startup");
+        fs::create_dir_all(&startup).unwrap();
+        let bin_dir = Path::new(env!("CARGO_BIN_EXE_bayou")).parent().unwrap();
+        let mut child = self
+            .bayou_cmd(&self.host_repo, &["run", "shell-burn", "--", shell, "-i"])
+            .env("HOME", &startup)
+            .env("ZDOTDIR", &startup)
+            .env("EXPECTED_ZDOTDIR", &startup)
+            .env(
+                "PATH",
+                format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap()),
+            )
+            .env("EXPECTED_HOST", fs::canonicalize(&self.host_repo).unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     fn bayou_with_stdin(&self, cwd: &Path, args: &[&str], stdin_data: &str) -> Output {
         let mut child = self
             .bayou_cmd(cwd, args)
@@ -712,31 +740,13 @@ fn real_macos_asif_volume_modtime_backdated_edit_kite_refs_and_dirty_base() {
 fn real_macos_burn_from_spawned_shell() {
     let h = E2eHarness::new();
     h.bayou_ok(&h.host_repo, &["init"]);
-    let startup = h._tmp.path().join("zsh-startup");
+    let startup = h._tmp.path().join("startup");
     fs::create_dir(&startup).unwrap();
     fs::write(startup.join(".zshenv"), "export USER_ENV_LOADED=yes\n").unwrap();
     fs::write(startup.join(".zshrc"), "export USER_RC_LOADED=yes\n").unwrap();
-    let bin_dir = Path::new(env!("CARGO_BIN_EXE_bayou")).parent().unwrap();
-    let mut child = h
-        .bayou_cmd(&h.host_repo, &["run", "shell-burn", "--", "/bin/zsh", "-i"])
-        .env("ZDOTDIR", &startup)
-        .env("EXPECTED_ZDOTDIR", &startup)
-        .env(
-            "PATH",
-            format!("{}:{}", bin_dir.display(), std::env::var("PATH").unwrap()),
-        )
-        .env("EXPECTED_HOST", fs::canonicalize(&h.host_repo).unwrap())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(
-            br#"
+    let out = h.run_shell(
+        "/bin/zsh",
+        r#"
 test "$USER_ENV_LOADED" = yes || exit 25
 test "$USER_RC_LOADED" = yes || exit 10
 test "$ZDOTDIR" = "$EXPECTED_ZDOTDIR" || exit 26
@@ -768,9 +778,7 @@ test -z "${APP_PORT:-}" || exit 23
 test -z "${BAYOU_EXPORTED_VARS:-}" || exit 24
 exit 0
 "#,
-        )
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
+    );
     assert!(
         out.status.success(),
         "spawned-shell burn failed:\n{}\n{}",
@@ -790,4 +798,33 @@ exit 0
             .is_empty()
     );
     assert!(!String::from_utf8_lossy(&out.stderr).contains("Kept"));
+}
+
+#[test]
+fn spawned_shell_never_burns_a_replacement_during_cd_or_exit() {
+    let h = E2eHarness::new();
+    h.bayou_ok(&h.host_repo, &["init"]);
+    // Replace the workspace precisely between planning and execution.
+    let out = h.run_shell(
+        "/bin/zsh",
+        r#"
+chpwd() {
+  test "$PWD" = "$EXPECTED_HOST" || return
+  unfunction chpwd
+  bayou burn shell-burn || exit 21
+  bayou new shell-burn || exit 22
+  echo unsaved > "$BAYOU_MOUNT/note.txt" || exit 23
+}
+bayou burn --force
+test "$?" = 4 || exit 24
+test "$PWD" = "$EXPECTED_HOST" || exit 25
+test -z "${BAYOU_SLOT:-}" || exit 26
+exit 17
+"#,
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(17), "{stderr}");
+    assert!(!stderr.contains("Kept"), "{stderr}");
+    let note = h.bayou_home.join("mnt/monorepo/shell-burn/note.txt");
+    assert_eq!(fs::read_to_string(note).unwrap(), "unsaved\n");
 }

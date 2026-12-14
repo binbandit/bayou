@@ -1169,6 +1169,18 @@ impl<B: StorageBackend> BayouEngine<B> {
 
     pub fn burn_workspace(&self, opts: BurnOptions) -> Result<BurnResult> {
         let mut guard = self.store().lock()?;
+        // A missing planned target must not be reinterpreted as an ambiguous
+        // slug or branch after the original instance has been burned.
+        if let (Some(expected), Some(target)) = (&opts.expected_instance_id, &opts.target)
+            && !guard.state.workspaces.contains_key(target)
+            && !guard
+                .state
+                .workspaces
+                .values()
+                .any(|ws| &ws.instance_id == expected)
+        {
+            return Err(BayouError::WorkspaceNotFound(target.clone()));
+        }
         let key = resolve_workspace_key(
             &guard.state,
             opts.target.as_deref(),
@@ -1544,6 +1556,15 @@ impl<B: StorageBackend> BayouEngine<B> {
     }
 
     pub fn burn_all(&self, repo_filter: Option<&str>, force: bool) -> Result<BurnAllResult> {
+        self.burn_all_checked(repo_filter, force, None)
+    }
+
+    pub(crate) fn burn_all_checked(
+        &self,
+        repo_filter: Option<&str>,
+        force: bool,
+        expected_instance_id: Option<&str>,
+    ) -> Result<BurnAllResult> {
         let state = self.store().load_readonly()?;
         let targets: Vec<(String, String)> = state
             .workspaces
@@ -1551,6 +1572,13 @@ impl<B: StorageBackend> BayouEngine<B> {
             .filter(|ws| repo_filter.is_none_or(|r| ws.repo == r))
             .map(|ws| (ws.key(), ws.instance_id.clone()))
             .collect();
+        // Check the same snapshot used to pin each target below. The shell may
+        // have left its workspace before another process replaced it.
+        if let Some(expected) = expected_instance_id
+            && !targets.iter().any(|(_, id)| id == expected)
+        {
+            return Err(BayouError::WorkspaceNotFound("current".into()));
+        }
         let mut burned = Vec::new();
         let mut skipped = Vec::new();
         for (key, instance_id) in targets {
@@ -1664,31 +1692,14 @@ impl<B: StorageBackend> BayouEngine<B> {
         };
 
         match burn_owned(opts.force_burn) {
-            Ok(_) => Ok(RunResult {
+            // The original instance is gone after an in-shell burn, even if
+            // another workspace now uses its name. Never suggest forcing that one.
+            Ok(_) | Err(BayouError::WorkspaceNotFound(_)) => Ok(RunResult {
                 workspace_key: key,
                 mount_point,
                 exit_code,
                 burned: true,
                 kept_reason: None,
-            }),
-            Err(BayouError::WorkspaceNotFound(_))
-                if !self.store().load_readonly()?.workspaces.contains_key(&key) =>
-            {
-                // The command may have explicitly burned its own workspace before exiting.
-                Ok(RunResult {
-                    workspace_key: key,
-                    mount_point,
-                    exit_code,
-                    burned: true,
-                    kept_reason: None,
-                })
-            }
-            Err(BayouError::WorkspaceNotFound(_)) => Ok(RunResult {
-                workspace_key: key,
-                mount_point,
-                exit_code,
-                burned: false,
-                kept_reason: Some("original workspace was already burned or replaced".to_string()),
             }),
             Err(
                 BayouError::DirtyWorkspace { reason, .. }
@@ -3753,6 +3764,11 @@ mod tests {
             .unwrap();
         let replacement = ctx.new_ws("round4");
         assert_ne!(replacement.workspace.instance_id, old_instance_id);
+        assert!(matches!(
+            ctx.engine
+                .burn_all_checked(None, true, Some(&old_instance_id)),
+            Err(BayouError::WorkspaceNotFound(_))
+        ));
         assert!(matches!(
             ctx.engine.burn_workspace(BurnOptions {
                 target: Some("round4".into()),

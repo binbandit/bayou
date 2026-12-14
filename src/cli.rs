@@ -182,6 +182,10 @@ pub enum Commands {
         /// Burn all active workspaces across EVERY registered repository
         #[arg(long, conflicts_with_all = ["target", "save", "repo", "all"])]
         all_repos: bool,
+
+        /// Pin the current workspace across the shell helper's change of directory.
+        #[arg(long, hide = true)]
+        expected_instance_id: Option<String>,
     },
 
     /// Refresh a repo's base image from remote via a zero-downtime stacked shadow layer
@@ -647,6 +651,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             save,
             all,
             all_repos,
+            expected_instance_id,
         } => {
             if all || all_repos {
                 let repo_scope = if all_repos {
@@ -655,7 +660,11 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     let state = engine.store().load_readonly()?;
                     Some(resolve_repo_name(&state, repo.as_deref(), &cwd)?)
                 };
-                let res = engine.burn_all(repo_scope.as_deref(), force)?;
+                let res = engine.burn_all_checked(
+                    repo_scope.as_deref(),
+                    force,
+                    expected_instance_id.as_deref(),
+                )?;
                 let _ = finish(&res, json, quiet, || {
                     if res.burned.is_empty() && res.skipped.is_empty() {
                         eprintln!("{} No active workspaces to burn", err_ui.dot());
@@ -709,7 +718,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 cwd,
                 force,
                 save_branch: save,
-                ..Default::default()
+                expected_instance_id,
             })?;
             finish(&res, json, quiet, || {
                 let saved = res
@@ -1167,6 +1176,7 @@ fn plan_burn(
         save,
         all,
         all_repos,
+        expected_instance_id: None,
     } = parsed.command
     else {
         return None;
@@ -1201,6 +1211,7 @@ fn plan_burn(
         out.push("--quiet".into());
     }
     out.push("burn".into());
+    out.push(format!("--expected-instance-id={}", cur_ws.instance_id));
     if force {
         out.push("--force".into());
     }
@@ -1470,7 +1481,7 @@ bayou() {
       cd "${host_dir:-$HOME}" || return $?
       command bayou "${plan[@]}"
       local rc=$?
-      if [ "$rc" -eq 0 ] || [ ! -d "$cur_pwd" ]; then
+      if [ "$rc" -eq 0 ] || [ "$rc" -eq 4 ] || [ ! -d "$cur_pwd" ]; then
         _bayou_unset_env
       else
         cd "$cur_pwd" || true
@@ -1536,7 +1547,7 @@ function bayou
       cd (test -n "$host_dir"; and echo $host_dir; or echo $HOME); or return $status
       command bayou $plan[2..-1]
       set -l rc $status
-      if test $rc -eq 0; or not test -d "$cur_pwd"
+      if test $rc -eq 0; or test $rc -eq 4; or not test -d "$cur_pwd"
         _bayou_unset_env
       else
         cd $cur_pwd
@@ -1723,6 +1734,7 @@ mod tests {
             Some(vec![
                 "/tmp/my repo".into(),
                 "burn".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--".into(),
                 "mono/feat-a".into()
             ])
@@ -1738,6 +1750,7 @@ mod tests {
                 "--json".into(),
                 "--quiet".into(),
                 "burn".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--force".into(),
                 "--save=saved/x".into(),
                 "--".into(),
@@ -1749,6 +1762,7 @@ mod tests {
             Some(vec![
                 "/tmp/my repo".into(),
                 "burn".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--all".into(),
                 "-r".into(),
                 "mono".into()
@@ -1759,6 +1773,7 @@ mod tests {
             Some(vec![
                 "/tmp/my repo".into(),
                 "burn".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--force".into(),
                 "--all-repos".into()
             ])
