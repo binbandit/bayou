@@ -12,7 +12,7 @@ use crate::engine::{
     InitOptions, PushOptions, RunOptions, SyncOptions, resolve_repo_name, resolve_workspace_key,
 };
 use crate::error::BayouError;
-use crate::paths::BayouPaths;
+use crate::paths::{BayouPaths, PrivateTempDir};
 use crate::ui::{self, Align, Palette, Table, plural};
 
 fn cli_styles() -> clap::builder::styling::Styles {
@@ -182,6 +182,10 @@ pub enum Commands {
         /// Burn all active workspaces across EVERY registered repository
         #[arg(long, conflicts_with_all = ["target", "save", "repo", "all"])]
         all_repos: bool,
+
+        /// Pin the current workspace across the shell helper's change of directory.
+        #[arg(long, hide = true)]
+        expected_instance_id: Option<String>,
     },
 
     /// Refresh a repo's base image from remote via a zero-downtime stacked shadow layer
@@ -542,7 +546,8 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         )
         .into()),
 
-        Commands::Run { spawn, force, cmd } => {
+        Commands::Run { spawn, force, mut cmd } => {
+            let _shell_startup = prepare_run_shell(&mut cmd)?;
             let res = engine.run_in_workspace(RunOptions {
                 repo: spawn.repo,
                 cwd,
@@ -646,6 +651,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             save,
             all,
             all_repos,
+            expected_instance_id,
         } => {
             if all || all_repos {
                 let repo_scope = if all_repos {
@@ -654,7 +660,11 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     let state = engine.store().load_readonly()?;
                     Some(resolve_repo_name(&state, repo.as_deref(), &cwd)?)
                 };
-                let res = engine.burn_all(repo_scope.as_deref(), force)?;
+                let res = engine.burn_all_checked(
+                    repo_scope.as_deref(),
+                    force,
+                    expected_instance_id.as_deref(),
+                )?;
                 let _ = finish(&res, json, quiet, || {
                     if res.burned.is_empty() && res.skipped.is_empty() {
                         eprintln!("{} No active workspaces to burn", err_ui.dot());
@@ -708,7 +718,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                 cwd,
                 force,
                 save_branch: save,
-                ..Default::default()
+                expected_instance_id,
             })?;
             finish(&res, json, quiet, || {
                 let saved = res
@@ -1085,7 +1095,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         }
 
         Commands::ShellInit { shell } => {
-            print!("{}", shell_init_script(shell));
+            print!("{}", shell_init_script(shell, "bayou"));
             Ok(ExitCode::SUCCESS)
         }
 
@@ -1166,6 +1176,7 @@ fn plan_burn(
         save,
         all,
         all_repos,
+        expected_instance_id: None,
     } = parsed.command
     else {
         return None;
@@ -1200,6 +1211,7 @@ fn plan_burn(
         out.push("--quiet".into());
     }
     out.push("burn".into());
+    out.push(format!("--expected-instance-id={}", cur_ws.instance_id));
     if force {
         out.push("--force".into());
     }
@@ -1325,71 +1337,174 @@ fn fish_quote(s: &str) -> String {
     format!("'{escaped}'")
 }
 
-fn shell_init_script(shell: ShellKind) -> &'static str {
+/// Bare interactive shells need the same CWD handoff as `bayou go`. A child binary cannot
+/// release its parent shell's working directory before unmounting the workspace.
+fn prepare_run_shell(command: &mut Vec<String>) -> anyhow::Result<Option<PrivateTempDir>> {
+    let interactive = match command.as_slice() {
+        [_] => io::stdin().is_terminal(),
+        [_, flag] => flag == "-i" || flag == "--interactive",
+        _ => false,
+    };
+    if !interactive {
+        return Ok(None);
+    }
+    let shell = match Path::new(&command[0]).file_name().and_then(|s| s.to_str()) {
+        Some("zsh") => ShellKind::Zsh,
+        Some("bash") => ShellKind::Bash,
+        Some("fish") => ShellKind::Fish,
+        _ => return Ok(None),
+    };
+    let binary = command[0].clone();
+    // The caller may have used a local build, or the user's rc may change PATH.
+    // Both planning and burning must use this same executable.
+    let exe = std::env::current_exe()?;
+    let exe = exe.to_str().ok_or_else(|| {
+        BayouError::InvalidInput("shell integration requires a UTF-8 executable path".into())
+    })?;
+    let script = match shell {
+        ShellKind::Fish => shell_init_script(shell, &fish_quote(exe)),
+        ShellKind::Bash | ShellKind::Zsh => format!(
+            "unalias bayou 2>/dev/null || true\n{}",
+            shell_init_script(shell, &shell_quote(exe))
+        ),
+    };
+    if matches!(shell, ShellKind::Fish) {
+        *command = vec![
+            binary,
+            "--interactive".into(),
+            "--init-command".into(),
+            script,
+        ];
+        return Ok(None);
+    }
+
+    let startup = PrivateTempDir::new(&std::env::temp_dir(), "shell")?;
+    match shell {
+        ShellKind::Bash => {
+            let rc = startup.path().join("bashrc");
+            std::fs::write(
+                &rc,
+                format!("[ ! -r \"$HOME/.bashrc\" ] || . \"$HOME/.bashrc\"\n{script}"),
+            )?;
+            *command = vec![
+                binary,
+                "--rcfile".into(),
+                rc.to_string_lossy().into_owned(),
+                "-i".into(),
+            ];
+        }
+        ShellKind::Zsh => {
+            // Forward user startup files and restore ZDOTDIR before their .zshrc runs. Keep
+            // this private startup directory alive until the interactive shell has exited.
+            let user_dir = std::env::var_os("ZDOTDIR");
+            let restore = match &user_dir {
+                Some(dir) => format!("export ZDOTDIR={}\n", shell_quote(&dir.to_string_lossy())),
+                None => "unset ZDOTDIR\n".into(),
+            };
+            let zdotdir = shell_quote(&startup.path().to_string_lossy());
+            std::fs::write(
+                startup.path().join(".zshenv"),
+                format!(
+                    r#"{restore}
+[[ ! -r "${{ZDOTDIR-$HOME}}/.zshenv" ]] || source "${{ZDOTDIR-$HOME}}/.zshenv"
+_bayou_user_zdotdir="${{ZDOTDIR-$HOME}}"
+_bayou_zdotdir_set="${{ZDOTDIR+x}}"
+export ZDOTDIR={zdotdir}
+"#
+                ),
+            )?;
+            std::fs::write(
+                startup.path().join(".zshrc"),
+                format!(
+                    r#"if [[ -n "$_bayou_zdotdir_set" ]]; then
+  export ZDOTDIR="$_bayou_user_zdotdir"
+else
+  unset ZDOTDIR
+fi
+[[ ! -r "$_bayou_user_zdotdir/.zshrc" ]] || source "$_bayou_user_zdotdir/.zshrc"
+unset _bayou_user_zdotdir _bayou_zdotdir_set
+{script}"#
+                ),
+            )?;
+            *command = vec![
+                "/usr/bin/env".into(),
+                format!("ZDOTDIR={}", startup.path().display()),
+                binary,
+                "-i".into(),
+            ];
+        }
+        ShellKind::Fish => unreachable!(),
+    }
+    Ok(Some(startup))
+}
+
+fn shell_init_script(shell: ShellKind, executable: &str) -> String {
     match shell {
         ShellKind::Zsh | ShellKind::Bash => {
             r#"# Bayou shell integration - add `eval "$(bayou shell-init zsh)"` to your rc file
+# Local variables are dynamically scoped in bash and zsh. Keep them out of
+# the way of slot variables such as "rc" when unsetting or exporting them.
 _bayou_unset_env() {
-  local _k _vars="${BAYOU_EXPORTED_VARS:-}"
-  while [ -n "$_vars" ]; do
-    _k="${_vars%% *}"
-    unset "$_k"
-    case "$_vars" in *" "*) _vars="${_vars#* }" ;; *) _vars="" ;; esac
+  local _bayou_k _bayou_vars="${BAYOU_EXPORTED_VARS:-}"
+  while [ -n "$_bayou_vars" ]; do
+    _bayou_k="${_bayou_vars%% *}"
+    unset "$_bayou_k"
+    case "$_bayou_vars" in *" "*) _bayou_vars="${_bayou_vars#* }" ;; *) _bayou_vars="" ;; esac
   done
 }
 
 bayou() {
-  local sub="" seen_sub=0 has_json=0 arg
-  local pre_args=() post_args=()
-  for arg in "$@"; do
-    [ "$arg" = "--json" ] && has_json=1
-    if [ "$seen_sub" -eq 0 ]; then
-      case "$arg" in
-        -q|--quiet|--json) pre_args+=("$arg") ;;
-        *) sub="$arg"; seen_sub=1 ;;
+  local _bayou_sub="" _bayou_seen_sub=0 _bayou_has_json=0 _bayou_arg
+  local _bayou_pre_args=() _bayou_post_args=()
+  for _bayou_arg in "$@"; do
+    [ "$_bayou_arg" = "--json" ] && _bayou_has_json=1
+    if [ "$_bayou_seen_sub" -eq 0 ]; then
+      case "$_bayou_arg" in
+        -q|--quiet|--json) _bayou_pre_args+=("$_bayou_arg") ;;
+        *) _bayou_sub="$_bayou_arg"; _bayou_seen_sub=1 ;;
       esac
     else
-      post_args+=("$arg")
+      _bayou_post_args+=("$_bayou_arg")
     fi
   done
 
-  if [ "$sub" = "cd" ] || [ "$sub" = "go" ]; then
-    if [ "$has_json" -eq 1 ]; then
-      printf '{"error":{"kind":"invalid_input","message":"--json is not supported with `bayou %s` (use `bayou --json new` or `bayou --json path` instead)"}}\n' "$sub"
+  if [ "$_bayou_sub" = "cd" ] || [ "$_bayou_sub" = "go" ]; then
+    if [ "$_bayou_has_json" -eq 1 ]; then
+      printf '{"error":{"kind":"invalid_input","message":"--json is not supported with `bayou %s` (use `bayou --json new` or `bayou --json path` instead)"}}\n' "$_bayou_sub"
       return 2
     fi
-    local action="path" target env_script
-    [ "$sub" = "go" ] && action="new"
-    target="$(command bayou ${pre_args[@]+"${pre_args[@]}"} "$action" ${post_args[@]+"${post_args[@]}"})" || return $?
-    env_script="$(command bayou env "$target")" || return $?
-    cd "$target" || return $?
+    local _bayou_action="path" _bayou_target _bayou_env_script
+    [ "$_bayou_sub" = "go" ] && _bayou_action="new"
+    _bayou_target="$(command @BAYOU@ ${_bayou_pre_args[@]+"${_bayou_pre_args[@]}"} "$_bayou_action" ${_bayou_post_args[@]+"${_bayou_post_args[@]}"})" || return $?
+    _bayou_env_script="$(command @BAYOU@ env "$_bayou_target")" || return $?
+    cd "$_bayou_target" || return $?
     _bayou_unset_env
-    eval "$env_script"
+    eval "$_bayou_env_script"
     return 0
   fi
 
-  if [ "$sub" = "burn" ] || [ "$sub" = "rm" ]; then
-    local cur_pwd="$PWD" host_dir="" item
-    local plan=()
+  if [ "$_bayou_sub" = "burn" ] || [ "$_bayou_sub" = "rm" ]; then
+    local _bayou_cur_pwd="$PWD" _bayou_host_dir="" _bayou_item
+    local _bayou_plan=()
     {
-      if IFS= read -r -d '' host_dir; then
-        while IFS= read -r -d '' item; do plan+=("$item"); done
+      if IFS= read -r -d '' _bayou_host_dir; then
+        while IFS= read -r -d '' _bayou_item; do _bayou_plan+=("$_bayou_item"); done
       fi
-    } < <(command bayou __burn-plan -- "$@" 2>/dev/null)
-    if [ "${#plan[@]}" -gt 0 ]; then
-      cd "${host_dir:-$HOME}" || return $?
-      command bayou "${plan[@]}"
-      local rc=$?
-      if [ "$rc" -eq 0 ] || [ ! -d "$cur_pwd" ]; then
+    } < <(command @BAYOU@ __burn-plan -- "$@" 2>/dev/null)
+    if [ "${#_bayou_plan[@]}" -gt 0 ]; then
+      cd "${_bayou_host_dir:-$HOME}" || return $?
+      local _bayou_rc=0
+      command @BAYOU@ "${_bayou_plan[@]}" || _bayou_rc=$?
+      if [ "$_bayou_rc" -eq 0 ] || [ "$_bayou_rc" -eq 4 ] || [ ! -d "$_bayou_cur_pwd" ]; then
         _bayou_unset_env
       else
-        cd "$cur_pwd" || true
+        cd "$_bayou_cur_pwd" || true
       fi
-      return $rc
+      return $_bayou_rc
     fi
   fi
 
-  command bayou "$@"
+  command @BAYOU@ "$@"
 }
 "#
         }
@@ -1398,7 +1513,7 @@ bayou() {
 function _bayou_unset_env
   if set -q BAYOU_EXPORTED_VARS
     for _k in (string split ' ' -- $BAYOU_EXPORTED_VARS)
-      test -n "$_k"; and set -e $_k
+      test -n "$_k"; and set -eg $_k
     end
   end
 end
@@ -1430,8 +1545,8 @@ function bayou
       return 2
     end
     set -l action (test "$sub" = "go"; and echo new; or echo path)
-    set -l target (command bayou $pre_args $action $post_args); or return $status
-    set -l env_lines (command bayou env --shell fish $target); or return $status
+    set -l target (command @BAYOU@ $pre_args $action $post_args); or return $status
+    set -l env_lines (command @BAYOU@ env --shell fish $target); or return $status
     cd $target; or return $status
     _bayou_unset_env
     printf '%s\n' $env_lines | source; or return $status
@@ -1440,13 +1555,13 @@ function bayou
 
   if test "$sub" = "burn"; or test "$sub" = "rm"
     set -l cur_pwd $PWD
-    set -l plan (command bayou __burn-plan -- $argv 2>/dev/null | string split0)
+    set -l plan (command @BAYOU@ __burn-plan -- $argv 2>/dev/null | string split0)
     if test (count $plan) -ge 2
       set -l host_dir $plan[1]
       cd (test -n "$host_dir"; and echo $host_dir; or echo $HOME); or return $status
-      command bayou $plan[2..-1]
+      command @BAYOU@ $plan[2..-1]
       set -l rc $status
-      if test $rc -eq 0; or not test -d "$cur_pwd"
+      if test $rc -eq 0; or test $rc -eq 4; or not test -d "$cur_pwd"
         _bayou_unset_env
       else
         cd $cur_pwd
@@ -1455,16 +1570,33 @@ function bayou
     end
   end
 
-  command bayou $argv
+  command @BAYOU@ $argv
 end
 "#
         }
     }
+    .replace("@BAYOU@", executable)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_shell_setup_leaves_scripts_and_custom_invocations_unchanged() {
+        for args in [
+            vec!["zsh", "-c", "echo hello"],
+            vec!["bash", "script.sh"],
+            vec!["fish", "--login", "-i"],
+            vec!["zsh", "-f"],
+            vec!["some-agent", "-i"],
+        ] {
+            let original: Vec<String> = args.into_iter().map(String::from).collect();
+            let mut command = original.clone();
+            assert!(prepare_run_shell(&mut command).unwrap().is_none());
+            assert_eq!(command, original);
+        }
+    }
 
     #[test]
     fn cli_parses_consistent_positional_workflows() {
@@ -1617,6 +1749,7 @@ mod tests {
             Some(vec![
                 "/tmp/my repo".into(),
                 "burn".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--".into(),
                 "mono/feat-a".into()
             ])
@@ -1632,6 +1765,7 @@ mod tests {
                 "--json".into(),
                 "--quiet".into(),
                 "burn".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--force".into(),
                 "--save=saved/x".into(),
                 "--".into(),
@@ -1643,6 +1777,7 @@ mod tests {
             Some(vec![
                 "/tmp/my repo".into(),
                 "burn".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--all".into(),
                 "-r".into(),
                 "mono".into()
@@ -1653,6 +1788,7 @@ mod tests {
             Some(vec![
                 "/tmp/my repo".into(),
                 "burn".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--force".into(),
                 "--all-repos".into()
             ])
