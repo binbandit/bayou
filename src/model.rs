@@ -235,14 +235,13 @@ pub struct WorkspaceGitStatus {
     pub dirty_files: usize,
     pub untracked_files: usize,
     pub commits_ahead_of_base: usize,
-    /// Commits reachable from other local branches or tags that are NOT reachable from HEAD,
-    /// base_commit, or any remote tracking ref (would be lost by `burn --save` of HEAD alone).
+    /// Commits on other refs outside HEAD, the base, remote tracking refs and inherited tags
+    /// (would be lost by `burn --save` of HEAD alone).
     #[serde(default)]
     pub commits_outside_head: usize,
     #[serde(default)]
     pub stash_count: usize,
-    /// Local tags present in `refs/tags/*` (created inside this workspace, including annotated
-    /// tags on base_commit that `rev-list` commit counting would miss).
+    /// New or changed workspace tags, including annotations on already covered commits.
     #[serde(default)]
     pub local_tags: usize,
     /// Initialized submodules inside this workspace that may contain unpublished commits.

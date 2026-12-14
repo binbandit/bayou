@@ -1564,10 +1564,36 @@ fn run_git_stdout(
     args: &[&str],
     git_cmd_builder: fn(&Path) -> Command,
 ) -> Result<Vec<u8>> {
-    let out = git_cmd_builder(mount_point)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(args)
-        .output()?;
+    run_git_with_input(mount_point, args, git_cmd_builder, &[])
+}
+
+fn run_git_with_input(
+    mount_point: &Path,
+    args: &[&str],
+    git_cmd_builder: fn(&Path) -> Command,
+    input: &[u8],
+) -> Result<Vec<u8>> {
+    let mut cmd = git_cmd_builder(mount_point);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0").args(args);
+    let out = if input.is_empty() {
+        cmd.output()?
+    } else {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::scope(|scope| -> io::Result<_> {
+            let writer = scope.spawn(move || stdin.write_all(input));
+            let output = child.wait_with_output()?;
+            let written = writer.join().unwrap();
+            if output.status.success() {
+                written?;
+            }
+            Ok(output)
+        })?
+    };
     if !out.status.success() {
         return Err(BayouError::CommandFailed {
             cmd: format!("git {}", args.join(" ")),
@@ -1625,9 +1651,10 @@ fn read_head_fast(git_dir: &Path) -> Option<(String, Option<String>)> {
     Some((sha, branch))
 }
 
-fn for_each_packed_ref(git_dir: &Path, mut f: impl FnMut(&str, &str)) {
-    let Ok(packed) = fs::read_to_string(git_dir.join("packed-refs")) else {
-        return;
+fn for_each_packed_ref(git_dir: &Path, mut f: impl FnMut(&str, &str)) -> bool {
+    let packed = match fs::read_to_string(git_dir.join("packed-refs")) {
+        Ok(packed) => packed,
+        Err(err) => return err.kind() == io::ErrorKind::NotFound,
     };
     for line in packed.lines() {
         if !line.starts_with(['#', '^'])
@@ -1637,6 +1664,7 @@ fn for_each_packed_ref(git_dir: &Path, mut f: impl FnMut(&str, &str)) {
             f(name, oid);
         }
     }
+    true
 }
 
 fn resolve_ref_file(git_dir: &Path, ref_name: &str, depth: usize) -> Option<String> {
@@ -1670,9 +1698,8 @@ fn is_ignored_bookkeeping_ref(ref_name: &str) -> bool {
 
 fn collect_all_refs(git_dir: &Path) -> (HashMap<String, String>, bool) {
     let mut refs = HashMap::new();
-    let mut saw_unparseable_user_ref = false;
     // Packed refs first (loose refs override packed refs).
-    for_each_packed_ref(git_dir, |name, oid| {
+    let mut saw_unparseable_user_ref = !for_each_packed_ref(git_dir, |name, oid| {
         refs.insert(name.to_string(), oid.to_string());
     });
     walk_loose_refs(
@@ -1697,6 +1724,7 @@ fn walk_loose_refs(
     };
     for entry in entries.flatten() {
         let Ok(name) = entry.file_name().into_string() else {
+            *saw_unparseable_user_ref = true;
             continue;
         };
         let full_ref = format!("{prefix}/{name}");
@@ -1716,6 +1744,113 @@ fn walk_loose_refs(
                 *saw_unparseable_user_ref = true;
             }
         }
+    }
+}
+
+pub(crate) const BASE_TAGS: &str = "info/bayou-base-tags";
+
+pub(crate) fn list_tags(repo: &Path, git_cmd_builder: fn(&Path) -> Command) -> Result<Vec<u8>> {
+    run_git_stdout(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            "refs/tags/",
+        ],
+        git_cmd_builder,
+    )
+}
+
+// Keep names as bytes and compare the actual ref OID, so editing an annotated tag
+// is still local work even if it peels to the same commit.
+fn tag_refs(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &str)> {
+    bytes.split(|&b| b == b'\n').filter_map(|line| {
+        let mut fields = line.splitn(2, |&b| b == b' ');
+        let oid = std::str::from_utf8(fields.next()?).ok()?;
+        let name = fields.next()?;
+        is_hex_oid(oid).then_some((name, oid))
+    })
+}
+
+fn base_tags(git_dir: &Path, git_cmd_builder: fn(&Path) -> Command) -> Result<Vec<u8>> {
+    match fs::read(git_dir.join(BASE_TAGS)) {
+        Err(err) if err.kind() == io::ErrorKind::NotADirectory => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        result => return Ok(result?),
+    }
+    // Older workspaces have just the absolute host objects path written by
+    // initialize_git_dir. With no identifiable host, treat every tag as local.
+    if let Ok(raw) = fs::read(git_dir.join("objects/info/alternates")) {
+        let path = Path::new(OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(&raw)));
+        if path.is_absolute()
+            && path.ends_with("objects")
+            && let Some(host) = path.parent()
+            && host != git_dir
+            && host.join("HEAD").is_file()
+        {
+            return list_tags(host, git_cmd_builder);
+        }
+    }
+    Ok(Vec::new())
+}
+
+#[derive(Default)]
+pub(crate) struct WorkspaceTags {
+    pub local: usize,
+    inherited: HashSet<String>,
+}
+
+impl WorkspaceTags {
+    pub fn read(mount_point: &Path, git_cmd_builder: fn(&Path) -> Command) -> Result<Self> {
+        let refs = list_tags(mount_point, git_cmd_builder)?;
+        Self::classify(&mount_point.join(".git"), tag_refs(&refs), git_cmd_builder)
+    }
+
+    fn classify<'a>(
+        git_dir: &Path,
+        tags: impl Iterator<Item = (&'a [u8], &'a str)>,
+        git_cmd_builder: fn(&Path) -> Command,
+    ) -> Result<Self> {
+        let mut tags = tags.peekable();
+        let mut result = Self::default();
+        if tags.peek().is_none() {
+            return Ok(result);
+        }
+        let snapshot = base_tags(git_dir, git_cmd_builder)?;
+        let base: HashMap<_, _> = tag_refs(&snapshot).collect();
+        for (name, oid) in tags {
+            if let Some(&original) = base.get(name) {
+                // Even if a tag moved, its original history is still covered.
+                result.inherited.insert(original.to_owned());
+                if oid == original {
+                    continue;
+                }
+            }
+            result.local += 1;
+        }
+        Ok(result)
+    }
+
+    // Thousands of tags can exceed ARG_MAX. Send negative revisions via stdin.
+    fn exclusions(&self) -> Vec<u8> {
+        let mut input = Vec::new();
+        for oid in &self.inherited {
+            input.push(b'^');
+            input.extend_from_slice(oid.as_bytes());
+            input.push(b'\n');
+        }
+        input
+    }
+
+    pub fn count_unpushed(
+        &self,
+        mount: &Path,
+        base: &str,
+        git: fn(&Path) -> Command,
+    ) -> Result<(usize, usize)> {
+        let input = self.exclusions();
+        let count = |exclude_head| rev_list(mount, base, exclude_head, git, &input);
+        Ok((count(false)?, count(true)?))
     }
 }
 
@@ -1746,13 +1881,19 @@ fn inspect_refs_fast(
         0
     };
 
-    let local_tags = all_refs
-        .keys()
-        .filter(|name| name.starts_with("refs/tags/"))
-        .count();
+    let tags = if saw_unparseable_user_ref {
+        WorkspaceTags::read(mount_point, git_cmd_builder)?
+    } else {
+        let refs = all_refs
+            .iter()
+            .filter(|(name, _)| name.starts_with("refs/tags/"))
+            .map(|(name, oid)| (name.as_bytes(), oid.as_str()));
+        WorkspaceTags::classify(git_dir, refs, git_cmd_builder)?
+    };
 
     let mut covered_oids: HashSet<&str> = HashSet::new();
     covered_oids.insert(base_commit);
+    covered_oids.extend(tags.inherited.iter().map(String::as_str));
     for (name, oid) in &all_refs {
         if name.starts_with("refs/remotes/") {
             covered_oids.insert(oid.as_str());
@@ -1770,20 +1911,11 @@ fn inspect_refs_fast(
     }
 
     if !needs_rev_list {
-        return Ok((0, 0, stash_count, local_tags));
+        return Ok((0, 0, stash_count, tags.local));
     }
 
-    // Slow path: at least one local ref or HEAD differs from base & remote tracking tips.
-    let commits_ahead_of_base =
-        rev_list_count_unpushed(mount_point, base_commit, false, git_cmd_builder)?;
-    let commits_outside_head =
-        rev_list_count_unpushed(mount_point, base_commit, true, git_cmd_builder)?;
-    Ok((
-        commits_ahead_of_base,
-        commits_outside_head,
-        stash_count,
-        local_tags,
-    ))
+    let (ahead, outside) = tags.count_unpushed(mount_point, base_commit, git_cmd_builder)?;
+    Ok((ahead, outside, stash_count, tags.local))
 }
 
 pub fn rev_list_count_unpushed(
@@ -1791,6 +1923,23 @@ pub fn rev_list_count_unpushed(
     base_commit: &str,
     exclude_head: bool,
     git_cmd_builder: fn(&Path) -> Command,
+) -> Result<usize> {
+    let input = WorkspaceTags::read(mount_point, git_cmd_builder)?.exclusions();
+    rev_list(
+        mount_point,
+        base_commit,
+        exclude_head,
+        git_cmd_builder,
+        &input,
+    )
+}
+
+fn rev_list(
+    mount_point: &Path,
+    base_commit: &str,
+    exclude_head: bool,
+    git_cmd_builder: fn(&Path) -> Command,
+    exclusions: &[u8],
 ) -> Result<usize> {
     let mut args: Vec<String> = vec!["rev-list".into(), "--count".into()];
     if !exclude_head {
@@ -1807,8 +1956,11 @@ pub fn rev_list_count_unpushed(
         args.push("HEAD".into());
     }
     args.extend([base_commit.into(), "--remotes".into()]);
+    if !exclusions.is_empty() {
+        args.push("--stdin".into());
+    }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = run_git_stdout(mount_point, &arg_refs, git_cmd_builder)?;
+    let stdout = run_git_with_input(mount_point, &arg_refs, git_cmd_builder, exclusions)?;
     let text = String::from_utf8_lossy(stdout.strip_suffix(b"\n").unwrap_or(&stdout));
     text.parse()
         .map_err(|error| BayouError::Git(format!("invalid commit count: {error}")))

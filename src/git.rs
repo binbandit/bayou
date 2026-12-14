@@ -348,6 +348,16 @@ pub fn setup_workspace_git(
     }
     let git_dir = GitDir::create(mount_point)?;
     initialize_git_dir(&git_dir.0, ctx, base_commit, Some(cfg))?;
+    // Workspaces start with isolated refs. A later fetch can bring in the host's tags.
+    // Snapshot each new workspace (including after sync) without creating Git refs.
+    let common_dir = ctx
+        .objects_dir
+        .parent()
+        .ok_or_else(|| BayouError::Git("host objects directory has no parent".into()))?;
+    fs::write(
+        git_dir.0.join(fast_git::BASE_TAGS),
+        fast_git::list_tags(common_dir, git)?,
+    )?;
 
     // Prefer zero-copy APFS `clonefile` from `.bayou-base-index` inside the base image so
     // workspaces incur 0 shadow bytes and <1ms for even a 100 MiB (1M-file) Git index.
@@ -470,12 +480,10 @@ fn inspect_workspace_git_fallback(
         dirty_files += count_dirty_hidden_index_entries(mount_point)?;
     }
 
-    // Count all commits reachable from HEAD or ANY non-remote, non-bookkeeping ref (branches,
-    // tags, git notes, custom refs) that are not in base_commit and not recorded on any remote ref.
-    let commits_ahead_of_base =
-        fast_git::rev_list_count_unpushed(mount_point, base_commit, false, git)?;
-    let commits_outside_head =
-        fast_git::rev_list_count_unpushed(mount_point, base_commit, true, git)?;
+    let git_dir = mount_point.join(".git");
+    let tags = fast_git::WorkspaceTags::read(mount_point, git)?;
+    let (commits_ahead_of_base, commits_outside_head) =
+        tags.count_unpushed(mount_point, base_commit, git)?;
 
     let stash_exists = run(
         git(mount_point).args(["show-ref", "--verify", "--quiet", "refs/stash"]),
@@ -496,16 +504,6 @@ fn inspect_workspace_git_fallback(
         0
     };
 
-    let local_tags = run(
-        git(mount_point).args(["for-each-ref", "--format=%(refname)", "refs/tags"]),
-        &[0],
-    )?
-    .stdout
-    .split(|b| *b == b'\n')
-    .filter(|line| !line.is_empty())
-    .count();
-
-    let git_dir = mount_point.join(".git");
     let stage_out = run(
         git(mount_point)
             .env("GIT_OPTIONAL_LOCKS", "0")
@@ -535,7 +533,7 @@ fn inspect_workspace_git_fallback(
         commits_ahead_of_base,
         commits_outside_head,
         stash_count,
-        local_tags,
+        local_tags: tags.local,
         initialized_submodules,
         in_progress_git_op,
         linked_worktrees,
@@ -1538,6 +1536,82 @@ mod tests {
         assert_eq!(resolve_ref(&host, "refs/bayou/mono/gen-1").unwrap(), sha1);
         unpin_all_repo_refs(&host, "mono");
         assert!(resolve_ref(&host, "refs/bayou/mono/gen-1").is_err());
+    }
+
+    #[test]
+    fn fetched_host_tags_are_not_workspace_work() {
+        let tmp = TempDir::new().unwrap();
+        let (host, base) = init_repo_with_remote(tmp.path());
+        // A deleted build branch leaves commits reachable only through tags.
+        g(&host, &["checkout", "-q", "--detach"]);
+        g(&host, &["commit", "--allow-empty", "-qm", "build"]);
+        let build = resolve_ref(&host, "HEAD").unwrap();
+        let ci = host.join(".git/refs/tags/ci");
+        fs::create_dir_all(&ci).unwrap();
+        for n in 0..512 {
+            fs::write(ci.join(n.to_string()), format!("{build}\n")).unwrap();
+        }
+        g(&host, &["commit", "--allow-empty", "-qm", "release"]);
+        g(&host, &["tag", "-am", "release", "v1"]);
+        g(&host, &["checkout", "-q", "main"]);
+        g(&host, &["push", "-q", "origin", "--tags"]);
+
+        let info = inspect_host_repo(&host, "origin").unwrap();
+        let mount = tmp.path().join("workspace");
+        fs::create_dir(&mount).unwrap();
+        let index = tmp.path().join("base.index");
+        materialize_base_index(
+            ctx_of(&info),
+            &info.index_path,
+            &mount,
+            &base,
+            &index,
+            false,
+        )
+        .unwrap();
+        setup_workspace_git(
+            &mount,
+            ctx_of(&info),
+            &index,
+            &base,
+            &base,
+            Some("topic"),
+            ws_cfg(&info, Some("Test User"), Some("test@bayou.local")),
+        )
+        .unwrap();
+        g(&mount, &["fetch", "-q", "origin", "--tags"]);
+        assert_eq!(git_text(&mount, &["tag"]).unwrap().lines().count(), 513);
+
+        let check = |ahead, outside, tags| {
+            let fast = fast_git::inspect_workspace_fast(&mount, &base, None, true, git)
+                .unwrap()
+                .expect("must exercise the fast path");
+            let slow = inspect_workspace_git_fallback(&mount, &base, true).unwrap();
+            assert_eq!(fast, slow);
+            assert_eq!(fast.commits_ahead_of_base, ahead);
+            assert_eq!(fast.commits_outside_head, outside);
+            assert_eq!(fast.local_tags, tags);
+            assert_eq!(fast.has_unsaved_work(), ahead + tags > 0);
+            assert_eq!(fast.has_work_outside_head(), outside + tags > 0);
+        };
+        check(0, 0, 0);
+        g(&mount, &["pack-refs", "--all"]);
+        g(&host, &["tag", "-d", "ci/0"]);
+        check(0, 0, 0); // Host changes cannot rewrite the workspace's baseline.
+        g(&mount, &["commit", "--allow-empty", "-qm", "local"]);
+        check(1, 0, 0);
+        g(&mount, &["tag", "mine", &build]);
+        check(1, 0, 1); // New name on a covered commit.
+        g(&mount, &["tag", "-f", "ci/1"]);
+        g(&mount, &["reset", "--hard", "-q", &base]);
+        check(1, 1, 2); // The local commit now survives only through a moved tag.
+
+        // Workspaces predating snapshots can only compare with current host tags.
+        fs::remove_file(mount.join(".git").join(fast_git::BASE_TAGS)).unwrap();
+        check(1, 1, 3);
+        g(&host, &["tag", "ci/0", &build]);
+        g(&mount, &["tag", "-d", "mine", "ci/1"]);
+        check(0, 0, 0);
     }
 
     #[test]

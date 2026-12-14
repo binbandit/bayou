@@ -58,6 +58,7 @@ Before `bayou burn` (or automatic cleanup after `bayou run` / `bayou hook claude
 - Staged, unstaged, or untracked non-ignored files
 - Git stashes (`refs/stash`)
 - Unpushed commits on `HEAD`, local branches, or tags
+- New or changed tags, including edited annotations. Fetched tags matching the host's tag names and object IDs at workspace creation are safe to discard. Older workspaces use the host's current tags for comparison.
 - Open processes holding file handles on the mount
 
 Files matched by `.gitignore` (such as workspace-local edits to an ignored `.env`, build artifacts, or `node_modules`) are intentionally outside Git tracking and are discarded when a workspace is burned.
