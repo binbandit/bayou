@@ -667,6 +667,43 @@ test -z "${{BAYOU_EXPORTED_VARS:-}}"
 }
 
 #[test]
+fn fetched_tags_after_sync_allow_burn_and_save_but_rewritten_tags_block_both() {
+    let h = E2eHarness::new();
+    let host = &h.host_repo;
+    h.bayou_ok(host, &["init"]);
+    git(host, &["checkout", "-q", "--detach"]);
+    commit_file(host, "build", "build\n", "tagged build");
+    git(host, &["tag", "-am", "original", "ci/build"]);
+    git(host, &["checkout", "-q", "main"]);
+    commit_file(host, "next", "next\n", "next base");
+    git(host, &["push", "-q", "origin", "main", "--tags"]);
+    h.bayou_ok(host, &["sync"]);
+
+    let clean = h.new_ws("clean");
+    git(&clean, &["fetch", "-q", "origin", "--tags"]);
+    assert_eq!(git(&clean, &["tag"]), "ci/build");
+    h.bayou_ok(host, &["burn", "clean"]);
+
+    let ws = h.new_ws("work");
+    git(&ws, &["fetch", "-q", "origin", "--tags"]);
+    let local = commit_file(&ws, "local", "keep\n", "local change");
+    let original = git(&ws, &["rev-parse", "refs/tags/ci/build"]);
+    git(&ws, &["tag", "-fam", "edited", "ci/build", "ci/build^{}"]);
+    let listed = h.bayou_json(host, &["ls"]);
+    assert_eq!(listed[0]["git_status"]["local_tags"], 1);
+    assert_eq!(listed[0]["git_status"]["commits_ahead_of_base"], 1);
+    h.bayou_err_json(host, &["burn", "work"], 3);
+    h.bayou_err_json(host, &["burn", "work", "--save", "saved"], 3);
+
+    git(&ws, &["update-ref", "refs/tags/ci/build", &original]);
+    let listed = h.bayou_json(host, &["ls"]);
+    assert_eq!(listed[0]["git_status"]["commits_ahead_of_base"], 1);
+    assert_eq!(listed[0]["git_status"]["commits_outside_head"], 0);
+    h.bayou_ok(host, &["burn", "work", "--save", "saved"]);
+    assert_eq!(git(host, &["rev-parse", "saved"]), local);
+}
+
+#[test]
 fn real_macos_asif_volume_modtime_backdated_edit_kite_refs_and_dirty_base() {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
