@@ -134,6 +134,15 @@ pub trait StorageBackend: Send + Sync {
     /// a foreign volume.
     fn mount_status(&self, mount_point: &Path, expected: &ExpectedBacking) -> Result<MountStatus>;
 
+    /// Read-only listing snapshot. Destructive operations must use a fresh `mount_status`
+    /// check instead. Backends can share expensive registry reads across all mounts.
+    fn mount_statuses(&self, mounts: &[(&Path, ExpectedBacking)]) -> Vec<Result<MountStatus>> {
+        mounts
+            .iter()
+            .map(|(path, expected)| self.mount_status(path, expected))
+            .collect()
+    }
+
     /// Return non-ancestor PIDs currently holding open file handles on `mount_point`.
     fn open_processes(&self, mount_point: &Path) -> Vec<u32>;
 

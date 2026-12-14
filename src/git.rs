@@ -396,9 +396,30 @@ pub fn inspect_workspace_git_with_tree(
     base_tree_oid: Option<&str>,
     strict: bool,
 ) -> Result<WorkspaceGitStatus> {
-    if let Some(status) =
-        fast_git::inspect_workspace_fast(mount_point, base_commit, base_tree_oid, strict, git)?
-    {
+    inspect_workspace_git_with_workers(
+        mount_point,
+        base_commit,
+        base_tree_oid,
+        strict,
+        fast_git::worker_count(16),
+    )
+}
+
+pub(crate) fn inspect_workspace_git_with_workers(
+    mount_point: &Path,
+    base_commit: &str,
+    base_tree_oid: Option<&str>,
+    strict: bool,
+    workers: usize,
+) -> Result<WorkspaceGitStatus> {
+    if let Some(status) = fast_git::inspect_workspace_fast_with_workers(
+        mount_point,
+        base_commit,
+        base_tree_oid,
+        strict,
+        git,
+        workers,
+    )? {
         return Ok(status);
     }
     inspect_workspace_git_fallback(mount_point, base_commit, strict)
@@ -735,16 +756,64 @@ pub fn sync_mount_to_commit(
     new_commit: &str,
     new_index_dest: &Path,
 ) -> Result<BaseIndexMetadata> {
+    sync_base_to_commit(
+        mount_point,
+        ctx,
+        BaseSyncSource {
+            index_path: prev_index_path,
+            commit: prev_commit,
+            is_clean: false,
+        },
+        new_commit,
+        new_index_dest,
+    )
+}
+
+pub(crate) struct BaseSyncSource<'a> {
+    pub index_path: &'a Path,
+    pub commit: &'a str,
+    /// The immutable base was verified clean and no warm hook ran afterwards.
+    pub is_clean: bool,
+}
+
+pub(crate) fn sync_base_to_commit(
+    mount_point: &Path,
+    ctx: RepoGitContext<'_>,
+    source: BaseSyncSource<'_>,
+    new_commit: &str,
+    new_index_dest: &Path,
+) -> Result<BaseIndexMetadata> {
     let git_dir = GitDir::create(mount_point)?;
-    initialize_git_dir(&git_dir.0, ctx, prev_commit, None)?;
+    initialize_git_dir(&git_dir.0, ctx, source.commit, None)?;
     let in_image_index = mount_point.join(BASE_INDEX_IN_IMAGE);
     if in_image_index.is_file() {
         fast_git::clone_or_copy_file(&in_image_index, &git_dir.0.join("index"))?;
     } else {
-        install_index(mount_point, &git_dir.0, prev_index_path, prev_commit)?;
+        install_index(mount_point, &git_dir.0, source.index_path, source.commit)?;
     }
-    checkout(mount_point, new_commit)?;
-    refresh_index(mount_point)?;
+    // The temporary Git directory has no local hooks. Use a real checkout
+    // whenever Git config could supply hooks such as post-checkout.
+    if source.is_clean
+        && git(mount_point)
+            .args(["config", "--get-regexp", r"^(core\.hookspath|hook\.)"])
+            .output()
+            .is_ok_and(|out| out.status.code() == Some(1))
+        && run(
+            git(mount_point).args(["read-tree", "-m", "-u", source.commit, new_commit]),
+            &[0],
+        )
+        .is_ok()
+    {
+        // Two-tree checkout keeps identical entries without statting the whole worktree.
+        // Only use this on a verified immutable base, never after a warm hook that could
+        // have changed tracked files. Both paths still verify the resulting base below.
+        fs::write(git_dir.0.join("HEAD"), format!("{new_commit}\n"))?;
+    } else {
+        // Copied/remounted indexes can have stale stat data even when their contents
+        // are clean. The original forced checkout remains the safe fallback.
+        checkout(mount_point, new_commit)?;
+        refresh_index(mount_point)?;
+    }
     let tree_oid = resolve_tree_oid(mount_point, new_commit);
     finalize_base_index(
         mount_point,
@@ -1292,6 +1361,130 @@ mod tests {
         let st_pushed = inspect_workspace_git(&mount, &sha1, true).unwrap();
         assert_eq!(st_pushed.commits_ahead_of_base, 0);
         assert!(!st_pushed.has_unsaved_work());
+    }
+
+    #[test]
+    fn sync_incrementally_updates_clean_bases_and_resets_warm_edits() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        for format in ["sha1", "sha256"] {
+            for clean in [true, false] {
+                let tmp = TempDir::new().unwrap();
+                let host = tmp.path().join("host");
+                fs::create_dir_all(&host).unwrap();
+                g(
+                    &host,
+                    &["init", "-b", "main", &format!("--object-format={format}")],
+                );
+                init_test_repo(&host);
+                for file in ["unchanged", "deleted", "renamed", "file-dir", "run.sh"] {
+                    fs::write(host.join(file), "original\n").unwrap();
+                }
+                fs::create_dir_all(host.join("dir-file")).unwrap();
+                fs::write(host.join("dir-file/child"), "child\n").unwrap();
+                symlink("hello.txt", host.join("link")).unwrap();
+                g(&host, &["add", "."]);
+                g(&host, &["commit", "-qm", "base"]);
+                let prev = resolve_ref(&host, "HEAD").unwrap();
+                let mount = tmp.path().join("mount");
+                run(
+                    git(tmp.path())
+                        .args(["clone", "--quiet"])
+                        .arg(&host)
+                        .arg(&mount),
+                    &[0],
+                )
+                .unwrap();
+                fs::remove_dir_all(mount.join(".git")).unwrap();
+                let info = inspect_host_repo(&host, "origin").unwrap();
+                let idx1 = tmp.path().join("index1");
+                let meta = materialize_base_index(
+                    ctx_of(&info),
+                    &info.index_path,
+                    &mount,
+                    &prev,
+                    &idx1,
+                    false,
+                )
+                .unwrap();
+                assert!(meta.is_clean);
+                let unchanged = fs::metadata(mount.join("unchanged")).unwrap();
+                if !clean {
+                    fs::write(mount.join("unchanged"), "warm hook changed tracked file\n").unwrap();
+                }
+                fs::write(host.join("hello.txt"), "upstream\n").unwrap();
+                fs::remove_file(host.join("deleted")).unwrap();
+                fs::rename(host.join("renamed"), host.join("new-name")).unwrap();
+                fs::remove_file(host.join("file-dir")).unwrap();
+                fs::create_dir(host.join("file-dir")).unwrap();
+                fs::write(host.join("file-dir/child"), "new child\n").unwrap();
+                fs::remove_dir_all(host.join("dir-file")).unwrap();
+                fs::write(host.join("dir-file"), "now a file\n").unwrap();
+                fs::set_permissions(host.join("run.sh"), fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                fs::remove_file(host.join("link")).unwrap();
+                symlink("new-name", host.join("link")).unwrap();
+                g(&host, &["add", "."]);
+                g(&host, &["commit", "-qm", "upstream changes"]);
+                let next = resolve_ref(&host, "HEAD").unwrap();
+                let idx2 = tmp.path().join("index2");
+                let meta = sync_base_to_commit(
+                    &mount,
+                    ctx_of(&info),
+                    BaseSyncSource {
+                        index_path: &idx1,
+                        commit: &prev,
+                        is_clean: clean,
+                    },
+                    &next,
+                    &idx2,
+                )
+                .unwrap();
+                assert!(meta.is_clean);
+                assert_eq!(
+                    fs::read_to_string(mount.join("hello.txt")).unwrap(),
+                    "upstream\n"
+                );
+                assert_eq!(
+                    fs::read_to_string(mount.join("unchanged")).unwrap(),
+                    "original\n"
+                );
+                assert!(!mount.join("deleted").exists());
+                assert!(!mount.join("renamed").exists());
+                assert!(mount.join("new-name").is_file());
+                assert!(mount.join("file-dir/child").is_file());
+                assert!(mount.join("dir-file").is_file());
+                assert_eq!(
+                    fs::read_link(mount.join("link")).unwrap(),
+                    Path::new("new-name")
+                );
+                assert_ne!(
+                    fs::metadata(mount.join("run.sh")).unwrap().mode() & 0o111,
+                    0
+                );
+                if clean {
+                    let after = fs::metadata(mount.join("unchanged")).unwrap();
+                    assert_eq!(
+                        (after.ino(), after.mtime(), after.mtime_nsec()),
+                        (unchanged.ino(), unchanged.mtime(), unchanged.mtime_nsec())
+                    );
+                }
+                setup_workspace_git(
+                    &mount,
+                    ctx_of(&info),
+                    &idx2,
+                    &next,
+                    &next,
+                    None,
+                    ws_cfg(&info, None, None),
+                )
+                .unwrap();
+                assert!(
+                    !inspect_workspace_git(&mount, &next, true)
+                        .unwrap()
+                        .has_unsaved_work()
+                );
+            }
+        }
     }
 
     #[test]
