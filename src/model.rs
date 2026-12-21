@@ -234,9 +234,9 @@ pub struct WorkspaceGitStatus {
     pub current_branch: Option<String>,
     pub dirty_files: usize,
     pub untracked_files: usize,
+    /// Unique commits outside the base, known remote history, and tags backed by the host.
     pub commits_ahead_of_base: usize,
-    /// Commits on other refs outside HEAD, the base, remote tracking refs and inherited tags
-    /// (would be lost by `burn --save` of HEAD alone).
+    /// Subset of those commits that saving HEAD alone would lose.
     #[serde(default)]
     pub commits_outside_head: usize,
     #[serde(default)]
@@ -363,8 +363,10 @@ impl WorkspaceGitStatus {
             "apply or drop your stash(es) first"
         } else if self.initialized_submodules > 0 {
             "push or clean initialized submodule(s) first"
-        } else if self.local_tags > 0 && self.commits_ahead_of_base == 0 {
-            "push and delete local tag(s) first"
+        } else if self.local_tags > 0 {
+            "preserve workspace-only tags and run `git fetch --tags <remote>` in the host repo to verify published tags"
+        } else if self.commits_outside_head > 0 {
+            "push or save the commits on other refs first"
         } else {
             return format!(
                 "run `bayou push {ws_key}` to push, `bayou burn {ws_key} --save <branch>` to keep locally, or `--force` to discard"

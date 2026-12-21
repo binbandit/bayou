@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{BayouError, Result};
 use crate::fast_git;
-use crate::model::WorkspaceGitStatus;
+use crate::model::{RepoRecord, WorkspaceGitStatus};
 
 pub const BASE_INDEX_IN_IMAGE: &str = ".bayou-base-index";
 
@@ -64,11 +64,11 @@ pub fn inspect_host_repo(path: &Path, preferred_remote: &str) -> Result<HostRepo
     let index_path = root.join(git_path(&root, &["rev-parse", "--git-path", "index"])?);
     let head_sha = resolve_ref(&root, "HEAD")?;
     let remote_head = format!("refs/remotes/{preferred_remote}/HEAD");
-    let remote_prefix = format!("{preferred_remote}/");
-    let default_branch = git_text(&root, &["symbolic-ref", "--short", &remote_head])
+    let remote_prefix = format!("refs/remotes/{preferred_remote}/");
+    let default_branch = git_text(&root, &["symbolic-ref", &remote_head])
         .ok()
         .and_then(|branch| branch.strip_prefix(&remote_prefix).map(str::to_owned))
-        .or_else(|| git_text(&root, &["symbolic-ref", "--short", "HEAD"]).ok())
+        .or_else(|| current_symbolic_branch(&root))
         .unwrap_or_else(|| "main".into());
     let remote_url = git_config(&root, &format!("remote.{preferred_remote}.url"))?
         .map(|u| absolutize_local_remote_url(&root, &u));
@@ -145,6 +145,15 @@ pub fn fetch_remote(host_repo: &Path, remote: &str, branch: &str) -> Result<Stri
         run(
             git(host_repo).args([
                 "fetch",
+                "--no-tags",
+                // Negotiate from branches and pinned bases. Walking every release tag
+                // can dominate a one-commit fetch in a large repository.
+                "--negotiation-tip=refs/heads/*",
+                "--negotiation-tip=refs/remotes/*",
+                "--negotiation-tip=refs/bayou/*",
+                "--no-auto-maintenance",
+                "--no-write-commit-graph",
+                "--no-recurse-submodules",
                 "--no-write-fetch-head",
                 "--quiet",
                 "--",
@@ -207,9 +216,9 @@ pub fn read_host_user_identity(host_repo: &Path) -> (Option<String>, Option<Stri
 }
 
 pub fn current_symbolic_branch(repo_path: &Path) -> Option<String> {
-    git_text(repo_path, &["symbolic-ref", "--short", "HEAD"])
+    git_text(repo_path, &["symbolic-ref", "HEAD"])
         .ok()
-        .filter(|s| !s.is_empty())
+        .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_owned))
 }
 
 pub fn is_valid_branch_name(_repo_path: &Path, branch_name: &str) -> bool {
@@ -265,13 +274,80 @@ pub struct RepoGitContext<'a> {
     pub host_exclude: Option<&'a Path>,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct WorkspaceGitConfig<'a> {
-    pub remote_name: &'a str,
-    pub remote_url: Option<&'a str>,
-    pub remote_push_urls: &'a [String],
-    pub user_name: Option<&'a str>,
-    pub user_email: Option<&'a str>,
+#[derive(Debug, Default)]
+struct RemoteUrls {
+    urls: Vec<String>,
+    push_urls: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct WorkspaceGitConfig {
+    remotes: BTreeMap<String, RemoteUrls>,
+    upstream: Option<(String, String)>,
+    user_name: Option<String>,
+    user_email: Option<String>,
+}
+
+/// Keep the registered remote for Bayou operations and expose the host's other named
+/// remotes for explicit pulls. Only copy URLs, never arbitrary host fetch destinations.
+pub fn workspace_config(repo: &RepoRecord, branch: Option<&str>) -> Result<WorkspaceGitConfig> {
+    let host = &repo.host_path;
+    let (user_name, user_email) = read_host_user_identity(host);
+    let mut remotes = BTreeMap::from([(
+        repo.remote_name.clone(),
+        RemoteUrls {
+            urls: repo.remote_url.iter().cloned().collect(),
+            push_urls: repo.remote_push_urls.clone(),
+        },
+    )]);
+    let out = run(
+        git(host).args([
+            "config",
+            "--local",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^remote\..*\.(url|pushurl)$",
+        ]),
+        &[0, 1],
+    )?;
+    for entry in String::from_utf8_lossy(&out.stdout).split_terminator('\0') {
+        let Some((key, value)) = entry.split_once('\n') else {
+            continue;
+        };
+        let Some((name, kind)) = key.strip_prefix("remote.").and_then(|k| k.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if name == repo.remote_name {
+            continue;
+        }
+        let remote = remotes.entry(name.into()).or_default();
+        let url = absolutize_local_remote_url(host, value);
+        if kind == "pushurl" {
+            remote.push_urls.push(url);
+        } else {
+            remote.urls.push(url);
+        }
+    }
+    // A fresh feature branch has no implicit pull target. Preserve existing same-name
+    // tracking so a workspace for a host branch can also use plain `git pull`.
+    let upstream = if let Some(branch) = branch
+        && let Some(remote) = git_config(host, &format!("branch.{branch}.remote"))?
+        && remotes.get(&remote).is_some_and(|r| !r.urls.is_empty())
+        && git_config(host, &format!("branch.{branch}.merge"))?
+            == Some(format!("refs/heads/{branch}"))
+    {
+        Some((branch.to_owned(), remote))
+    } else {
+        None
+    };
+    Ok(WorkspaceGitConfig {
+        remotes,
+        upstream,
+        user_name,
+        user_email,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,7 +396,14 @@ pub fn materialize_base_index(
         refresh_index(mount_point)?;
     }
 
-    finalize_base_index(mount_point, &git_dir.0, head_sha, tree_oid, dest_index_path)
+    finalize_base_index(
+        mount_point,
+        &git_dir.0,
+        head_sha,
+        tree_oid,
+        dest_index_path,
+        true,
+    )
 }
 
 pub fn setup_workspace_git(
@@ -330,7 +413,7 @@ pub fn setup_workspace_git(
     base_commit: &str,
     target_commit: &str,
     branch_name: Option<&str>,
-    cfg: WorkspaceGitConfig<'_>,
+    cfg: WorkspaceGitConfig,
 ) -> Result<()> {
     if let Some(branch) = branch_name
         && !fast_git::is_valid_branch_name_fast(branch)
@@ -395,7 +478,7 @@ pub fn inspect_workspace_git(
     base_commit: &str,
     strict: bool,
 ) -> Result<WorkspaceGitStatus> {
-    inspect_workspace_git_with_tree(mount_point, base_commit, None, strict)
+    inspect_workspace_git_with_tree(mount_point, base_commit, None, None, strict)
 }
 
 /// Inspect a workspace's Git state using an optional cached `base_tree_oid` to avoid spawning
@@ -404,12 +487,14 @@ pub fn inspect_workspace_git_with_tree(
     mount_point: &Path,
     base_commit: &str,
     base_tree_oid: Option<&str>,
+    host_repo: Option<&Path>,
     strict: bool,
 ) -> Result<WorkspaceGitStatus> {
     inspect_workspace_git_with_workers(
         mount_point,
         base_commit,
         base_tree_oid,
+        host_repo,
         strict,
         fast_git::worker_count(16),
     )
@@ -419,6 +504,7 @@ pub(crate) fn inspect_workspace_git_with_workers(
     mount_point: &Path,
     base_commit: &str,
     base_tree_oid: Option<&str>,
+    host_repo: Option<&Path>,
     strict: bool,
     workers: usize,
 ) -> Result<WorkspaceGitStatus> {
@@ -426,18 +512,20 @@ pub(crate) fn inspect_workspace_git_with_workers(
         mount_point,
         base_commit,
         base_tree_oid,
+        host_repo,
         strict,
         git,
         workers,
     )? {
         return Ok(status);
     }
-    inspect_workspace_git_fallback(mount_point, base_commit, strict)
+    inspect_workspace_git_fallback(mount_point, base_commit, host_repo, strict)
 }
 
 fn inspect_workspace_git_fallback(
     mount_point: &Path,
     base_commit: &str,
+    host_repo: Option<&Path>,
     strict: bool,
 ) -> Result<WorkspaceGitStatus> {
     let head_sha = resolve_ref(mount_point, "HEAD")?;
@@ -481,9 +569,9 @@ fn inspect_workspace_git_fallback(
     }
 
     let git_dir = mount_point.join(".git");
-    let tags = fast_git::WorkspaceTags::read(mount_point, git)?;
+    let tags = fast_git::WorkspaceTags::read(mount_point, host_repo, git)?;
     let (commits_ahead_of_base, commits_outside_head) =
-        tags.count_unpushed(mount_point, base_commit, git)?;
+        tags.count_unpushed(mount_point, base_commit, host_repo, git)?;
 
     let stash_exists = run(
         git(mount_point).args(["show-ref", "--verify", "--quiet", "refs/stash"]),
@@ -565,7 +653,7 @@ pub fn save_workspace_head_to_host(
     let pinned_sha = resolve_ref(&workspace_root, "HEAD")?;
     run(
         git(host_repo)
-            .args(["fetch", "--quiet", "--"])
+            .args(["fetch", "--no-tags", "--quiet", "--"])
             .arg(&workspace_root)
             .arg(format!("{pinned_sha}:{reference}")),
         &[0],
@@ -711,19 +799,7 @@ pub fn push_workspace_commit(
     )?;
 
     if current_symbolic_branch(mount_point).as_deref() == Some(branch_name) {
-        let git_dir = mount_point.join(".git");
-        let _ = set_config(
-            &git_dir,
-            &format!("branch.{branch_name}.remote"),
-            remote_name,
-            false,
-        );
-        let _ = set_config(
-            &git_dir,
-            &format!("branch.{branch_name}.merge"),
-            &format!("refs/heads/{branch_name}"),
-            false,
-        );
+        let _ = set_upstream(&mount_point.join(".git"), branch_name, remote_name);
     }
 
     Ok(pinned_sha.to_string())
@@ -764,6 +840,7 @@ pub fn sync_mount_to_commit(
         },
         new_commit,
         new_index_dest,
+        true,
     )
 }
 
@@ -780,6 +857,7 @@ pub(crate) fn sync_base_to_commit(
     source: BaseSyncSource<'_>,
     new_commit: &str,
     new_index_dest: &Path,
+    verify_clean: bool,
 ) -> Result<BaseIndexMetadata> {
     let git_dir = GitDir::create(mount_point)?;
     initialize_git_dir(&git_dir.0, ctx, source.commit, None)?;
@@ -797,14 +875,12 @@ pub(crate) fn sync_base_to_commit(
             .output()
             .is_ok_and(|out| out.status.code() == Some(1))
         && run(
-            git(mount_point).args(["read-tree", "-m", "-u", source.commit, new_commit]),
+            git(mount_point).args(["read-tree", "-m", "-u", new_commit]),
             &[0],
         )
         .is_ok()
     {
-        // Two-tree checkout keeps identical entries without statting the whole worktree.
-        // Only use this on a verified immutable base, never after a warm hook that could
-        // have changed tracked files. Both paths still verify the resulting base below.
+        // A one-tree merge reuses unchanged index entries on a verified immutable base.
         fs::write(git_dir.0.join("HEAD"), format!("{new_commit}\n"))?;
     } else {
         // Copied/remounted indexes can have stale stat data even when their contents
@@ -819,6 +895,7 @@ pub(crate) fn sync_base_to_commit(
         new_commit,
         tree_oid,
         new_index_dest,
+        verify_clean,
     )
 }
 
@@ -828,14 +905,16 @@ fn finalize_base_index(
     commit: &str,
     tree_oid: Option<String>,
     dest_index_path: &Path,
+    verify_clean: bool,
 ) -> Result<BaseIndexMetadata> {
     let index_in_git = git_dir.join("index");
     let in_image_index = mount_point.join(BASE_INDEX_IN_IMAGE);
     let _ = fs::remove_file(&in_image_index);
     fast_git::clone_or_copy_file(&index_in_git, &in_image_index)?;
     save_index(&index_in_git, dest_index_path)?;
-    let is_clean = inspect_workspace_git_with_tree(mount_point, commit, tree_oid.as_deref(), false)
-        .is_ok_and(|st| !st.has_unsaved_work());
+    let is_clean = verify_clean
+        && inspect_workspace_git_with_tree(mount_point, commit, tree_oid.as_deref(), None, false)
+            .is_ok_and(|st| !st.has_unsaved_work());
     Ok(BaseIndexMetadata { tree_oid, is_clean })
 }
 
@@ -1018,7 +1097,7 @@ fn initialize_git_dir(
     path: &Path,
     ctx: RepoGitContext<'_>,
     commit: &str,
-    cfg: Option<WorkspaceGitConfig<'_>>,
+    cfg: Option<WorkspaceGitConfig>,
 ) -> Result<()> {
     let host_objects_dir = std::path::absolute(ctx.objects_dir)?;
     let mut alternates = host_objects_dir.as_os_str().as_bytes().to_vec();
@@ -1059,31 +1138,26 @@ fn initialize_git_dir(
         }
     };
     let WorkspaceGitConfig {
-        remote_name,
-        remote_url,
-        remote_push_urls,
+        remotes,
+        upstream,
         user_name,
         user_email,
-    } = cfg.unwrap_or(WorkspaceGitConfig {
-        remote_name: "origin",
-        remote_url: None,
-        remote_push_urls: &[],
-        user_name: None,
-        user_email: None,
-    });
-    let remote_safe = !remote_name.contains(['\r', '\n']);
-    if remote_url.is_some() || !remote_push_urls.is_empty() {
+    } = cfg.unwrap_or_default();
+    for (remote_name, RemoteUrls { urls, push_urls }) in &remotes {
+        let remote_safe = !remote_name.contains(['\r', '\n']);
         let mut remote_lines = String::new();
-        if let Some(url) = remote_url {
-            let fetch = format!("+refs/heads/*:refs/remotes/{remote_name}/*");
+        for url in urls {
             push_cfg(
                 &mut remote_lines,
                 "url",
                 format!("remote.{remote_name}.url"),
                 url,
                 remote_safe,
-                false,
+                true,
             );
+        }
+        if !urls.is_empty() {
+            let fetch = format!("+refs/heads/*:refs/remotes/{remote_name}/*");
             push_cfg(
                 &mut remote_lines,
                 "fetch",
@@ -1092,8 +1166,11 @@ fn initialize_git_dir(
                 remote_safe,
                 false,
             );
+            // Auto-followed tags have no remote-tracking counterpart. Keep branch pulls
+            // lightweight even in repositories with years of release tags.
+            remote_lines.push_str("\ttagOpt = --no-tags\n");
         }
-        for push_url in remote_push_urls {
+        for push_url in push_urls {
             push_cfg(
                 &mut remote_lines,
                 "pushurl",
@@ -1115,7 +1192,7 @@ fn initialize_git_dir(
                 &mut user_lines,
                 "name",
                 "user.name".into(),
-                name,
+                &name,
                 true,
                 false,
             );
@@ -1125,7 +1202,7 @@ fn initialize_git_dir(
                 &mut user_lines,
                 "email",
                 "user.email".into(),
-                email,
+                &email,
                 true,
                 false,
             );
@@ -1137,6 +1214,9 @@ fn initialize_git_dir(
     fs::write(path.join("config"), config_body)?;
     for (key, value, is_add) in deferred_sets {
         set_config(path, &key, &value, is_add)?;
+    }
+    if let Some((branch, remote)) = upstream {
+        set_upstream(path, &branch, &remote)?;
     }
     Ok(())
 }
@@ -1166,6 +1246,16 @@ fn resolve_tree_oid(repo_path: &Path, commit_sha: &str) -> Option<String> {
     )
     .ok()
     .filter(|s| !s.is_empty())
+}
+
+fn set_upstream(git_dir: &Path, branch: &str, remote: &str) -> Result<()> {
+    set_config(git_dir, &format!("branch.{branch}.remote"), remote, false)?;
+    set_config(
+        git_dir,
+        &format!("branch.{branch}.merge"),
+        &format!("refs/heads/{branch}"),
+        false,
+    )
 }
 
 fn set_config(git_dir: &Path, key: &str, value: &str, add: bool) -> Result<()> {
@@ -1273,17 +1363,22 @@ mod tests {
         }
     }
 
-    fn ws_cfg<'a>(
-        info: &'a HostRepoInfo,
-        user_name: Option<&'a str>,
-        user_email: Option<&'a str>,
-    ) -> WorkspaceGitConfig<'a> {
+    fn ws_cfg(
+        info: &HostRepoInfo,
+        user_name: Option<&str>,
+        user_email: Option<&str>,
+    ) -> WorkspaceGitConfig {
         WorkspaceGitConfig {
-            remote_name: "origin",
-            remote_url: info.remote_url.as_deref(),
-            remote_push_urls: &info.remote_push_urls,
-            user_name,
-            user_email,
+            remotes: BTreeMap::from([(
+                "origin".into(),
+                RemoteUrls {
+                    urls: info.remote_url.iter().cloned().collect(),
+                    push_urls: info.remote_push_urls.clone(),
+                },
+            )]),
+            upstream: None,
+            user_name: user_name.map(str::to_owned),
+            user_email: user_email.map(str::to_owned),
         }
     }
 
@@ -1435,6 +1530,7 @@ mod tests {
                     },
                     &next,
                     &idx2,
+                    true,
                 )
                 .unwrap();
                 assert!(meta.is_clean);
@@ -1509,7 +1605,20 @@ mod tests {
         let sha2 = resolve_ref(&host, "HEAD").unwrap();
 
         let idx2 = tmp.path().join("idx2");
-        sync_mount_to_commit(&mount, ctx_of(&info), &idx1, &sha1, &sha2, &idx2).unwrap();
+        let meta = sync_base_to_commit(
+            &mount,
+            ctx_of(&info),
+            BaseSyncSource {
+                index_path: &idx1,
+                commit: &sha1,
+                is_clean: true,
+            },
+            &sha2,
+            &idx2,
+            true,
+        )
+        .unwrap();
+        assert!(meta.is_clean);
 
         assert_eq!(
             fs::read_to_string(mount.join("hello.txt")).unwrap(),
@@ -1525,6 +1634,28 @@ mod tests {
         );
         assert!(!mount.join(".git").exists());
         assert!(idx2.exists());
+        // Warm edits must be restored even for paths identical in both commits.
+        fs::write(mount.join(".gitignore"), "warm edit\n").unwrap();
+        let meta = sync_base_to_commit(
+            &mount,
+            ctx_of(&info),
+            BaseSyncSource {
+                index_path: &idx2,
+                commit: &sha2,
+                is_clean: false,
+            },
+            &sha1,
+            &idx1,
+            false,
+        )
+        .unwrap();
+        assert!(!meta.is_clean);
+        assert!(!mount.join("new_file.txt").exists());
+        assert_eq!(
+            fs::read_to_string(mount.join(".gitignore")).unwrap(),
+            "node_modules/\n"
+        );
+        assert_eq!(fs::read_to_string(mount.join("hello.txt")).unwrap(), "v1\n");
     }
 
     #[test]
@@ -1586,7 +1717,7 @@ mod tests {
             let fast = fast_git::inspect_workspace_fast(&mount, &base, None, true, git)
                 .unwrap()
                 .expect("must exercise the fast path");
-            let slow = inspect_workspace_git_fallback(&mount, &base, true).unwrap();
+            let slow = inspect_workspace_git_fallback(&mount, &base, None, true).unwrap();
             assert_eq!(fast, slow);
             assert_eq!(fast.commits_ahead_of_base, ahead);
             assert_eq!(fast.commits_outside_head, outside);
@@ -1615,6 +1746,46 @@ mod tests {
     }
 
     #[test]
+    fn both_inspectors_require_an_exact_tag_backup_and_count_shared_history_once() {
+        let tmp = TempDir::new().unwrap();
+        let (host, base) = init_repo_with_remote(tmp.path());
+        g(&host, &["tag", "shared"]);
+        g(&host, &["clone", "--shared", ".", "../workspace"]);
+        let ws = tmp.path().join("workspace");
+        g(&ws, &["config", "user.name", "Test"]);
+        g(&ws, &["config", "user.email", "test@bayou.local"]);
+        g(&ws, &["tag", "private-name"]);
+        g(&ws, &["commit", "--allow-empty", "-m", "common"]);
+        g(&ws, &["checkout", "-b", "side"]);
+        g(&ws, &["commit", "--allow-empty", "-m", "side"]);
+        g(&ws, &["tag", "-a", "private", "-m", "keep this"]);
+        g(&ws, &["checkout", "main"]);
+        g(&ws, &["commit", "--allow-empty", "-m", "head"]);
+
+        let inspect = || {
+            [
+                inspect_workspace_git_with_tree(&ws, &base, None, Some(&host), true).unwrap(),
+                inspect_workspace_git_fallback(&ws, &base, Some(&host), true).unwrap(),
+            ]
+        };
+        for status in inspect() {
+            assert_eq!(status.local_tags, 2);
+            assert_eq!(status.commits_ahead_of_base, 3);
+            assert_eq!(status.commits_outside_head, 1);
+        }
+
+        // Once the host has the tag, its history also covers the side branch.
+        g(&host, &["fetch", "../workspace", "--tags"]);
+        g(&host, &["pack-refs", "--all"]);
+        for status in inspect() {
+            assert_eq!(status.local_tags, 0);
+            assert_eq!(status.commits_ahead_of_base, 1);
+            assert_eq!(status.commits_outside_head, 0);
+            assert!(!status.has_work_outside_head());
+        }
+    }
+
+    #[test]
     fn kite_internal_refs_do_not_block_burn_while_user_refs_still_do() {
         let tmp = TempDir::new().unwrap();
         let (host, base_sha) = init_repo_with_remote(tmp.path());
@@ -1640,7 +1811,7 @@ mod tests {
 
         for st in [
             inspect_workspace_git(&host, &base_sha, true).unwrap(),
-            inspect_workspace_git_fallback(&host, &base_sha, true).unwrap(),
+            inspect_workspace_git_fallback(&host, &base_sha, None, true).unwrap(),
         ] {
             assert_eq!(st.commits_ahead_of_base, 0);
             assert_eq!(st.commits_outside_head, 0);
@@ -1651,7 +1822,7 @@ mod tests {
         g(&host, &["notes", "add", "-m", "important note"]);
         for st in [
             inspect_workspace_git(&host, &base_sha, true).unwrap(),
-            inspect_workspace_git_fallback(&host, &base_sha, true).unwrap(),
+            inspect_workspace_git_fallback(&host, &base_sha, None, true).unwrap(),
         ] {
             assert!(st.commits_ahead_of_base >= 1);
             assert!(st.has_unsaved_work());
@@ -1721,7 +1892,8 @@ mod tests {
         )
         .unwrap();
         let inspect = || {
-            inspect_workspace_git_with_tree(&mount, &sha, meta.tree_oid.as_deref(), true).unwrap()
+            inspect_workspace_git_with_tree(&mount, &sha, meta.tree_oid.as_deref(), None, true)
+                .unwrap()
         };
 
         assert!(!inspect().has_unsaved_work());

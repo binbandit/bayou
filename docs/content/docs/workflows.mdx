@@ -32,6 +32,12 @@ bayou go feat/hotfix --ref origin/release-2.4
   `bayou` pins every base generation and workspace starting `--ref` under `refs/bayou/*` in the host repository so host `git gc` never prunes commits needed by active workspaces.
 </Callout>
 
+## Pulling from upstream
+
+New workspaces inherit the host's named remotes. If the host has an `upstream` remote, you can update a feature branch with `git pull --rebase upstream main`. When a host branch already tracks a remote branch of the same name, a new workspace with that branch name also supports plain `git pull`.
+
+Routine pulls and fetches in new workspaces skip tags. If you need release tags, run `git fetch --tags upstream` in both the workspace and the host checkout. See [how Bayou verifies tags](/docs/safety#how-bayou-counts-commits-and-tags).
+
 ## Running Parallel AI Coding Agents
 
 Each workspace gets its own mount path, isolated `.git` state, and deterministic `BAYOU_SLOT` / `BAYOU_PORT` environment variables, so multiple agents can run tests, dev servers, and Git operations side by side without stepping on each other:

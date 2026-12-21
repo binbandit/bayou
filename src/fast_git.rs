@@ -986,6 +986,7 @@ pub fn inspect_workspace_fast(
         mount_point,
         base_commit,
         base_tree_oid,
+        None,
         strict,
         git_cmd_builder,
         worker_count(16),
@@ -996,6 +997,7 @@ pub(crate) fn inspect_workspace_fast_with_workers(
     mount_point: &Path,
     base_commit: &str,
     base_tree_oid: Option<&str>,
+    host_repo: Option<&Path>,
     strict: bool,
     git_cmd_builder: fn(&Path) -> Command,
     workers: usize,
@@ -1228,6 +1230,7 @@ pub(crate) fn inspect_workspace_fast_with_workers(
         &git_dir,
         &head_sha,
         base_commit,
+        host_repo,
         git_cmd_builder,
     )?;
 
@@ -1801,14 +1804,24 @@ pub(crate) struct WorkspaceTags {
 }
 
 impl WorkspaceTags {
-    pub fn read(mount_point: &Path, git_cmd_builder: fn(&Path) -> Command) -> Result<Self> {
+    pub fn read(
+        mount_point: &Path,
+        host_repo: Option<&Path>,
+        git_cmd_builder: fn(&Path) -> Command,
+    ) -> Result<Self> {
         let refs = list_tags(mount_point, git_cmd_builder)?;
-        Self::classify(&mount_point.join(".git"), tag_refs(&refs), git_cmd_builder)
+        Self::classify(
+            &mount_point.join(".git"),
+            tag_refs(&refs),
+            host_repo,
+            git_cmd_builder,
+        )
     }
 
     fn classify<'a>(
         git_dir: &Path,
         tags: impl Iterator<Item = (&'a [u8], &'a str)>,
+        host_repo: Option<&Path>,
         git_cmd_builder: fn(&Path) -> Command,
     ) -> Result<Self> {
         let mut tags = tags.peekable();
@@ -1818,6 +1831,7 @@ impl WorkspaceTags {
         }
         let snapshot = base_tags(git_dir, git_cmd_builder)?;
         let base: HashMap<_, _> = tag_refs(&snapshot).collect();
+        let mut unmatched = Vec::new();
         for (name, oid) in tags {
             if let Some(&original) = base.get(name) {
                 // Even if a tag moved, its original history is still covered.
@@ -1826,7 +1840,23 @@ impl WorkspaceTags {
                     continue;
                 }
             }
-            result.local += 1;
+            unmatched.push((name, oid));
+        }
+        // Only query the host when a workspace fetched tags after its creation.
+        if !unmatched.is_empty()
+            && let Some(host) = host_repo
+        {
+            let current = list_tags(host, git_cmd_builder)?;
+            let current: HashMap<_, _> = tag_refs(&current).collect();
+            for (name, oid) in unmatched {
+                if current.get(name) == Some(&oid) {
+                    result.inherited.insert(oid.to_owned());
+                } else {
+                    result.local += 1;
+                }
+            }
+        } else {
+            result.local = unmatched.len();
         }
         Ok(result)
     }
@@ -1846,11 +1876,21 @@ impl WorkspaceTags {
         &self,
         mount: &Path,
         base: &str,
+        host_repo: Option<&Path>,
         git: fn(&Path) -> Command,
     ) -> Result<(usize, usize)> {
-        let input = self.exclusions();
+        let mut input = self.exclusions();
+        // The host may have fetched or pushed a branch since this workspace was created.
+        if let Some(host) = host_repo {
+            input.extend(run_git_stdout(
+                host,
+                &["for-each-ref", "--format=^%(objectname)", "refs/remotes/"],
+                git,
+            )?);
+        }
         let count = |exclude_head| rev_list(mount, base, exclude_head, git, &input);
-        Ok((count(false)?, count(true)?))
+        let ahead = count(false)?;
+        Ok((ahead, if ahead == 0 { 0 } else { count(true)? }))
     }
 }
 
@@ -1859,6 +1899,7 @@ fn inspect_refs_fast(
     git_dir: &Path,
     head_sha: &str,
     base_commit: &str,
+    host_repo: Option<&Path>,
     git_cmd_builder: fn(&Path) -> Command,
 ) -> Result<(usize, usize, usize, usize)> {
     let (all_refs, saw_unparseable_user_ref) = collect_all_refs(git_dir);
@@ -1882,13 +1923,13 @@ fn inspect_refs_fast(
     };
 
     let tags = if saw_unparseable_user_ref {
-        WorkspaceTags::read(mount_point, git_cmd_builder)?
+        WorkspaceTags::read(mount_point, host_repo, git_cmd_builder)?
     } else {
         let refs = all_refs
             .iter()
             .filter(|(name, _)| name.starts_with("refs/tags/"))
             .map(|(name, oid)| (name.as_bytes(), oid.as_str()));
-        WorkspaceTags::classify(git_dir, refs, git_cmd_builder)?
+        WorkspaceTags::classify(git_dir, refs, host_repo, git_cmd_builder)?
     };
 
     let mut covered_oids: HashSet<&str> = HashSet::new();
@@ -1914,7 +1955,8 @@ fn inspect_refs_fast(
         return Ok((0, 0, stash_count, tags.local));
     }
 
-    let (ahead, outside) = tags.count_unpushed(mount_point, base_commit, git_cmd_builder)?;
+    let (ahead, outside) =
+        tags.count_unpushed(mount_point, base_commit, host_repo, git_cmd_builder)?;
     Ok((ahead, outside, stash_count, tags.local))
 }
 
@@ -1924,7 +1966,7 @@ pub fn rev_list_count_unpushed(
     exclude_head: bool,
     git_cmd_builder: fn(&Path) -> Command,
 ) -> Result<usize> {
-    let input = WorkspaceTags::read(mount_point, git_cmd_builder)?.exclusions();
+    let input = WorkspaceTags::read(mount_point, None, git_cmd_builder)?.exclusions();
     rev_list(
         mount_point,
         base_commit,

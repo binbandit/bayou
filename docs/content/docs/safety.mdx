@@ -13,13 +13,21 @@ Before `bayou burn` (or automatic teardown in `bayou run` and `bayou hook claude
 - **Untracked non-ignored files**
 - **Unpushed commits** ahead of base on `HEAD` or reachable from other local branches, tags, or `refs/notes/*` (internal tool bookkeeping namespaces such as Kite's `refs/kite/*`, `refs/original/*`, `refs/bisect/*`, `refs/prefetch/*`, and `refs/bayou/*` are ignored so workflows like `kt ship` leave a workspace cleanly burnable)
 - **Git stashes** (`refs/stash`)
-- **Local tags** created inside the workspace (`refs/tags/*`)
+- **Local tags** without an exact match in the host checkout or the initial tag snapshot
 - **Initialized Git submodules** inside the workspace that may contain unpublished commits
 - **In-progress Git operations** (rebase including `--autostash`, merge, cherry-pick, revert, or bisect)
 - **Linked Git worktrees** created inside the workspace (`.git/worktrees/*`)
 - **Open processes** holding file handles or working directories inside the mount point
 
 When a check blocks a burn, `bayou` prints an actionable hint telling you exactly what blocked it and how to resolve it (`bayou push`, `bayou burn --save <branch>`, finishing an in-progress rebase, or passing `--force` to discard intentionally).
+
+## How Bayou counts commits and tags
+
+`bayou ls` and `bayou burn` work offline. They exclude commits reachable from the workspace's starting commit, remote-tracking branches in either checkout, and matching host tags. After a pull, a local merge commit or a rebased commit still counts until you push or save it.
+
+Git keeps fetched tags and tags you create in the same place. Bayou compares tag names and object IDs with the host's tags at workspace creation and accepts an exact match with the host's current tags too. Older workspaces without a snapshot use only the current host tags. Changing an annotation creates a different object, even if the tag still points to the same commit.
+
+If you fetched published tags inside the workspace, fetch them in the host checkout too. For example, run `git fetch --tags origin` there, then check `bayou ls` again. A conflicting or workspace-only tag continues to block both ordinary burn and `--save`.
 
 ## What `--save <branch>` Protects
 

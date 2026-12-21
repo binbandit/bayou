@@ -58,8 +58,12 @@ Before `bayou burn` (or automatic cleanup after `bayou run` / `bayou hook claude
 - Staged, unstaged, or untracked non-ignored files
 - Git stashes (`refs/stash`)
 - Unpushed commits on `HEAD`, local branches, or tags
-- New or changed tags, including edited annotations. Fetched tags matching the host's tag names and object IDs at workspace creation are safe to discard. Older workspaces use the host's current tags for comparison.
+- New or changed tags, including edited annotations. Bayou allows an exact match by name and object ID against either the host's current tags or its tags at workspace creation.
 - Open processes holding file handles on the mount
+
+New workspaces inherit named remotes from the host, so you can run `git pull --rebase upstream main` if the host has an `upstream` remote. Branch fetches skip tags by default. Use `git fetch --tags upstream` when you need them.
+
+`bayou ls` and `bayou burn` check local Git data offline. If a workspace already fetched published tags that the host is missing, run `git fetch --tags upstream` in the host checkout (use the remote those tags came from), then retry the burn.
 
 Files matched by `.gitignore` (such as workspace-local edits to an ignored `.env`, build artifacts, or `node_modules`) are intentionally outside Git tracking and are discarded when a workspace is burned.
 

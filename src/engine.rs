@@ -468,22 +468,20 @@ impl<B: StorageBackend> BayouEngine<B> {
             read_only: false,
         };
         // Overlap host Git config lookup & commit pinning with `diskutil image attach`.
-        let (attach_res, (user_name, user_email), pin_res) = std::thread::scope(|scope| {
-            let host_handle = scope.spawn(|| {
-                let identity = git::read_host_user_identity(&repo_snapshot.host_path);
-                let pin =
-                    git::pin_host_commit(&repo_snapshot.host_path, &pin_suffix, &target_commit);
-                (identity, pin)
+        let (attach_res, setup_res) = std::thread::scope(|scope| {
+            let host_handle = scope.spawn(|| -> Result<_> {
+                let config = git::workspace_config(&repo_snapshot, branch_name.as_deref())?;
+                git::pin_host_commit(&repo_snapshot.host_path, &pin_suffix, &target_commit)?;
+                Ok(config)
             });
             let attach_res = self.backend.attach(&attach_spec);
-            let (identity, pin_res) = host_handle.join().unwrap();
-            (attach_res, identity, pin_res)
+            (attach_res, host_handle.join().unwrap())
         });
 
         let vol = match attach_res {
             Ok(v) => v,
             Err(err) => {
-                if pin_res.is_ok() {
+                if setup_res.is_ok() {
                     git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
                 }
                 return Err(err);
@@ -492,13 +490,12 @@ impl<B: StorageBackend> BayouEngine<B> {
 
         let ws_backing =
             ExpectedBacking::workspace(active_gen.base_image.clone(), shadow_path.clone());
-        if let Err(err) = pin_res {
+        let git_config = setup_res.inspect_err(|_| {
             let _ = self
                 .backend
                 .detach(&ws_backing, &vol.mount_point, true, true);
             let _ = fs::remove_file(&shadow_path);
-            return Err(err);
-        }
+        })?;
 
         let host_exclude = host_exclude_path(&repo_snapshot.git_objects_dir);
 
@@ -513,13 +510,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             &active_gen.head_commit,
             &target_commit,
             branch_name.as_deref(),
-            git::WorkspaceGitConfig {
-                remote_name: &repo_snapshot.remote_name,
-                remote_url: repo_snapshot.remote_url.as_deref(),
-                remote_push_urls: &repo_snapshot.remote_push_urls,
-                user_name: user_name.as_deref(),
-                user_email: user_email.as_deref(),
-            },
+            git_config,
         ) {
             git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
             let _ = self
@@ -638,24 +629,17 @@ impl<B: StorageBackend> BayouEngine<B> {
         };
         let _repo_lock = self.store().lock_repo(&repo_name)?;
 
-        let (repo_snapshot, active_gen, layer_id, compact_gen_id) = {
-            let mut guard = self.store().lock()?;
-            let repo = guard
-                .state
-                .repos
-                .get_mut(&repo_name)
-                .ok_or_else(|| BayouError::RepoNotFound(repo_name.clone()))?;
-            let active_gen = repo.active_generation().cloned().ok_or_else(|| {
-                BayouError::State(format!(
-                    "repository '{repo_name}' has no active base generation"
-                ))
-            })?;
-            let layer_id = repo.next_id("sync");
-            let compact_gen_id = repo.next_id("gen");
-            let snapshot = repo.clone();
-            guard.commit()?;
-            (snapshot, active_gen, layer_id, compact_gen_id)
-        };
+        let repo_snapshot = self
+            .store()
+            .load_readonly()?
+            .repos
+            .remove(&repo_name)
+            .ok_or_else(|| BayouError::RepoNotFound(repo_name.clone()))?;
+        let active_gen = repo_snapshot.active_generation().ok_or_else(|| {
+            BayouError::State(format!(
+                "repository '{repo_name}' has no active base generation"
+            ))
+        })?;
 
         let effective = config::resolve_effective_config(
             &self.paths.global_config_path,
@@ -672,14 +656,20 @@ impl<B: StorageBackend> BayouEngine<B> {
             .unwrap_or_else(|| repo_snapshot.base_branch.clone());
 
         // Step 2: Slow external work (fetch, mount, checkout, warm_cmd, optional compact) OUTSIDE global lock!
+        // Git can resolve a short name to a tag before the identically named branch.
+        let branch_ref = if branch.starts_with("refs/") || branch == "HEAD" {
+            branch.clone()
+        } else {
+            format!("refs/heads/{branch}")
+        };
         let new_commit = if repo_snapshot.remote_url.is_some() {
             git::fetch_remote(
                 &repo_snapshot.host_path,
                 &repo_snapshot.remote_name,
-                &branch,
+                &branch_ref,
             )?
         } else {
-            git::resolve_ref(&repo_snapshot.host_path, &branch)?
+            git::resolve_ref(&repo_snapshot.host_path, &branch_ref)?
         };
 
         let prev_commit = active_gen.head_commit.clone();
@@ -696,6 +686,19 @@ impl<B: StorageBackend> BayouEngine<B> {
             });
         }
 
+        // Reserve IDs only when we actually need a new layer. An unchanged sync
+        // needs neither an exclusive state lock nor a durable state rewrite.
+        let (layer_id, compact_gen_id) = {
+            let mut guard = self.store().lock()?;
+            let repo = guard
+                .state
+                .repos
+                .get_mut(&repo_name)
+                .ok_or_else(|| BayouError::RepoNotFound(repo_name.clone()))?;
+            let ids = (repo.next_id("sync"), repo.next_id("gen"));
+            guard.commit()?;
+            ids
+        };
         let sync_mount = self.paths.seed_mount_point(&repo_name, &layer_id);
         let layer_shadow = self.paths.sync_shadow_path(&repo_name, &layer_id);
         let new_index = self.paths.index_path(&repo_name, &layer_id);
@@ -726,6 +729,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                 },
                 &new_commit,
                 &new_index,
+                // A subsequent warm command invalidates any pre-warm clean scan.
+                warm_cmd.is_none(),
             )?;
             if let Some(ref cmd) = warm_cmd {
                 run_shell_command(cmd, &vol.mount_point)?;
@@ -746,7 +751,6 @@ impl<B: StorageBackend> BayouEngine<B> {
                 return Err(err);
             }
         };
-        let sync_is_clean = sync_meta.is_clean && warm_cmd.is_none();
 
         // Optional compaction outside global lock!
         let next_depth = active_gen.depth() + 1;
@@ -808,7 +812,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                         sync_layers: Vec::new(),
                         head_commit: new_commit.clone(),
                         base_tree_oid: sync_meta.tree_oid.clone(),
-                        base_is_clean: sync_is_clean,
+                        base_is_clean: sync_meta.is_clean,
                         index_path: compacted_index,
                         logical_size,
                         created_at_epoch: now,
@@ -829,7 +833,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                     });
                     gen_mut.head_commit = new_commit.clone();
                     gen_mut.base_tree_oid = sync_meta.tree_oid.clone();
-                    gen_mut.base_is_clean = sync_is_clean;
+                    gen_mut.base_is_clean = sync_meta.is_clean;
                     gen_mut.index_path = new_index;
                     (false, gen_mut.depth())
                 };
@@ -1308,6 +1312,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                             &ws.mount_point,
                             &ws.base_commit,
                             base_tree_oid.as_deref(),
+                            Some(&repo.host_path),
                             true,
                         )?;
                         check_status_burnable(&status, key, save_branch.as_deref(), false, false)?;
@@ -1537,6 +1542,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             mount_point,
             &check.ws.base_commit,
             check.base_tree_oid,
+            Some(&check.repo.host_path),
             true,
         )?;
         check_status_burnable(
@@ -1840,6 +1846,10 @@ impl<B: StorageBackend> BayouEngine<B> {
                     &ws.mount_point,
                     &ws.base_commit,
                     base_tree_oid,
+                    state
+                        .repos
+                        .get(&ws.repo)
+                        .map(|repo| repo.host_path.as_path()),
                     false,
                     budget / scans,
                 );
@@ -3352,6 +3362,55 @@ mod tests {
     }
 
     #[test]
+    fn pull_tracks_the_host_branch_and_rebase_counts_only_local_work() {
+        let ctx = TestCtx::new();
+        let ws = ctx.new_ws("main").workspace;
+        let mount = &ws.mount_point;
+        commit_file(mount, "work.txt", "mine", "local change");
+        for version in ["v2", "v3"] {
+            commit_file(&ctx.host, "app.ts", version, version);
+        }
+        run_git(&ctx.host, &["tag", "v3"]);
+        run_git(&ctx.host, &["push", "origin", "main", "--tags"]);
+        run_git(mount, &["pull", "--rebase"]);
+        assert_eq!(git_output(mount, &["tag", "--list"]), "");
+        assert_eq!(fs::read_to_string(mount.join("app.ts")).unwrap(), "v3");
+
+        // Pruning a workspace tracking ref must not count history still tracked by the host.
+        run_git(mount, &["update-ref", "-d", "refs/remotes/origin/main"]);
+        let views = ctx.engine.list_workspaces(None, false).unwrap();
+        let status = views[0].git_status.as_ref().unwrap();
+        assert_eq!(status.commits_ahead_of_base, 1);
+        assert_eq!(status.commits_outside_head, 0);
+        assert!(matches!(
+            ctx.burn("main"),
+            Err(BayouError::DirtyWorkspace { .. })
+        ));
+        let saved = ctx.burn_save("main", "recovered", false).unwrap();
+        assert_eq!(saved.saved_commit.as_ref(), Some(&status.head_sha));
+    }
+
+    #[test]
+    fn branch_operations_disambiguate_tags_with_the_same_name() {
+        let ctx = TestCtx::uninit();
+        run_git(&ctx.host, &["tag", "main"]);
+        run_git(&ctx.host, &["push", "origin", "refs/tags/main"]);
+        let init = ctx.init(&ctx.host, None).unwrap();
+        assert_eq!(init.repo.base_branch, "main");
+        let next = commit_file(&ctx.host, "new.txt", "v2", "advance main");
+        run_git(&ctx.host, &["push", "origin", "refs/heads/main"]);
+        assert_eq!(ctx.sync().new_commit, next);
+
+        let ws = ctx.new_ws("topic").workspace;
+        run_git(&ws.mount_point, &["tag", "topic"]);
+        assert_eq!(ctx.push("topic").unwrap().branch, "topic");
+        assert_eq!(
+            git_output(&ctx.remote, &["rev-parse", "refs/heads/topic"]),
+            next
+        );
+    }
+
+    #[test]
     fn full_engine_lifecycle_sync_compaction_and_gc() {
         let ctx = TestCtx::uninit();
         // Dirty host before init -> base image must still be pristine HEAD!
@@ -3398,6 +3457,10 @@ mod tests {
         run_git(&ctx.host, &["push", "-q", "origin", "main"]);
         let s1 = ctx.sync();
         assert!(s1.updated && !s1.compacted && s1.sync_depth == 1);
+
+        let state_before = ctx.engine.store().load_readonly().unwrap();
+        assert!(!ctx.sync().updated);
+        assert_eq!(ctx.engine.store().load_readonly().unwrap(), state_before);
 
         commit_file(
             &ctx.host,

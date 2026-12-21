@@ -214,6 +214,55 @@ fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str) -> String {
 }
 
 #[test]
+fn pull_and_fetch_tags_preserve_only_unpublished_work() {
+    let h = E2eHarness::new();
+    git(
+        &h.host_repo,
+        &["remote", "add", "upstream", "../origin.git"],
+    );
+    h.bayou_ok(&h.host_repo, &["init"]);
+    let ws = h.new_ws("topic");
+
+    commit_file(&h.host_repo, "new.txt", "upstream\n", "upstream");
+    git(&h.host_repo, &["tag", "latest"]);
+    git(&h.host_repo, &["checkout", "--detach"]);
+    git(&h.host_repo, &["commit", "--allow-empty", "-m", "tag only"]);
+    git(&h.host_repo, &["tag", "-a", "release", "-m", "published"]);
+    git(&h.host_repo, &["checkout", "main"]);
+    git(&h.host_repo, &["push", "origin", "main", "--tags"]);
+
+    git(&ws, &["pull", "--ff-only", "upstream", "main"]);
+    git(&ws, &["fetch", "upstream"]);
+    assert_eq!(git(&ws, &["tag", "-l"]), "");
+    assert_eq!(
+        fs::read_to_string(ws.join("new.txt")).unwrap(),
+        "upstream\n"
+    );
+    git(&ws, &["fetch", "--tags", "upstream"]);
+    assert_eq!(git(&ws, &["tag", "-l"]), "latest\nrelease");
+    git(&ws, &["pack-refs", "--all"]);
+
+    let status = || h.bayou_json(&h.host_repo, &["ls"])[0]["git_status"].clone();
+    let clean = status();
+    assert_eq!(clean["local_tags"], 0);
+    assert_eq!(clean["commits_ahead_of_base"], 0);
+    assert_eq!(clean["commits_outside_head"], 0);
+
+    // Same name and commit, different annotation. The loose ref overrides the packed one.
+    git(&ws, &["tag", "-fa", "release", "-m", "local", "release^{}"]);
+    assert_eq!(status()["local_tags"], 1);
+    h.bayou_err_json(&h.host_repo, &["burn", "topic"], 3);
+    h.bayou_err_json(&h.host_repo, &["burn", "topic", "--save", "saved"], 3);
+    git(&ws, &["tag", "-d", "release"]);
+
+    commit_file(&ws, "own.txt", "work\n", "local");
+    assert_eq!(status()["commits_ahead_of_base"], 1);
+    h.bayou_err_json(&h.host_repo, &["burn", "topic"], 3);
+    h.bayou_ok(&h.host_repo, &["push", "topic"]);
+    h.bayou_ok(&h.host_repo, &["burn", "topic"]);
+}
+
+#[test]
 fn real_macos_asif_end_to_end_lifecycle_and_safety() {
     let h = E2eHarness::new();
 
