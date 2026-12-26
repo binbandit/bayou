@@ -10,7 +10,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::Result;
@@ -89,10 +89,7 @@ impl Workspace<'_> {
         if obviously_clean {
             return Ok(Unpublished {
                 tags: tags.local,
-                seen: tips
-                    .intersection(&tracked)
-                    .map(ToString::to_string)
-                    .collect(),
+                seen: self.lasting(tips.intersection(&tracked).copied(), remotes()),
                 ..Default::default()
             });
         }
@@ -106,12 +103,11 @@ impl Workspace<'_> {
                 commits = self.not_reachable_from(&commits, &negated(&fetched))?;
             }
         }
-        let seen = tips
+        let published = tips
             .into_iter()
             .chain(candidates.iter().map(String::as_str))
-            .filter(|oid| tracked.contains(oid) || fetched.contains(*oid))
-            .map(str::to_owned)
-            .collect();
+            .filter(|oid| tracked.contains(oid) || fetched.contains(*oid));
+        let seen = self.lasting(published, remotes());
         // Last, because `seen` must not include a commit that only the host is holding on to.
         if let Some(host) = self.host {
             self.drop_commits_in_host(host, &mut commits)?;
@@ -277,15 +273,37 @@ impl Workspace<'_> {
         fast_git::walk_files(&git_dir.join("logs/refs/heads"), &mut |path, _| {
             read_log(path, &mut keep_fetched);
         });
-        if let Ok(raw) = fs::read(git_dir.join("FETCH_HEAD")) {
-            published.extend(
-                String::from_utf8_lossy(&raw)
-                    .lines()
-                    .filter_map(|line| remotes.fetch_head_oid(line))
-                    .map(str::to_owned),
-            );
-        }
+        published.extend(self.last_fetch(remotes, true));
         published
+    }
+
+    /// Commits the last fetch took from a real remote, or from anywhere else.
+    fn last_fetch(&self, remotes: &Remotes, external: bool) -> HashSet<String> {
+        let raw = fs::read(self.mount.join(".git/FETCH_HEAD")).unwrap_or_default();
+        String::from_utf8_lossy(&raw)
+            .lines()
+            .filter_map(parse_fetch_head)
+            .filter(|(_, source)| remotes.contains(source) == external)
+            .map(|(oid, _)| oid.to_owned())
+            .collect()
+    }
+
+    /// The published commits that are safe to `remember`. A remote's address can change after a
+    /// fetch, so its branch may still hold commits that came from a workspace.
+    fn lasting<'o>(
+        &self,
+        published: impl Iterator<Item = &'o str>,
+        remotes: &Remotes,
+    ) -> Vec<String> {
+        let mut published = published.peekable();
+        if published.peek().is_none() {
+            return Vec::new();
+        }
+        let doubtful = self.last_fetch(remotes, false);
+        published
+            .filter(|oid| !doubtful.contains(*oid))
+            .map(str::to_owned)
+            .collect()
     }
 
     fn classify_tags<'r>(&self, refs: &Refs, remotes: &impl Fn() -> &'r Remotes) -> Result<Tags> {
@@ -524,17 +542,17 @@ impl Remotes {
             None => stored && self.workspaces.is_empty(),
         }
     }
+}
 
-    /// `<oid> TAB [not-for-merge] TAB [branch 'main' of ]<url>`
-    fn fetch_head_oid<'a>(&self, line: &'a str) -> Option<&'a str> {
-        let mut fields = line.splitn(3, '\t');
-        let oid = fields.next().filter(|oid| is_hex_oid(oid))?;
-        let description = fields.nth(1)?;
-        let source = description
-            .rsplit_once(" of ")
-            .map_or(description, |(_, url)| url);
-        self.contains(source).then_some(oid)
-    }
+/// The commit and source in `<oid> TAB [not-for-merge] TAB [branch 'main' of ]<url>`.
+fn parse_fetch_head(line: &str) -> Option<(&str, &str)> {
+    let mut fields = line.splitn(3, '\t');
+    let oid = fields.next().filter(|oid| is_hex_oid(oid))?;
+    let description = fields.nth(1)?;
+    let source = description
+        .rsplit_once(" of ")
+        .map_or(description, |(_, url)| url);
+    Some((oid, source))
 }
 
 /// Git drops a trailing slash and `.git` when it writes FETCH_HEAD.
@@ -553,14 +571,27 @@ fn is_outside_workspaces(mount: &Path, url: &str) -> bool {
     // Git also accepts the path without its `.git` suffix.
     let found = fs::canonicalize(mount.join(path))
         .or_else(|_| fs::canonicalize(mount.join(format!("{path}.git"))));
-    let (Ok(mount), Ok(path)) = (fs::canonicalize(mount), found) else {
+    let git_dir = found.ok().and_then(|repo| find_git_dir(&repo));
+    let (Ok(mount), Some(git_dir)) = (fs::canonicalize(mount), git_dir) else {
         return false;
     };
-    let is_repo = path.join("HEAD").is_file() || path.join(".git").is_dir();
-    is_repo
-        && !path
-            .ancestors()
-            .any(|dir| dir == mount || dir.join(".git").join(BASE_TAGS).exists())
+    !git_dir
+        .ancestors()
+        .any(|dir| dir == mount || dir.join(".git").join(BASE_TAGS).exists())
+}
+
+/// Where a repository keeps its objects. A linked worktree has a `.git` file that points there.
+fn find_git_dir(repo: &Path) -> Option<PathBuf> {
+    let dot_git = repo.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if let Ok(link) = fs::read_to_string(&dot_git) {
+        repo.join(link.strip_prefix("gitdir: ")?.trim_end())
+    } else {
+        repo.to_owned()
+    };
+    let git_dir = fs::canonicalize(git_dir).ok()?;
+    git_dir.join("HEAD").is_file().then_some(git_dir)
 }
 
 fn is_network_url(source: &str) -> bool {
@@ -684,9 +715,9 @@ mod tests {
 
         let oid = "a".repeat(40);
         let fetched = |source: &str| {
-            remotes
-                .fetch_head_oid(&format!("{oid}\t\t{source}"))
-                .is_some()
+            let line = format!("{oid}\t\t{source}");
+            let (found, source) = parse_fetch_head(&line).unwrap();
+            found == oid && remotes.contains(source)
         };
         assert!(fetched("branch 'main' of /srv/mono"));
         assert!(fetched(
