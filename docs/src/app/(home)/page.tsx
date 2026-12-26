@@ -151,21 +151,21 @@ export default function HomePage() {
             <div className="stat-cell">
               <div className="stat-label">workspace spawn</div>
               <div className="stat-figure">
-                ~590<span className="stat-unit">ms</span>
+                ~400<span className="stat-unit">ms</span>
               </div>
               <div className="stat-subtitle">flat from 10 to 1M files</div>
             </div>
             <div className="stat-cell">
               <div className="stat-label">vs git worktree, 1M files</div>
               <div className="stat-figure">
-                119<span className="stat-unit">x faster</span>
+                170<span className="stat-unit">x faster</span>
               </div>
-              <div className="stat-subtitle">0.59s vs 70.6s</div>
+              <div className="stat-subtitle">0.41s vs 69.2s</div>
             </div>
             <div className="stat-cell">
               <div className="stat-label">writes in a fresh workspace</div>
               <div className="stat-figure">
-                ~1.4<span className="stat-unit">GB/s</span>
+                ~1.6<span className="stat-unit">GB/s</span>
               </div>
               <div className="stat-subtitle">
                 native APFS, no FUSE/NFS, zero sudo
@@ -280,10 +280,10 @@ export default function HomePage() {
                 </span>
               </h2>
               <p className="benchmarks-intro">
-                Measured on an M4 Max. bayou spawns a workspace in under 0.6s
-                and burns it in 0.46s up to 100k files (1.9s at a million). git
-                worktree checks out every file, taking 7s at 100k files and 71s
-                at a million.
+                Measured on an M4 Max. bayou spawns a workspace in about 0.4s
+                and burns an untouched one in 0.15s, even with a million files.
+                git worktree checks out every file, taking 6.5s at 100k files
+                and 69s at a million.
               </p>
             </div>
 
@@ -296,14 +296,14 @@ export default function HomePage() {
                       <div className="bar-track">
                         <div className="bar-fill git-bar">
                           <span>git worktree</span>
-                          <span>70.6s</span>
+                          <span>69.2s</span>
                         </div>
                       </div>
                     </div>
                     <div className="bar-row">
                       <div className="bar-track">
                         <div className="bar-fill bayou-bar" />
-                        <span className="bar-meta-outside">bayou 0.59s</span>
+                        <span className="bar-meta-outside">bayou 0.41s</span>
                       </div>
                     </div>
                   </div>
@@ -315,7 +315,7 @@ export default function HomePage() {
                     className="line-chart-svg"
                     viewBox="0 0 440 150"
                     role="img"
-                    aria-label="Line chart, log scales: git worktree add climbs from 0.02s at 10 files to 70.6s at a million, while bayou new stays between 0.54s and 0.60s"
+                    aria-label="Line chart, log scales: git worktree add climbs from 0.04s at 10 files to 69.2s at a million, while bayou new stays between 0.34s and 0.41s"
                   >
                     <g stroke="#3b4341" strokeWidth="1">
                       <line x1="40" y1="15" x2="390" y2="15" />
@@ -361,26 +361,26 @@ export default function HomePage() {
                     <path
                       className="chart-curve"
                       stroke="#394642"
-                      d="M 40 126.6 L 180 105.1 L 250 79.1 L 320 49.6 L 390 19.5"
+                      d="M 40 118.0 L 180 105.2 L 250 80.5 L 320 50.7 L 390 19.8"
                     />
                     <path
                       className="chart-curve"
                       stroke="#58b79f"
-                      d="M 40 82.4 L 180 82.4 L 250 81.7 L 320 83.0 L 390 81.9"
+                      d="M 40 88.5 L 180 89.1 L 250 88.2 L 320 87.8 L 390 86.7"
                     />
                     <g className="chart-dots" fill="#394642">
-                      <circle cx="40" cy="126.6" r="2.5" />
-                      <circle cx="180" cy="105.1" r="2.5" />
-                      <circle cx="250" cy="79.1" r="2.5" />
-                      <circle cx="320" cy="49.6" r="2.5" />
-                      <circle cx="390" cy="19.5" r="2.5" />
+                      <circle cx="40" cy="118.0" r="2.5" />
+                      <circle cx="180" cy="105.2" r="2.5" />
+                      <circle cx="250" cy="80.5" r="2.5" />
+                      <circle cx="320" cy="50.7" r="2.5" />
+                      <circle cx="390" cy="19.8" r="2.5" />
                     </g>
                     <g className="chart-dots" fill="#58b79f">
-                      <circle cx="40" cy="82.4" r="2.5" />
-                      <circle cx="180" cy="82.4" r="2.5" />
-                      <circle cx="250" cy="81.7" r="2.5" />
-                      <circle cx="320" cy="83.0" r="2.5" />
-                      <circle cx="390" cy="81.9" r="2.5" />
+                      <circle cx="40" cy="88.5" r="2.5" />
+                      <circle cx="180" cy="89.1" r="2.5" />
+                      <circle cx="250" cy="88.2" r="2.5" />
+                      <circle cx="320" cy="87.8" r="2.5" />
+                      <circle cx="390" cy="86.7" r="2.5" />
                     </g>
                     <text
                       x="398"
@@ -393,7 +393,7 @@ export default function HomePage() {
                     </text>
                     <text
                       x="398"
-                      y="85"
+                      y="91"
                       fill="#58b79f"
                       fontFamily="var(--font-mono)"
                       fontSize="12"

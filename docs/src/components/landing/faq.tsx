@@ -6,7 +6,7 @@ import { cn } from "@/lib/cn";
 const questions = [
   {
     q: "What is bayou?",
-    a: "bayou is an open-source Rust CLI that creates O(1) copy-on-write ephemeral Git workspaces from a single warm base image - including source, node_modules, build caches, and .env - in about 0.6s.",
+    a: "bayou is an open-source Rust CLI that creates O(1) copy-on-write ephemeral Git workspaces from a single warm base image - including source, node_modules, build caches, and .env - in about 0.4s.",
   },
   {
     q: "How is bayou different from git worktree?",
