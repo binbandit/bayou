@@ -115,11 +115,11 @@ impl BayouPaths {
             .join(format!("{ckpt_id}.shadow"))
     }
 
-    /// Replacement writable shadow for a forked parent, kept in the monotonic checkpoint namespace
-    /// so it can never collide with user-named workspace shadow files.
-    pub fn fork_live_shadow_path(&self, repo: &str, rev_id: &str) -> PathBuf {
+    /// Replacement writable shadow for a forked parent. Kept with the checkpoints, so it can't
+    /// collide with a workspace's own, and never reused either.
+    pub fn fork_live_shadow_path(&self, repo: &str, instance_id: &str) -> PathBuf {
         self.repo_checkpoints_dir(repo)
-            .join(format!("{rev_id}.shadow"))
+            .join(format!("fork-live-{instance_id}.shadow"))
     }
 
     /// Unique mountpoint per workspace (readable in prompts/editors and immune to slot-reuse aliasing).

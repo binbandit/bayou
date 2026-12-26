@@ -8,11 +8,12 @@ use std::time::Duration;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{self, StorageBackend};
+use crate::backend::{self, ExpectedBacking, StorageBackend};
 use crate::config;
 use crate::engine::{
-    BayouEngine, BurnOptions, CreateWorkspaceOptions, CreateWorkspaceResult, ForkOptions,
-    InitOptions, PushOptions, RunOptions, SyncOptions, resolve_repo_name, resolve_workspace_key,
+    Background, BayouEngine, BurnOptions, CreateWorkspaceOptions, CreateWorkspaceResult,
+    ForkOptions, InitOptions, PushOptions, RunOptions, SyncOptions, resolve_repo_name,
+    resolve_workspace_key,
 };
 use crate::error::BayouError;
 use crate::paths::{BayouPaths, PrivateTempDir};
@@ -292,6 +293,10 @@ pub enum Commands {
     /// Internal helper started in the background to keep spare workspaces ready
     #[command(name = "__refill-spares", hide = true)]
     RefillSpares { repo: String },
+
+    /// Internal helper started in the background to eject a burned workspace
+    #[command(name = "__eject", hide = true)]
+    Eject { image: PathBuf, shadow: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -483,7 +488,10 @@ fn argv_requests_json(args: &[std::ffi::OsString]) -> bool {
 fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
     let cwd = std::env::current_dir()?;
     let engine = BayouEngine::new(BayouPaths::resolve()?, backend::default_backend())
-        .with_spares(start_refill);
+        .with_background(Background {
+            refill: start_refill,
+            eject: start_eject,
+        });
     let (json, quiet) = (cli.json, cli.quiet);
     let out_ui = Palette::stdout();
     let err_ui = Palette::stderr();
@@ -1177,29 +1185,51 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             engine.refill_spares(&repo)?;
             Ok(ExitCode::SUCCESS)
         }
+
+        Commands::Eject { image, shadow } => {
+            let backing = ExpectedBacking::workspace(image, shadow);
+            engine.backend.eject(&backing, true)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
 /// Best effort: without a spare, the next `bayou new` just takes longer.
 fn start_refill(paths: &BayouPaths, repo: &str) {
-    let start = || {
-        Command::new(std::env::current_exe()?)
+    let _ = background_command().and_then(|mut command| {
+        command
             .args(["__refill-spares", repo])
             .env("BAYOU_HOME", std::path::absolute(&paths.root)?)
             .env(
                 "BAYOU_CONFIG",
                 std::path::absolute(&paths.global_config_path)?,
             )
-            // Neither a folder nor a pipe of the caller's may be kept in use.
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // Survive Ctrl-C in the terminal that ran the command.
-            .process_group(0)
             .spawn()
-    };
-    let _: io::Result<_> = start();
+    });
+}
+
+fn start_eject(backing: &ExpectedBacking) -> io::Result<()> {
+    let shadow = backing.top_shadow.as_deref().map(std::path::absolute);
+    background_command()?
+        .arg("__eject")
+        .arg(std::path::absolute(&backing.base_image)?)
+        .args(shadow.transpose()?)
+        .spawn()
+        .map(drop)
+}
+
+/// Bayou itself, set up to keep running after this process and the terminal it is in are done.
+fn background_command() -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        // Neither a folder nor a pipe of the caller's may be kept in use.
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Survive Ctrl-C.
+        .process_group(0);
+    Ok(command)
 }
 
 /// Compute `[host_dir, rewritten_argv...]` when `cwd` is inside a workspace targeted by `raw_args`.
@@ -1778,6 +1808,7 @@ mod tests {
             pending_shadows: Vec::new(),
             generation_id: "gen-1".into(),
             base_commit: "abc".into(),
+            pinned: false,
             clean_vol_modtime: None,
             owner_pid: None,
             created_at_epoch: 1,

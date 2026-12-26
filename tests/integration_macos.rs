@@ -6,6 +6,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 // DiskImages operations can intermittently fail while other tests create/attach images.
@@ -472,6 +473,52 @@ fn burn_is_not_fooled_by_evidence_that_only_looks_external() {
     )
     .unwrap();
     h.bayou_ok(&h.host_repo, &["burn", "pointer"]);
+}
+
+#[test]
+fn gits_file_monitor_and_open_files_do_not_leave_a_volume_behind() {
+    let h = E2eHarness::new();
+    h.bayou_ok(&h.host_repo, &["init"]);
+    let attached = |shadow: &str| {
+        let info = Command::new("/usr/bin/hdiutil").arg("info").output();
+        let info = info.unwrap();
+        assert!(info.status.success(), "{info:?}");
+        String::from_utf8_lossy(&info.stdout).contains(shadow)
+    };
+    let shadow_of = |name: &str| {
+        let ws = &h.state()["workspaces"][format!("monorepo/{name}")];
+        ws["shadow_path"].as_str().unwrap().to_owned()
+    };
+    let assert_ejected = |shadow: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while attached(shadow) {
+            assert!(Instant::now() < deadline, "{shadow} is still attached");
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+
+    // Git keeps this process running inside the workspace, but it is nobody's work.
+    let ws = h.new_ws("monitored");
+    let shadow = shadow_of("monitored");
+    git(&ws, &["-c", "core.fsmonitor=true", "status"]);
+    git(&ws, &["fsmonitor--daemon", "status"]);
+    assert!(attached(&shadow));
+    h.bayou_ok(&h.host_repo, &["burn", "monitored"]);
+    assert_ejected(&shadow);
+
+    // A program using the workspace blocks burn, and `--force` stops it.
+    let ws = h.new_ws("in-use");
+    let shadow = shadow_of("in-use");
+    let mut program = Command::new("/bin/sleep")
+        .arg("60")
+        .current_dir(&ws)
+        .spawn()
+        .unwrap();
+    h.bayou_err_json(&h.host_repo, &["burn", "in-use"], 6);
+    assert!(attached(&shadow));
+    h.bayou_ok(&h.host_repo, &["burn", "in-use", "--force"]);
+    assert!(!program.wait().unwrap().success() && !ws.exists());
+    assert_ejected(&shadow);
 }
 
 /// Change a file only through a memory map, which updates no timestamp until it is flushed.

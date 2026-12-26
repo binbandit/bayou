@@ -227,6 +227,7 @@ mod tests {
             pending_shadows: vec![],
             generation_id: "gen-1".into(),
             base_commit: "abc".into(),
+            pinned: false,
             clean_vol_modtime: None,
             owner_pid: None,
             created_at_epoch: 1,

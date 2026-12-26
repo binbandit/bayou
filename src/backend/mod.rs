@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use crate::error::Result;
+use crate::error::{BayouError, Result};
 
 #[cfg(target_os = "macos")]
 pub mod macos_asif;
@@ -24,10 +24,9 @@ pub struct AttachedVolume {
 
 /// Handle representing a live workspace mount that has been unmounted from its original path and
 /// remounted strictly read-only at a private `inspect_mount` without detaching the underlying
-/// block device. Callers must conclude with `finalize_frozen_mount` or `restore_frozen_mount`.
+/// block device. Callers must conclude with `release_frozen_mount` or `restore_frozen_mount`.
 #[derive(Debug, Clone)]
 pub struct FrozenMountHandle {
-    pub whole_disk: String,
     pub slice_dev: String,
     pub original_mount: PathBuf,
     pub inspect_mount: PathBuf,
@@ -112,9 +111,25 @@ pub trait StorageBackend: Send + Sync {
     /// Move a mounted volume to `to`, an unused name in the same folder, without unmounting it.
     fn rename_mount(&self, from: &Path, to: &Path) -> Result<()>;
 
-    /// Eject the image with this backing wherever it is mounted, or even if it is not. Fails if
-    /// anything is using it, and succeeds if it is not attached.
-    fn eject(&self, expected: &ExpectedBacking) -> Result<()>;
+    /// Eject the image with this backing wherever it is mounted, or even if it is not. Succeeds if
+    /// it is not attached. Without `force`, fails if anything is using it.
+    fn eject(&self, expected: &ExpectedBacking, force: bool) -> Result<()>;
+
+    /// The device mounted at `mount_point`. Read it before checking `mount_status`: if that is still
+    /// the device later on, it is the volume that was checked. `None` if the backend can't unmount a
+    /// volume without detaching its image.
+    fn mounted_device(&self, _mount_point: &Path) -> Option<String> {
+        None
+    }
+
+    /// Unmount `device`, stopping whatever uses it, but leave its image attached for `eject`. Fails
+    /// if something else is mounted at `mount_point`, and succeeds if nothing is.
+    fn force_unmount(&self, _device: &str, mount_point: &Path) -> Result<()> {
+        Err(BayouError::Backend(format!(
+            "cannot unmount {} without detaching it",
+            mount_point.display()
+        )))
+    }
 
     /// Detach a mounted volume after verifying it is backed by `expected`.
     /// When `kill_open_processes` is true, terminates processes holding open file handles under
@@ -170,8 +185,10 @@ pub trait StorageBackend: Send + Sync {
     /// Optionally freeze a live workspace mount in place: unmount `mount_point` cleanly without
     /// detaching the underlying block device, then remount the same volume strictly read-only at
     /// `inspect_mount`. Returns `Ok(None)` if unsupported (caller falls back to detach + attach).
+    /// Fails if something other than `device` is mounted at `mount_point`.
     fn freeze_mount_readonly(
         &self,
+        _device: &str,
         _expected: &ExpectedBacking,
         _mount_point: &Path,
         _inspect_mount: &Path,
@@ -179,16 +196,10 @@ pub trait StorageBackend: Send + Sync {
         Ok(None)
     }
 
-    /// Permanently tear down a frozen mount handle: unmount `inspect_mount`, detach `whole_disk`,
-    /// and remove empty mount directories.
-    fn finalize_frozen_mount(&self, _handle: FrozenMountHandle) -> Result<()> {
+    /// Unmount a frozen volume and remove its empty mount folders, but leave its image attached for
+    /// `eject`.
+    fn release_frozen_mount(&self, _handle: FrozenMountHandle) -> Result<()> {
         Ok(())
-    }
-
-    /// Tear down a frozen mount whose shadow is about to be deleted. The volume is unmounted when
-    /// this returns, but the device may still be going away, so its files must not be reused.
-    fn discard_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
-        self.finalize_frozen_mount(handle)
     }
 
     /// Restore a frozen mount handle back to `original_mount` read-write (used when frozen

@@ -529,12 +529,17 @@ pub fn warm_file_cache(mount_point: &Path, host_objects_dir: &Path, base_index_p
             .env("GIT_INDEX_FILE", base_index_path)
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
-            // A file system monitor would keep running and hold the volume open.
-            .args(["-c", "core.fsmonitor=false"])
             .args(["-c", "core.checkStat=minimal"])
             .args(["status", "--porcelain", "--no-renames"]),
         &[0],
     );
+}
+
+/// Stop the file system monitor Git runs in a workspace with `core.fsmonitor` on, and return whether
+/// there was one. It only makes `git status` faster, and Git starts it again when it needs to.
+pub fn stop_file_monitor(mount_point: &Path) -> bool {
+    mount_point.join(".git/fsmonitor--daemon.ipc").exists()
+        && run(git(mount_point).args(["fsmonitor--daemon", "stop"]), &[0]).is_ok()
 }
 
 /// Inspect a workspace's Git state. Pass `strict = true` before destructive burn checks so
@@ -1040,6 +1045,9 @@ fn git(path: &Path) -> Command {
         command.env_remove(key);
     }
     command.arg("-C").arg(path);
+    // Git's file system monitor keeps running and holds the volume open, so never start it. Nor
+    // should a check that decides whether work can be deleted rely on what it saw.
+    command.args(["-c", "core.fsmonitor=false"]);
     #[cfg(test)]
     command
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1420,10 +1428,7 @@ fn refresh_index(mount: &Path) -> Result<()> {
 
 fn checkout(mount: &Path, commit: &str) -> Result<()> {
     run(
-        git(mount)
-            // Git's file system monitor would keep running and hold the volume open.
-            .args(["-c", "core.fsmonitor=false"])
-            .args(["checkout", "--detach", "--force", commit]),
+        git(mount).args(["checkout", "--detach", "--force", commit]),
         &[0],
     )?;
     Ok(())

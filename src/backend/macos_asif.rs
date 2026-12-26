@@ -3,9 +3,8 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -158,10 +157,29 @@ impl StorageBackend for AsifShadowBackend {
         Ok(())
     }
 
-    fn eject(&self, expected: &ExpectedBacking) -> Result<()> {
-        if let Some(disk) = attached_disk(expected)? {
-            run(Command::new(HDIUTIL).arg("detach").arg(disk))?;
+    fn eject(&self, expected: &ExpectedBacking, force: bool) -> Result<()> {
+        match attached_disk(expected)? {
+            Some(disk) => detach_target(OsStr::new(&disk), expected, None, force),
+            None => Ok(()),
         }
+    }
+
+    fn mounted_device(&self, mount_point: &Path) -> Option<String> {
+        statfs_mount_device(mount_point)
+    }
+
+    fn force_unmount(&self, device: &str, mount_point: &Path) -> Result<()> {
+        // Read before checking the device, so nothing mounted here later is mistaken for it.
+        let dev = mounted_dev(mount_point);
+        if still_mounted(device, mount_point)? && unmount_path(mount_point, false).is_err() {
+            if let Some(dev) = dev {
+                terminate_open_processes(mount_point, dev);
+            }
+            if still_mounted(device, mount_point)? && unmount_path(mount_point, false).is_err() {
+                unmount_path(mount_point, true)?;
+            }
+        }
+        let _ = fs::remove_dir(mount_point);
         Ok(())
     }
 
@@ -367,21 +385,14 @@ impl StorageBackend for AsifShadowBackend {
 
     fn freeze_mount_readonly(
         &self,
+        device: &str,
         expected: &ExpectedBacking,
         mount_point: &Path,
         inspect_mount: &Path,
     ) -> Result<Option<FrozenMountHandle>> {
-        if !check_mount_boundary(mount_point)? {
+        if !still_mounted(device, mount_point)? {
             return Ok(None);
         }
-        let Some(slice_dev) = statfs_mount_device(mount_point) else {
-            return Ok(None);
-        };
-        let target = verify_expected_mounted_disk(mount_point, expected)?;
-        let Some(whole_disk) = target.to_str().filter(|s| s.starts_with("/dev/disk")) else {
-            return Ok(None);
-        };
-        let whole_disk = whole_disk.to_string();
 
         // Cleanly unmount the live APFS volume WITHOUT detaching the underlying ASIF disk device.
         // Never use MNT_FORCE here so any process holding an open FD causes a clean EBUSY failure.
@@ -408,6 +419,10 @@ impl StorageBackend for AsifShadowBackend {
                         ),
                     });
                 }
+                // Finding the processes can take a while.
+                if !still_mounted(device, mount_point)? {
+                    return Ok(None);
+                }
                 run(Command::new(DISKUTIL).arg("unmount").arg(mount_point)).map_err(|e| {
                     BayouError::Backend(format!(
                         "could not cleanly unmount {} for frozen verification: {e}",
@@ -422,52 +437,26 @@ impl StorageBackend for AsifShadowBackend {
             }
         }
 
-        if let Err(err) = mount_apfs_device(&slice_dev, inspect_mount, true) {
+        if let Err(err) = mount_apfs_device(device, inspect_mount, true) {
             let _ = fs::remove_dir(inspect_mount);
-            if mount_apfs_device(&slice_dev, mount_point, false).is_err() {
-                let _ = detach_target(OsStr::new(&whole_disk), expected, None, true);
+            if mount_apfs_device(device, mount_point, false).is_err() {
+                let _ = self.eject(expected, true);
                 let _ = fs::remove_dir(mount_point);
             }
             return Err(err);
         }
 
         Ok(Some(FrozenMountHandle {
-            whole_disk,
-            slice_dev,
+            slice_dev: device.to_owned(),
             original_mount: mount_point.to_path_buf(),
             inspect_mount: inspect_mount.to_path_buf(),
             backing: expected.clone(),
         }))
     }
 
-    fn finalize_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
-        unmount_and_remove(&handle.inspect_mount);
-        detach_target(OsStr::new(&handle.whole_disk), &handle.backing, None, true)?;
-        let _ = fs::remove_dir(&handle.original_mount);
-        Ok(())
-    }
-
-    fn discard_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
+    fn release_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
         unmount_path(&handle.inspect_mount, false)
             .or_else(|_| unmount_path(&handle.inspect_mount, true))?;
-        // Detaching flushes the whole shadow to disk, which takes longer than the rest of a burn
-        // and is wasted on a file we are deleting. Let it finish after we return.
-        // The disk number is only ours while our shadow is attached. After that it may already
-        // belong to something else.
-        const DETACH: &str = r#"for force in "" -force; do
-            hdiutil info | grep -qF "$2" || exit; hdiutil detach $force "$1" && exit; done"#;
-        let shadow = handle.backing.top_shadow.unwrap_or_default();
-        Command::new("/bin/sh")
-            .args(["-c", DETACH, "sh", &handle.whole_disk])
-            .arg(shadow)
-            .env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin")
-            .current_dir("/")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            // Survive Ctrl-C in the terminal that ran the burn.
-            .process_group(0)
-            .spawn()?;
         let _ = fs::remove_dir(&handle.inspect_mount);
         let _ = fs::remove_dir(&handle.original_mount);
         Ok(())
@@ -482,7 +471,7 @@ impl StorageBackend for AsifShadowBackend {
         if mount_apfs_device(&handle.slice_dev, &handle.original_mount, false).is_ok() {
             return Ok(None);
         }
-        let _ = detach_target(OsStr::new(&handle.whole_disk), &handle.backing, None, true);
+        let _ = self.eject(&handle.backing, true);
         let restored = self.attach(restore_spec)?;
         Ok(Some(restored.device))
     }
@@ -574,6 +563,20 @@ fn mounted_dev(mount_point: &Path) -> Option<u32> {
     let dev = fs::metadata(mount_point).ok()?.dev();
     let parent = fs::metadata(parent_dir(mount_point)).ok()?.dev();
     (dev != parent && dev != 0).then_some(dev as u32)
+}
+
+/// Whether `device` is mounted at `mount_point`, or an error if another one is.
+fn still_mounted(device: &str, mount_point: &Path) -> Result<bool> {
+    if !check_mount_boundary(mount_point)? {
+        return Ok(false);
+    }
+    if statfs_mount_device(mount_point).as_deref() != Some(device) {
+        return Err(BayouError::Backend(format!(
+            "refusing to unmount {}: another volume has been mounted there",
+            mount_point.display()
+        )));
+    }
+    Ok(true)
 }
 
 /// Strictly check whether `mount_point` crosses a filesystem boundary relative to its parent.
@@ -1531,6 +1534,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn another_volume_is_not_mistaken_for_the_one_that_was_checked() {
+        let dir = TempDir::new().unwrap();
+        let preboot = Path::new("/System/Volumes/Preboot");
+        let device = statfs_mount_device(preboot).unwrap();
+        assert!(still_mounted(&device, preboot).unwrap());
+        assert!(still_mounted("/dev/disk9999s1", preboot).is_err());
+        assert!(!still_mounted(&device, dir.path()).unwrap());
     }
 
     #[test]

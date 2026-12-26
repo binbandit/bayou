@@ -17,7 +17,7 @@ Before `bayou burn` (or automatic teardown in `bayou run` and `bayou hook claude
 - **Initialized Git submodules** inside the workspace that may contain unpublished commits
 - **In-progress Git operations** (rebase including `--autostash`, merge, cherry-pick, revert, or bisect)
 - **Linked Git worktrees** created inside the workspace (`.git/worktrees/*`)
-- **Open processes** holding file handles or working directories inside the mount point
+- **Open processes** holding file handles or working directories inside the mount point. Git's own file system monitor (`core.fsmonitor=true`) doesn't count: `bayou` stops it, and Git starts it again when it needs to
 
 When a check blocks a burn, `bayou` names the commits or tags it found (`1 unpushed commit: d9c2b53b1 Fix rounding`) and prints a hint telling you how to resolve it (`bayou push`, `bayou burn --save <branch>`, finishing an in-progress rebase, or passing `--force` to discard intentionally).
 
