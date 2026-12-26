@@ -1188,7 +1188,14 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
 
         Commands::Eject { image, shadow } => {
             let backing = ExpectedBacking::workspace(image, shadow);
-            engine.backend.eject(&backing, true)?;
+            // The workspace's record is gone, so nothing else will eject this later.
+            let mut retries = 0..2;
+            while let Err(error) = engine.backend.eject(&backing, true) {
+                if retries.next().is_none() {
+                    return Err(error.into());
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
             Ok(ExitCode::SUCCESS)
         }
     }
