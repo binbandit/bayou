@@ -22,8 +22,16 @@ use crate::state::StateStore;
 pub struct BayouEngine<B: StorageBackend> {
     pub paths: BayouPaths,
     pub backend: B,
-    /// Starts `refill_spares` for a repository without waiting for it.
-    start_refill: Option<fn(&BayouPaths, &str)>,
+    background: Option<Background>,
+}
+
+/// Starts slow work without waiting for it.
+#[derive(Clone, Copy)]
+pub struct Background {
+    /// Run `refill_spares` for a repository.
+    pub refill: fn(&BayouPaths, &str),
+    /// Eject the image with this backing, by force if needed. Fails if it could not be started.
+    pub eject: fn(&ExpectedBacking) -> std::io::Result<()>,
 }
 
 #[derive(Debug, Clone)]
@@ -228,13 +236,13 @@ impl<B: StorageBackend> BayouEngine<B> {
         Self {
             paths,
             backend,
-            start_refill: None,
+            background: None,
         }
     }
 
-    /// Keep spare workspaces ready, using `start_refill` to prepare them in the background.
-    pub fn with_spares(mut self, start_refill: fn(&BayouPaths, &str)) -> Self {
-        self.start_refill = Some(start_refill);
+    /// Keep spare workspaces ready and finish ejecting burned ones after returning.
+    pub fn with_background(mut self, background: Background) -> Self {
+        self.background = Some(background);
         self
     }
 
@@ -502,10 +510,11 @@ impl<B: StorageBackend> BayouEngine<B> {
                 let mut config = config.join().unwrap()?;
                 config.host_tags = tags.join().unwrap()?;
                 // The base's own commit stays pinned for as long as a workspace uses the base.
-                if target_commit != active_gen.head_commit {
+                let pinned = target_commit != active_gen.head_commit;
+                if pinned {
                     git::pin_host_commit(&repo_snapshot.host_path, &pin_suffix, &target_commit)?;
                 }
-                Ok((target_commit, config))
+                Ok((target_commit, pinned, config))
             });
             let attached = match spare {
                 Some(_) => None,
@@ -530,7 +539,7 @@ impl<B: StorageBackend> BayouEngine<B> {
         let vol = match attach_res {
             Ok(v) => v,
             Err(err) => {
-                if setup_res.is_ok() {
+                if matches!(setup_res, Ok((_, true, _))) {
                     git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
                 }
                 return Err(err);
@@ -552,7 +561,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 let _ = fs::remove_file(&shadow_path);
             }
         };
-        let (target_commit, git_config) = setup_res.inspect_err(|_| discard_volume())?;
+        let (target_commit, pinned, git_config) = setup_res.inspect_err(|_| discard_volume())?;
 
         let host_exclude = host_exclude_path(&repo_snapshot.git_objects_dir);
 
@@ -569,7 +578,9 @@ impl<B: StorageBackend> BayouEngine<B> {
             branch_name.as_deref(),
             git_config,
         ) {
-            git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
+            if pinned {
+                git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
+            }
             discard_volume();
             return Err(err);
         }
@@ -598,6 +609,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             pending_shadows: Vec::new(),
             generation_id: active_gen.id,
             base_commit: target_commit,
+            pinned,
             clean_vol_modtime,
             owner_pid: opts.owner_pid,
             created_at_epoch: now_epoch(),
@@ -625,7 +637,9 @@ impl<B: StorageBackend> BayouEngine<B> {
                 });
             }
             guard.save()?;
-            git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
+            if pinned {
+                git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
+            }
             self.request_refill(&repo_snapshot, &effective);
             return Err(err);
         }
@@ -646,10 +660,10 @@ impl<B: StorageBackend> BayouEngine<B> {
     }
 
     fn request_refill(&self, repo: &RepoRecord, config: &EffectiveRepoConfig) {
-        if let Some(start_refill) = self.start_refill
+        if let Some(background) = self.background
             && (config.spare_workspaces > 0 || !repo.spares.is_empty())
         {
-            start_refill(&self.paths, &repo.name);
+            (background.refill)(&self.paths, &repo.name);
         }
     }
 
@@ -864,7 +878,7 @@ impl<B: StorageBackend> BayouEngine<B> {
     /// Eject a spare wherever it is mounted, then delete it. Nothing using it is stopped: the error
     /// leaves it alone instead.
     fn discard_spare(&self, spare: &SpareRecord) -> Result<()> {
-        self.backend.eject(&spare.backing())?;
+        self.backend.eject(&spare.backing(), false)?;
         let _ = fs::remove_dir(&spare.mount_point);
         if file_exists_strict(&spare.shadow_path)? {
             fs::remove_file(&spare.shadow_path)?;
@@ -913,7 +927,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                     )));
                 }
                 // Unmounting a volume leaves its image attached, and it can't be attached twice.
-                self.backend.eject(&updated.backing())?;
+                self.backend.eject(&updated.backing(), false)?;
                 let vol = self.backend.attach(&updated.attach_spec())?;
                 updated.device = vol.device.clone();
                 if let Some(ws_mut) = guard.state.workspaces.get_mut(&key) {
@@ -1255,6 +1269,7 @@ impl<B: StorageBackend> BayouEngine<B> {
         }
 
         let src_backing = src_ws.backing();
+        let shadow_exists = self.shadow_exists(&src_ws)?;
         match self
             .backend
             .mount_status(&src_ws.mount_point, &src_backing)?
@@ -1268,7 +1283,8 @@ impl<B: StorageBackend> BayouEngine<B> {
             }
             MountStatus::MountedExpected => {
                 // Refuse cleanly if any processes/editors/shells are holding open FDs on the source mount.
-                let busy_pids = self.backend.open_processes(&src_ws.mount_point);
+                let open = self.backend.open_processes(&src_ws.mount_point);
+                let busy_pids = self.without_file_monitor(&src_ws.mount_point, open);
                 if !busy_pids.is_empty() {
                     return Err(BayouError::BusyWorkspace {
                         name: src_ws.key(),
@@ -1291,21 +1307,22 @@ impl<B: StorageBackend> BayouEngine<B> {
                     })?;
             }
             MountStatus::NotMounted => {
-                if !src_ws.shadow_path.exists() {
+                if !shadow_exists {
                     return Err(BayouError::UnmountedWorkspace { name: src_ws.key() });
                 }
                 // Never copy a shadow that is still in use at another path.
-                self.backend.eject(&src_backing)?;
+                self.backend.eject(&src_backing, false)?;
             }
         }
 
         self.paths.ensure_repo_dirs(&repo_name)?;
-        let (ckpt_id, rev_id) = {
-            let repo_mut = guard.state.repos.get_mut(&repo_name).unwrap();
-            (repo_mut.next_id("ckpt"), repo_mut.next_id("fork-live"))
-        };
-        let ckpt_path = self.paths.checkpoint_shadow_path(&repo_name, &ckpt_id);
-        let new_src_shadow = self.paths.fork_live_shadow_path(&repo_name, &rev_id);
+        let repo_mut = guard.state.repos.get_mut(&repo_name).unwrap();
+        let ckpt_path = self
+            .paths
+            .checkpoint_shadow_path(&repo_name, &repo_mut.next_id("ckpt"));
+        let new_src_shadow = self
+            .paths
+            .fork_live_shadow_path(&repo_name, &generate_instance_id());
         if ckpt_path.exists() || new_src_shadow.exists() {
             return Err(BayouError::State(format!(
                 "refusing to overwrite existing fork shadow artifact for '{src_key}'"
@@ -1429,6 +1446,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             pending_shadows: Vec::new(),
             generation_id: src_ws.generation_id,
             base_commit: src_ws.base_commit,
+            pinned: true,
             clean_vol_modtime: None,
             owner_pid: None,
             created_at_epoch: now_epoch(),
@@ -1544,12 +1562,23 @@ impl<B: StorageBackend> BayouEngine<B> {
         };
 
         // Durable publish FIRST, while STILL holding the exclusive flock so a concurrent same-name
-        // `bayou new` cannot reuse `shadow_to_delete` or `ws-<id>` before cleanup completes!
+        // `bayou new` cannot reuse `ws-<id>` before cleanup completes!
         guard.save()?;
 
+        // Ejecting flushes the whole shadow to disk, which takes longer than the rest of a burn and
+        // is wasted on a file we are deleting.
+        if let Some(backing) = &res.still_attached
+            && !self
+                .background
+                .is_some_and(|background| (background.eject)(backing).is_ok())
+        {
+            let _ = self.backend.eject(backing, true);
+        }
         let shadow_deleted_bytes = res.reclaimed_bytes;
         let _ = fs::remove_file(&res.shadow_to_delete);
-        git::unpin_host_ref(&res.host_path, &format!("{}/ws-{}", res.repo, res.ws_id));
+        if res.pinned {
+            git::unpin_host_ref(&res.host_path, &format!("{}/ws-{}", res.repo, res.ws_id));
+        }
         for suffix in res.refs_to_unpin {
             git::unpin_host_ref(&res.host_path, &format!("{}/{suffix}", res.repo));
         }
@@ -1581,6 +1610,23 @@ impl<B: StorageBackend> BayouEngine<B> {
         })
     }
 
+    /// Leave out Git's own file system monitor, by stopping it, from the processes keeping a
+    /// workspace in use. Only for a mount that is known to be the workspace's.
+    fn without_file_monitor(&self, mount_point: &Path, mut busy: Vec<u32>) -> Vec<u32> {
+        if busy.is_empty() || !git::stop_file_monitor(mount_point) {
+            return busy;
+        }
+        // It stops answering a little before it exits.
+        for _ in 0..20 {
+            busy = self.backend.open_processes(mount_point);
+            if busy.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        busy
+    }
+
     fn burn_workspace_locked(
         &self,
         state: &mut BayouState,
@@ -1599,7 +1645,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         let base_tree_oid = ws_base_tree_oid(&repo, &ws).map(str::to_owned);
         let mut saved_branch = None;
         let mut saved_commit = None;
+        let mut still_attached = None;
         let ws_backing = ws.backing();
+        let shadow_exists = self.shadow_exists(&ws)?;
+        let device = self.backend.mounted_device(&ws.mount_point);
         let (mount_status, busy) = std::thread::scope(|scope| {
             let busy = scope.spawn(|| match force {
                 true => Vec::new(),
@@ -1619,6 +1668,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             MountStatus::MountedExpected => {
                 // Check busy processes BEFORE inspection unless `--force` so we never SIGKILL an
                 // active editor/agent holding unsaved buffers on a clean mount.
+                let busy = self.without_file_monitor(&ws.mount_point, busy);
                 if !busy.is_empty() {
                     return Err(BayouError::BusyWorkspace {
                         name: key.to_string(),
@@ -1650,6 +1700,14 @@ impl<B: StorageBackend> BayouEngine<B> {
                             true,
                         )?;
                         check_status_burnable(&status, key, save_branch.as_deref(), false, false)?;
+                        // That can take a while, so look again before unmounting anything.
+                        if self.backend.mount_status(&ws.mount_point, &ws_backing)?
+                            != MountStatus::MountedExpected
+                        {
+                            return Err(BayouError::Backend(format!(
+                                "refusing to burn workspace '{key}': its volume changed while it was being checked"
+                            )));
+                        }
                     }
                 }
 
@@ -1665,15 +1723,19 @@ impl<B: StorageBackend> BayouEngine<B> {
                     was_unmounted: false,
                     base_tree_oid: base_tree_oid.as_deref(),
                 };
-                let mut verified_frozen_in_place = false;
                 let mut fallback_vol_modtime = live_vol_modtime;
-                if !force && save_branch.is_none() {
+                let device = device.filter(|_| save_branch.is_none());
+                if let Some(device) = device.as_deref().filter(|_| force) {
+                    self.backend.force_unmount(device, &ws.mount_point)?;
+                    still_attached = Some(ws_backing.clone());
+                } else if let Some(device) = &device {
                     self.paths.ensure_repo_dirs(&ws.repo)?;
                     let inspect_mount = self.paths.seed_mount_point(
                         &ws.repo,
                         &format!("inspect-{}-{}", ws.id, std::process::id()),
                     );
                     if let Some(frozen) = self.backend.freeze_mount_readonly(
+                        device,
                         &ws_backing,
                         &ws.mount_point,
                         &inspect_mount,
@@ -1688,8 +1750,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                         };
                         match check_res {
                             Ok(_) => {
-                                self.backend.discard_frozen_mount(frozen)?;
-                                verified_frozen_in_place = true;
+                                self.backend.release_frozen_mount(frozen)?;
+                                still_attached = Some(ws_backing.clone());
                             }
                             Err(mut err @ BayouError::DirtyWorkspace { .. }) => {
                                 let restore_res =
@@ -1701,14 +1763,15 @@ impl<B: StorageBackend> BayouEngine<B> {
                                 // Non-dirty error on read-only mount (e.g. a custom Git clean
                                 // filter hitting EROFS): finalize detach and force full scratch
                                 // verification below.
-                                self.backend.finalize_frozen_mount(frozen)?;
+                                self.backend.release_frozen_mount(frozen)?;
+                                self.backend.eject(&ws_backing, true)?;
                                 fallback_vol_modtime = None;
                             }
                         }
                     }
                 }
 
-                if !verified_frozen_in_place {
+                if still_attached.is_none() {
                     // Detach mount first to freeze all writes to `ws.shadow_path` permanently
                     // (no-op if already detached by the read-only fallback path above).
                     self.backend
@@ -1737,9 +1800,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                 }
             }
             MountStatus::NotMounted => {
-                let shadow_exists = self.shadow_exists(&ws)?;
                 // A `bayou new` that died on its last step leaves the volume at its hidden path.
-                self.backend.eject(&ws_backing)?;
+                self.backend.eject(&ws_backing, force)?;
                 if shadow_exists {
                     // Unmounted workspace (e.g. after reboot) whose shadow file STILL holds potential work!
                     let check = BurnCheck {
@@ -1777,6 +1839,8 @@ impl<B: StorageBackend> BayouEngine<B> {
             host_path: repo.host_path,
             mount_point: ws.mount_point,
             shadow_to_delete: ws.shadow_path,
+            still_attached,
+            pinned: ws.pinned,
             saved_branch,
             saved_commit,
             reclaimed_bytes: shadow_bytes,
@@ -2304,6 +2368,9 @@ impl<B: StorageBackend> BayouEngine<B> {
         let mut reclaimed_bytes = 0u64;
         for key in &ws_keys {
             let pending = self.burn_workspace_locked(&mut guard.state, key, true, None, None)?;
+            if let Some(backing) = &pending.still_attached {
+                self.backend.eject(backing, true)?;
+            }
             reclaimed_bytes += pending.reclaimed_bytes;
         }
 
@@ -2421,7 +2488,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 continue;
             }
             // The volume can still be attached somewhere else. Its record is what finds it again.
-            if !dry_run && self.backend.eject(&ws.backing()).is_err() {
+            if !dry_run && self.backend.eject(&ws.backing(), false).is_err() {
                 unmounted_workspaces_preserved.push(key);
                 continue;
             }
@@ -2431,7 +2498,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             if !dry_run {
                 let _ = fs::remove_dir(&ws.mount_point);
                 guard.state.workspaces.remove(&key);
-                if let Some(repo) = guard.state.repos.get(&ws.repo) {
+                if let Some(repo) = guard.state.repos.get(&ws.repo).filter(|_| ws.pinned) {
                     host_unpins.push((repo.host_path.clone(), format!("{}/ws-{}", ws.repo, ws.id)));
                 }
             }
@@ -2567,6 +2634,9 @@ struct PendingBurn {
     host_path: PathBuf,
     mount_point: PathBuf,
     shadow_to_delete: PathBuf,
+    /// The volume is unmounted, but its image is still to be ejected.
+    still_attached: Option<ExpectedBacking>,
+    pinned: bool,
     saved_branch: Option<String>,
     saved_commit: Option<String>,
     reclaimed_bytes: u64,
@@ -3316,7 +3386,7 @@ mod tests {
             Ok(())
         }
 
-        fn eject(&self, expected: &ExpectedBacking) -> Result<()> {
+        fn eject(&self, expected: &ExpectedBacking, force: bool) -> Result<()> {
             let mounts = self.mounts.lock().unwrap();
             let mount_point = mounts
                 .iter()
@@ -3325,7 +3395,7 @@ mod tests {
             let Some(mount_point) = mount_point else {
                 return Ok(());
             };
-            if self.busy_pids.lock().unwrap().contains_key(&mount_point) {
+            if !force && self.busy_pids.lock().unwrap().contains_key(&mount_point) {
                 return Err(BayouError::Backend("resource busy".into()));
             }
             self.detach(expected, &mount_point, false, false)
@@ -3793,6 +3863,7 @@ mod tests {
         let mut guard = ctx.engine.store().lock().unwrap();
         let ws = guard.state.workspaces.get_mut("monorepo/work").unwrap();
         ws.shadow_path = elsewhere.join(shadow.file_name().unwrap());
+        let ws = ws.clone();
         guard.commit().unwrap();
 
         // The other home may even have a file of the same name.
@@ -3809,7 +3880,17 @@ mod tests {
             assert!(refused.contains(shadow.to_str().unwrap()), "{refused}");
             assert!(shadow.exists());
         }
-        assert!(namesake.exists());
+        // Which can be the one that is mounted.
+        let backend = &ctx.engine.backend;
+        backend.mount_foreign(&ws.mount_point, ws.base_image, ws.shadow_path);
+        for refused in [
+            ctx.burn_force("work").unwrap_err(),
+            ctx.fork("work", "copy").unwrap_err(),
+        ] {
+            let refused = refused.to_string();
+            assert!(refused.contains(shadow.to_str().unwrap()), "{refused}");
+        }
+        assert!(shadow.exists() && namesake.exists());
     }
 
     #[test]
@@ -3907,6 +3988,41 @@ mod tests {
             ctx.engine.remove_repo(repo, false).unwrap();
         }
         assert!(ctx.engine.backend.mounts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn burn_only_deletes_a_pin_its_workspace_created() {
+        let ctx = TestCtx::new();
+        let pin = "refs/bayou/monorepo/ws-w";
+        let pinned = || git_output(&ctx.host, &["for-each-ref", "--format=%(refname)", pin]);
+        let new = |git_ref: &str| {
+            let opts = CreateWorkspaceOptions {
+                repo: None,
+                cwd: ctx.host.clone(),
+                name: Some("w".into()),
+                git_ref: Some(git_ref.into()),
+                owner_pid: None,
+            };
+            ctx.engine.create_workspace(opts)
+        };
+
+        // The base keeps its own commit, so this ref belongs to someone else.
+        new("HEAD").unwrap();
+        assert_eq!(pinned(), "");
+        run_git(&ctx.host, &["update-ref", pin, "HEAD"]);
+        ctx.burn("w").unwrap();
+        assert_eq!(pinned(), pin);
+        *ctx.engine.backend.fail_attach.lock().unwrap() = true;
+        new("HEAD").unwrap_err();
+        assert_eq!(pinned(), pin);
+        *ctx.engine.backend.fail_attach.lock().unwrap() = false;
+        run_git(&ctx.host, &["update-ref", "-d", pin]);
+
+        commit_file(&ctx.host, "app.ts", "export const v = 2;\n", "v2");
+        new("HEAD").unwrap();
+        assert_eq!(pinned(), pin);
+        ctx.burn("w").unwrap();
+        assert_eq!(pinned(), "");
     }
 
     #[test]

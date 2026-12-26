@@ -142,6 +142,10 @@ impl RepoRecord {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 /// An active ephemeral workspace backed by a writable shadow file.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceRecord {
@@ -167,6 +171,10 @@ pub struct WorkspaceRecord {
     pub pending_shadows: Vec<PathBuf>,
     pub generation_id: String,
     pub base_commit: String,
+    /// Whether the host repository has a ref that keeps `base_commit` for this workspace. The base's
+    /// own commit does not need one. Always true for workspaces from before this was recorded.
+    #[serde(default = "yes")]
+    pub pinned: bool,
     /// APFS volume modification timestamp `(tv_sec, tv_nsec)` captured immediately after clean
     /// workspace setup, enabling O(1) untouched-volume verification on `burn` and `ls`.
     #[serde(default)]
