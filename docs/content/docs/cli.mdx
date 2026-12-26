@@ -72,7 +72,7 @@ bayou new [name] [-r <repo>] [--ref <git-ref>]
 
 - `name` - Optional workspace / branch name (e.g. `feat/login`; auto-generates `ws-N` if omitted).
 - `-r, --repo <repo>` - Target repository (inferred from current directory if omitted).
-- `--ref <git-ref>` - Starting Git commit, branch, or tag (defaults to base image `HEAD`).
+- `--ref <git-ref>` - Starting Git commit, branch, or tag (defaults to the newest base-branch commit the host checkout has fetched).
 
 ### `bayou go [name]`
 
@@ -168,6 +168,8 @@ Print paths or metadata for scripting (`cd "$(bayou path feat/login)"`).
 ```bash
 bayou path [target] [-r <repo>] [--host | --repo-name]
 ```
+
+Exits with code `3` if the workspace is unmounted, unless you pass one of these:
 
 - `--host` - Print the workspace's host repository path instead of its mount path.
 - `--repo-name` - Print the workspace's registered `bayou` repository name.

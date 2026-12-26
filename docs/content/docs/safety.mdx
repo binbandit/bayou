@@ -11,23 +11,43 @@ Before `bayou burn` (or automatic teardown in `bayou run` and `bayou hook claude
 
 - **Staged or unstaged modifications** to tracked files
 - **Untracked non-ignored files**
-- **Unpushed commits** ahead of base on `HEAD` or reachable from other local branches, tags, or `refs/notes/*` (internal tool bookkeeping namespaces such as Kite's `refs/kite/*`, `refs/original/*`, `refs/bisect/*`, `refs/prefetch/*`, and `refs/bayou/*` are ignored so workflows like `kt ship` leave a workspace cleanly burnable)
+- **Unpublished commits** on `HEAD` or reachable from other local branches, tags, or `refs/notes/*` (internal tool bookkeeping namespaces such as Kite's `refs/kite/*`, `refs/original/*`, `refs/bisect/*`, `refs/prefetch/*`, and `refs/bayou/*` are ignored so workflows like `kt ship` leave a workspace cleanly burnable)
 - **Git stashes** (`refs/stash`)
-- **Local tags** without an exact match in the host checkout or the initial tag snapshot
+- **Local tags** that did not come from a remote or the host checkout
 - **Initialized Git submodules** inside the workspace that may contain unpublished commits
 - **In-progress Git operations** (rebase including `--autostash`, merge, cherry-pick, revert, or bisect)
 - **Linked Git worktrees** created inside the workspace (`.git/worktrees/*`)
 - **Open processes** holding file handles or working directories inside the mount point
 
-When a check blocks a burn, `bayou` prints an actionable hint telling you exactly what blocked it and how to resolve it (`bayou push`, `bayou burn --save <branch>`, finishing an in-progress rebase, or passing `--force` to discard intentionally).
+When a check blocks a burn, `bayou` names the commits or tags it found (`1 unpushed commit: d9c2b53b1 Fix rounding`) and prints a hint telling you how to resolve it (`bayou push`, `bayou burn --save <branch>`, finishing an in-progress rebase, or passing `--force` to discard intentionally).
 
 ## How Bayou counts commits and tags
 
-`bayou ls` and `bayou burn` work offline. They exclude commits reachable from the workspace's starting commit, remote-tracking branches in either checkout, and matching host tags. After a pull, a local merge commit or a rebased commit still counts until you push or save it.
+`bayou ls` and `bayou burn` work offline. In a busy monorepo a workspace picks up thousands of commits and tags that other people made, so Bayou looks for proof that something came from outside the workspace. Anything without proof counts as your work and blocks the burn.
 
-Git keeps fetched tags and tags you create in the same place. Bayou compares tag names and object IDs with the host's tags at workspace creation and accepts an exact match with the host's current tags too. Older workspaces without a snapshot use only the current host tags. Changing an annotation creates a different object, even if the tag still points to the same commit.
+A commit is safe to drop when any of these reach it:
 
-If you fetched published tags inside the workspace, fetch them in the host checkout too. For example, run `git fetch --tags origin` there, then check `bayou ls` again. A conflicting or workspace-only tag continues to block both ordinary burn and `--save`.
+- the workspace's starting commit
+- a remote-tracking branch, now or at any earlier point. This covers a branch that was rebased on the remote, and one that was squash-merged and deleted
+- any branch, tag or remote-tracking ref in the host checkout, as long as the host also has every Git LFS file stored in the workspace
+- something Git recorded as fetched or pulled from a remote, such as a pull request head or a pull by URL
+
+A tag is safe to drop when it is unchanged since the workspace was created, Git recorded fetching it from a remote, or the host has the same tag. Changing an annotation creates a different object, so an edited tag counts as yours even if it still points to the same commit.
+
+Commits you make always count until you push or save them. That includes a merge commit from `git pull`, and a commit that a rebase rewrote after you pushed it. Fetching from another directory proves nothing unless you added it as a remote, because those commits may not exist anywhere else. A remote that points to a Bayou workspace, or to a folder that is missing, never counts.
+
+<Callout type="info">
+  Once you have pushed a commit, Bayou treats it as published even if someone later overwrites or deletes that remote branch.
+</Callout>
+
+Some of that proof does not last. The next `git fetch` forgets what the previous one fetched, and deleting a remote branch deletes its log. So `bayou ls` and `bayou push` note the published commits they see in the workspace, in `.git/info/bayou-published`. If you fetch a pull request, fetch again and burn without running either, Bayou asks about the pull request's commits. Fetching it straight into a branch avoids that, because Git then logs where the branch came from:
+
+```bash
+git fetch origin refs/pull/7/head:pr-7
+git switch pr-7
+```
+
+The rest of the proof lives in the workspace's own Git logs, so new workspaces keep a log for every ref and turn off automatic pruning of remote-tracking branches. If you delete those logs, or run `git fetch --prune` yourself, Bayou may ask about work that was already published. If a fetch fails because an old remote branch `x` blocks a new one called `x/y`, run `git remote prune <remote>` as Git suggests. Workspaces created by older versions have no log for fetched tags. For those, run `git fetch --tags <remote>` in the host checkout and try again.
 
 ## What `--save <branch>` Protects
 
@@ -47,8 +67,9 @@ If you need a new untracked config file or secret carried into every workspace b
 
 macOS unmounts attached disk images on reboot, leaving the `.shadow` delta file intact on disk inside `~/Library/Application Support/bayou/shadows/`.
 
-- **`bayou ls`** marks detached workspaces clearly as `unmounted (resume)`.
-- **`bayou resume <ws>`** re-attaches the exact shadow delta at its mount point with zero data loss.
+- **`bayou ls`** shows detached workspaces as `unmounted`.
+- **`bayou resume <ws>`** re-attaches the exact shadow delta at its mount point with zero data loss. The empty mount folder left behind is read-only, so an open editor cannot save files where the workspace will be mounted again.
+- **`bayou cd <ws>`** and **`bayou path <ws>`** exit with code `3` instead of sending you to that empty folder.
 - **`bayou burn <ws>`** refuses to burn an unmounted workspace by default (exit code `3`), prompting you to run `bayou resume <ws>`, `bayou burn <ws> --save <branch>`, or `bayou burn <ws> --force`.
 - **`bayou gc`** sweeps orphaned shadow files and unreferenced old base generations while **preserving every unmounted workspace** unless you explicitly pass `--prune-unmounted`.
 

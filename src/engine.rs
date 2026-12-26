@@ -432,11 +432,6 @@ impl<B: StorageBackend> BayouEngine<B> {
             &repo_snapshot.host_path,
         )?;
 
-        let target_commit = match opts.git_ref {
-            Some(ref r) => git::resolve_ref(&repo_snapshot.host_path, r)?,
-            None => active_gen.head_commit.clone(),
-        };
-
         // Preserve raw branch name (e.g. `feat/login`) if the user named the workspace with a
         // valid Git branch name, while using a lowercase slug for filesystem paths.
         let (ws_id, branch_name) = allocate_workspace_name(
@@ -467,12 +462,28 @@ impl<B: StorageBackend> BayouEngine<B> {
             mount_point: mount_point.clone(),
             read_only: false,
         };
-        // Overlap host Git config lookup & commit pinning with `diskutil image attach`.
+        // Everything the host can answer overlaps with the slower `diskutil image attach`.
         let (attach_res, setup_res) = std::thread::scope(|scope| {
             let host_handle = scope.spawn(|| -> Result<_> {
-                let config = git::workspace_config(&repo_snapshot, branch_name.as_deref())?;
+                let tags = scope.spawn(|| git::host_tags(&repo_snapshot.git_objects_dir));
+                let config =
+                    scope.spawn(|| git::workspace_config(&repo_snapshot, branch_name.as_deref()));
+                let target_commit = match opts.git_ref {
+                    Some(ref r) => git::resolve_ref(&repo_snapshot.host_path, r)?,
+                    // The host may have pulled since the last sync. Start from what it has now.
+                    None => {
+                        let branch = effective
+                            .base_branch
+                            .as_deref()
+                            .unwrap_or(&repo_snapshot.base_branch);
+                        git::newer_host_commit(&repo_snapshot, branch, &active_gen.head_commit)
+                            .unwrap_or_else(|| active_gen.head_commit.clone())
+                    }
+                };
+                let mut config = config.join().unwrap()?;
+                config.host_tags = tags.join().unwrap()?;
                 git::pin_host_commit(&repo_snapshot.host_path, &pin_suffix, &target_commit)?;
-                Ok(config)
+                Ok((target_commit, config))
             });
             let attach_res = self.backend.attach(&attach_spec);
             (attach_res, host_handle.join().unwrap())
@@ -490,7 +501,7 @@ impl<B: StorageBackend> BayouEngine<B> {
 
         let ws_backing =
             ExpectedBacking::workspace(active_gen.base_image.clone(), shadow_path.clone());
-        let git_config = setup_res.inspect_err(|_| {
+        let (target_commit, git_config) = setup_res.inspect_err(|_| {
             let _ = self
                 .backend
                 .detach(&ws_backing, &vol.mount_point, true, true);
@@ -703,13 +714,18 @@ impl<B: StorageBackend> BayouEngine<B> {
         let layer_shadow = self.paths.sync_shadow_path(&repo_name, &layer_id);
         let new_index = self.paths.index_path(&repo_name, &layer_id);
 
-        let vol = self.backend.attach(&AttachSpec {
+        let sync_spec = AttachSpec {
             base_image: active_gen.base_image.clone(),
             readonly_shadows: active_gen.readonly_shadow_paths(),
             writable_shadow: Some(layer_shadow.clone()),
             mount_point: sync_mount.clone(),
             read_only: false,
-        })?;
+        };
+        let (vol, config) = std::thread::scope(|scope| {
+            let config = scope.spawn(|| git::workspace_config(&repo_snapshot, None));
+            (self.backend.attach(&sync_spec), config.join().unwrap())
+        });
+        let vol = vol?;
 
         let host_exclude = host_exclude_path(&repo_snapshot.git_objects_dir);
         let sync_backing =
@@ -726,6 +742,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                     index_path: &active_gen.index_path,
                     commit: &prev_commit,
                     is_clean: active_gen.base_is_clean,
+                    config: Some(config?),
                 },
                 &new_commit,
                 &new_index,
@@ -1354,7 +1371,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                         };
                         match check_res {
                             Ok(_) => {
-                                self.backend.finalize_frozen_mount(frozen)?;
+                                self.backend.discard_frozen_mount(frozen)?;
                                 verified_frozen_in_place = true;
                             }
                             Err(mut err @ BayouError::DirtyWorkspace { .. }) => {
@@ -1740,6 +1757,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         )?;
         let env = config::build_slot_env(&effective, &ws.repo, &ws.id, ws.slot, &ws.mount_point);
         Ok((ws, env, repo.host_path))
+    }
+
+    pub fn is_mounted(&self, ws: &WorkspaceRecord) -> bool {
+        self.backend.is_mounted(&ws.mount_point)
     }
 
     pub fn list_workspaces(

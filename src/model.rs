@@ -226,6 +226,21 @@ pub struct EffectiveRepoConfig {
     pub exclude_seed_paths: Vec<String>,
 }
 
+/// A few names for the commits and tags that block a burn.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkExamples {
+    #[serde(default)]
+    pub commits: Vec<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+impl WorkExamples {
+    fn is_empty(&self) -> bool {
+        self.commits.is_empty() && self.tags.is_empty()
+    }
+}
+
 /// Git inspection summary of a mounted workspace.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkspaceGitStatus {
@@ -234,16 +249,18 @@ pub struct WorkspaceGitStatus {
     pub current_branch: Option<String>,
     pub dirty_files: usize,
     pub untracked_files: usize,
-    /// Unique commits outside the base, known remote history, and tags backed by the host.
+    /// Commits that exist only in this workspace, as far as Git and the host checkout can prove.
     pub commits_ahead_of_base: usize,
     /// Subset of those commits that saving HEAD alone would lose.
     #[serde(default)]
     pub commits_outside_head: usize,
     #[serde(default)]
     pub stash_count: usize,
-    /// New or changed workspace tags, including annotations on already covered commits.
+    /// Tags created or changed here, including annotations on published commits.
     #[serde(default)]
     pub local_tags: usize,
+    #[serde(default, skip_serializing_if = "WorkExamples::is_empty")]
+    pub examples: WorkExamples,
     /// Initialized submodules inside this workspace that may contain unpublished commits.
     #[serde(default)]
     pub initialized_submodules: usize,
@@ -267,6 +284,7 @@ impl WorkspaceGitStatus {
             commits_outside_head: 0,
             stash_count: 0,
             local_tags: 0,
+            examples: WorkExamples::default(),
             initialized_submodules: 0,
             in_progress_git_op: false,
             linked_worktrees: 0,
@@ -298,6 +316,11 @@ impl WorkspaceGitStatus {
     fn format_reasons(&self, outside_head_only: bool) -> Option<String> {
         let p =
             |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let named = |label: String, names: &[String], total: usize| match names {
+            [] => label,
+            _ if names.len() < total => format!("{label}: {}, ...", names.join(", ")),
+            _ => format!("{label}: {}", names.join(", ")),
+        };
         let mut parts = Vec::new();
         if self.dirty_files > 0 {
             parts.push(format!("{} modified", self.dirty_files));
@@ -306,10 +329,15 @@ impl WorkspaceGitStatus {
             parts.push(format!("{} untracked", self.untracked_files));
         }
         if !outside_head_only && self.commits_ahead_of_base > 0 {
-            parts.push(p(
+            let label = p(
                 self.commits_ahead_of_base,
                 "unpushed commit",
                 "unpushed commits",
+            );
+            parts.push(named(
+                label,
+                &self.examples.commits,
+                self.commits_ahead_of_base,
             ));
         }
         if self.stash_count > 0 {
@@ -322,7 +350,8 @@ impl WorkspaceGitStatus {
             ));
         }
         if self.local_tags > 0 {
-            parts.push(p(self.local_tags, "local tag", "local tags"));
+            let label = p(self.local_tags, "local tag", "local tags");
+            parts.push(named(label, &self.examples.tags, self.local_tags));
         }
         if self.initialized_submodules > 0 {
             parts.push(p(
@@ -364,7 +393,7 @@ impl WorkspaceGitStatus {
         } else if self.initialized_submodules > 0 {
             "push or clean initialized submodule(s) first"
         } else if self.local_tags > 0 {
-            "preserve workspace-only tags and run `git fetch --tags <remote>` in the host repo to verify published tags"
+            "push the tag(s) with `git push <remote> <tag>` and run `git fetch --tags <remote>` in the host repo, or delete them with `git tag -d`"
         } else if self.commits_outside_head > 0 {
             "push or save the commits on other refs first"
         } else {

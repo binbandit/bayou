@@ -57,7 +57,7 @@ pub struct SpawnArgs {
     #[arg(short, long)]
     pub repo: Option<String>,
 
-    /// Starting Git ref/commit/branch (defaults to base image HEAD)
+    /// Starting Git ref/commit/branch (defaults to the newest base-branch commit in the host)
     #[arg(long = "ref")]
     pub git_ref: Option<String>,
 }
@@ -440,7 +440,7 @@ fn print_error(err: &anyhow::Error, ui: &Palette) {
                 ui.branch(),
                 ui.cyan(&format!("bayou resume {name}")),
                 ui.cyan(&format!("bayou burn {name} --save <branch>")),
-                ui.cyan("--force")
+                ui.cyan(&format!("bayou burn {name} --force"))
             );
         }
         Some(BayouError::RepoNotFound(name)) => {
@@ -899,6 +899,10 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         } => {
             let (rec, _, host_path) =
                 engine.workspace_env(ws.target.as_deref(), ws.repo.as_deref(), &cwd)?;
+            if !host && !repo_name && !engine.is_mounted(&rec) {
+                // The caller would land in the empty folder an ejected volume leaves behind.
+                return Err(BayouError::UnmountedWorkspace { name: rec.key() }.into());
+            }
             if json {
                 emit_json(&serde_json::json!({
                     "workspace": rec.key(),
