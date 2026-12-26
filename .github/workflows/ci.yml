@@ -30,6 +30,10 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
 
+      # Without Fish, its burn test passes without running.
+      - name: Install Fish
+        run: brew install fish
+
       - name: Check formatting
         run: cargo fmt --check
 
@@ -65,4 +69,7 @@ jobs:
         run: bun run lint
 
       - name: Build
+        env:
+          # Build with the same path prefix as GitHub Pages.
+          NEXT_PUBLIC_BASE_PATH: /bayou
         run: bun run build
