@@ -34,7 +34,7 @@ A commit is safe to drop when any of these reach it:
 
 A tag is safe to drop when it is unchanged since the workspace was created, Git recorded fetching it from a remote, or the host has the same tag. Changing an annotation creates a different object, so an edited tag counts as yours even if it still points to the same commit.
 
-Commits you make always count until you push or save them. That includes a merge commit from `git pull`, and a commit that a rebase rewrote after you pushed it. Fetching from another directory proves nothing unless you added it as a remote, because those commits may not exist anywhere else. A remote that points to a Bayou workspace, or to a folder that is missing, never counts. Git does not record which address a remote's branches were fetched from, so to point such a remote somewhere else, remove it and add it again instead of changing its address.
+Commits you make always count until you push or save them. That includes a merge commit from `git pull`, and a commit that a rebase rewrote after you pushed it. Fetching from another directory proves nothing unless you added it as a remote, because those commits may not exist anywhere else. A remote that points to a Bayou workspace, or to a folder that is missing, never counts. Git logs a remote's name but not its address, so do not reuse the name of a remote that pointed to a workspace. Remove it and add the new one under a different name.
 
 <Callout type="info">
   Once you have pushed a commit, Bayou treats it as published even if someone later overwrites or deletes that remote branch.
