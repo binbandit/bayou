@@ -678,8 +678,20 @@ impl<B: StorageBackend> BayouEngine<B> {
             &repo.host_path,
         )?;
         self.retire_unusable_spares(repo_name, config.spare_workspaces)?;
-        while self.make_room_for_spare(repo_name, &config)? {
-            let Some((repo, generation, spare)) = self.reserve_spare(repo_name, &config)? else {
+        let built = self.build_missing_spares(repo_name, &config);
+
+        // `sync` had to keep an old base that a spare was built on, and `burn` leaves files alone
+        // while this holds the repository lock.
+        let guard = self.store().lock()?;
+        let orphans =
+            collect_unreferenced_repo_files(&self.backend, &self.paths, &guard.state, repo_name)?;
+        delete_files(&self.backend, &orphans);
+        built
+    }
+
+    fn build_missing_spares(&self, repo_name: &str, config: &EffectiveRepoConfig) -> Result<()> {
+        while self.make_room_for_spare(repo_name, config)? {
+            let Some((repo, generation, spare)) = self.reserve_spare(repo_name, config)? else {
                 break;
             };
             self.build_spare(&repo, &generation, spare)?;
@@ -3798,6 +3810,39 @@ mod tests {
             assert!(shadow.exists());
         }
         assert!(namesake.exists());
+    }
+
+    #[test]
+    fn refill_reclaims_an_old_base_once_nothing_uses_it() {
+        let ctx = TestCtx::new();
+        ctx.set_modtime(1);
+        ctx.set_config("[defaults]\nmax_sync_depth = 1\n");
+        let compact = |version: &str| {
+            commit_file(&ctx.host, "app.ts", version, "next");
+            run_git(&ctx.host, &["push", "-q", "origin", "main"]);
+            assert!(ctx.sync().compacted);
+        };
+
+        // One spare on the old base is in use when the others are replaced.
+        let old = ctx.refill();
+        ctx.set_busy(&old[0].mount_point);
+        compact("two\n");
+        ctx.refill();
+        assert!(old[0].base_image.exists());
+        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.refill();
+        assert!(!old[0].base_image.exists());
+
+        // The last workspace on the old base is burned while a refill is running.
+        let ws = ctx.new_ws("last").workspace;
+        compact("three\n");
+        ctx.refill();
+        let refill_running = ctx.engine.store().lock_repo("monorepo").unwrap();
+        ctx.burn("last").unwrap();
+        assert!(ws.base_image.exists());
+        drop(refill_running);
+        ctx.refill();
+        assert!(!ws.base_image.exists());
     }
 
     #[test]
