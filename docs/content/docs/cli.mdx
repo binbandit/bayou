@@ -184,7 +184,7 @@ bayou env [target] [-r <repo>] [--shell <zsh|bash|fish>]
 
 ### `bayou gc`
 
-Sweep orphaned shadow files and old unreferenced base generations. Preserves unmounted workspaces by default.
+Sweep orphaned shadow files, spare workspaces that can no longer be used and old unreferenced base generations. Preserves unmounted workspaces by default.
 
 ```bash
 bayou gc [--dry-run] [--prune-unmounted]
@@ -195,7 +195,7 @@ bayou gc [--dry-run] [--prune-unmounted]
 
 ### `bayou doctor`
 
-Verify macOS 26+ ASIF support, display `BAYOU_HOME` / config paths, tracked repo & workspace counts, disk footprint, unmounted workspaces, and orphan files.
+Verify macOS 26+ ASIF support, display `BAYOU_HOME` / config paths, tracked repo & workspace counts, spare workspaces ready for `bayou new`, disk footprint, unmounted workspaces, and orphan files.
 
 ```bash
 bayou doctor

@@ -103,6 +103,12 @@ impl StateStore {
         }
     }
 
+    /// Take the one place in the queue behind a running spare refill, if it is free.
+    pub fn try_queue_refill(&self, repo: &str) -> Result<Option<RepoLock>> {
+        // No repository name starts with a dot, so this can't be another one's lock.
+        self.try_lock_repo(&format!(".refill-{repo}"))
+    }
+
     pub fn load_readonly(&self) -> Result<BayouState> {
         if !self.paths.state_file().exists() {
             return Ok(BayouState::default());
@@ -147,6 +153,11 @@ impl StateStore {
             files.insert(active.base_image.clone());
             files.extend(active.sync_layers.iter().map(|layer| layer.path.clone()));
             files.insert(active.index_path.clone());
+        }
+        for spare in repo_record.iter().flat_map(|record| &record.spares) {
+            files.insert(spare.base_image.clone());
+            files.extend(spare.readonly_shadows.iter().cloned());
+            files.insert(spare.shadow_path.clone());
         }
         for ws in state.workspaces.values().filter(|ws| ws.repo == repo) {
             files.insert(ws.base_image.clone());
@@ -295,6 +306,7 @@ mod tests {
                 active_generation_id: "gen-2".into(),
                 generations: vec![gen1, gen2],
                 next_seq: 2,
+                spares: Vec::new(),
             },
         );
         let mut ws = sample_ws("mono", "old", 0);

@@ -68,10 +68,32 @@ NEXT_PUBLIC_API_URL = "http://localhost:{{port}}/api"
 | `remote` | `string` | `"origin"` | Git remote tracked by `bayou init`, `bayou sync`, and `bayou push`. |
 | `image_size` | `string` | `"100g"` | Sparse ASIF logical max capacity (consumes 0 physical bytes until written). |
 | `max_sync_depth` | `integer` | `4` | Maximum stacked read-only sync shadow layers before `bayou sync` compacts into a fresh `.asif` base generation. |
+| `spare_workspaces` | `integer` | `2` | Workspaces to prepare in the background, ready for the next `bayou new`. `0` turns them off. |
+| `max_spare_workspaces` | `integer` | `4` | Limit on spare workspaces across all repositories. Only read from the top level of your global config, so no project can raise it. |
 | `port_base` | `integer` | `3000` | Starting port number for slot allocation. |
 | `port_stride` | `integer` | `10` | Port offset added per slot (`port = port_base + slot * port_stride`). Wraps into `10000..60000` if it would overflow `u16`. |
 | `exclude_seed_paths` | `string[]` | `[]` | Relative paths skipped when seeding a base image from your host checkout. |
 | `env` | `table` | `{}` | Key-value environment variables injected into the workspace. Keys must match `[A-Za-z_][A-Za-z0-9_]*`. |
+
+## Spare Workspaces
+
+Attaching a disk image is the slow part of `bayou new`, so `bayou` does it ahead of time. After `bayou init`, and whenever you create a workspace, it prepares spares for that repository in the background. The next `bayou new` takes one and gives it your name.
+
+- **Cost:** each spare uses about 66 MB of memory and 15 MiB of disk until it is used. After a reboot they stay gone until you next create or resume a workspace.
+- **Safety:** a spare is only used if nothing has written to it and it matches the current base. Otherwise `bayou` replaces it and attaches a new volume as usual.
+- **Many at once:** once the spares run out, `bayou new` takes as long as it does without them. If you start several agents together, raise both limits.
+
+```toml title="~/.config/bayou/config.toml"
+max_spare_workspaces = 6
+
+[defaults]
+spare_workspaces = 2
+
+[repos.monorepo]
+spare_workspaces = 6
+```
+
+To save the memory instead, set `max_spare_workspaces = 0` and run `bayou gc`.
 
 ## Slot Environment & Templating
 

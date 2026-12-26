@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard};
@@ -66,6 +67,7 @@ impl E2eHarness {
 [defaults]
 image_size = "2g"
 max_sync_depth = 2
+spare_workspaces = 0
 port_base = 4100
 port_stride = 10
 
@@ -126,6 +128,23 @@ APP_DB = "bayou_slot_{{slot}}"
         let out = self.bayou(cwd, &full);
         assert_eq!(out.status.code(), Some(expected_code));
         serde_json::from_slice(&out.stdout).expect("valid JSON error on stdout")
+    }
+
+    fn state(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.bayou_home.join("state.json")).unwrap()).unwrap()
+    }
+
+    /// Wait for the background refill to have one spare ready, and return its mount point.
+    fn spare(&self) -> PathBuf {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let spare = self.state()["repos"]["monorepo"]["spares"][0].clone();
+            if spare["ready"] == true {
+                return spare["mount_point"].as_str().unwrap().into();
+            }
+            assert!(Instant::now() < deadline, "no spare became ready");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn new_ws(&self, name: &str) -> PathBuf {
@@ -455,6 +474,75 @@ fn burn_is_not_fooled_by_evidence_that_only_looks_external() {
     h.bayou_ok(&h.host_repo, &["burn", "pointer"]);
 }
 
+/// Change a file only through a memory map, which updates no timestamp until it is flushed.
+fn edit_through_memory_map(path: &Path) {
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    // SAFETY: Maps one byte of a non-empty file, writes to it and unmaps it.
+    unsafe {
+        let map = libc::mmap(
+            std::ptr::null_mut(),
+            1,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(map, libc::MAP_FAILED);
+        drop(file);
+        *map.cast::<u8>() = b'X';
+        assert_eq!(libc::munmap(map, 1), 0);
+    }
+}
+
+#[test]
+fn new_uses_a_spare_volume_without_weakening_burn() {
+    let h = E2eHarness::new();
+    let config = fs::read_to_string(&h.bayou_config).unwrap();
+    let with_spares = config.replace("spare_workspaces = 0", "spare_workspaces = 1");
+    fs::write(&h.bayou_config, &with_spares).unwrap();
+    h.bayou_ok(&h.host_repo, &["init"]);
+
+    // Claimed: the same volume under its own name, clean, and burned without force.
+    let spare = h.spare();
+    let ws = h.new_ws("feat/claimed");
+    assert!(ws.ends_with("feat-claimed") && !spare.exists());
+    assert!(ws.join("node_modules/dep-a/index.js").exists());
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    assert_eq!(git(&ws, &["branch", "--show-current"]), "feat/claimed");
+    let shadow = h.state()["workspaces"]["monorepo/feat-claimed"]["shadow_path"].clone();
+    assert!(shadow.as_str().unwrap().contains("/spare-"));
+    h.bayou_ok(&h.host_repo, &["burn", "feat-claimed"]);
+    assert!(!Path::new(shadow.as_str().unwrap()).exists());
+
+    // Even an edit that no timestamp shows yet blocks burn.
+    h.spare();
+    let ws = h.new_ws("mapped");
+    let edited = ws.join("packages/billing/index.ts");
+    edit_through_memory_map(&edited);
+    h.bayou_err_json(&h.host_repo, &["burn", "mapped"], 3);
+    assert!(fs::read_to_string(&edited).unwrap().starts_with('X'));
+
+    // A spare that something wrote to is never handed out.
+    fs::write(h.spare().join("stray.txt"), "not yours\n").unwrap();
+    let ws = h.new_ws("fresh");
+    assert_eq!(git(&ws, &["status", "--porcelain"]), "");
+    assert!(!ws.join("stray.txt").exists());
+
+    // Nothing stays attached once the repository is gone.
+    h.spare();
+    h.bayou_ok(&h.host_repo, &["repos", "remove", "monorepo", "--force"]);
+    let attached = Command::new("/usr/bin/hdiutil")
+        .arg("info")
+        .output()
+        .unwrap();
+    let home = h.bayou_home.to_str().unwrap();
+    assert!(!String::from_utf8_lossy(&attached.stdout).contains(home));
+}
+
 #[test]
 fn new_starts_from_the_newest_published_main_in_the_host() {
     let h = E2eHarness::new();
@@ -742,6 +830,7 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
 [defaults]
 image_size = "2g"
 max_sync_depth = 2
+spare_workspaces = 0
 port_base = 4100
 port_stride = 10
 

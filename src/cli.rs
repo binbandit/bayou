@@ -1,6 +1,9 @@
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -285,6 +288,10 @@ pub enum Commands {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+
+    /// Internal helper started in the background to keep spare workspaces ready
+    #[command(name = "__refill-spares", hide = true)]
+    RefillSpares { repo: String },
 }
 
 #[derive(Debug, Subcommand)]
@@ -475,7 +482,8 @@ fn argv_requests_json(args: &[std::ffi::OsString]) -> bool {
 
 fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
     let cwd = std::env::current_dir()?;
-    let engine = BayouEngine::new(BayouPaths::resolve()?, backend::default_backend());
+    let engine = BayouEngine::new(BayouPaths::resolve()?, backend::default_backend())
+        .with_spares(start_refill);
     let (json, quiet) = (cli.json, cli.quiet);
     let out_ui = Palette::stdout();
     let err_ui = Palette::stderr();
@@ -1043,9 +1051,10 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     out_ui.dot(),
                     "Tracked",
                     format!(
-                        "{}, {} active",
+                        "{}, {} active, {} ready",
                         plural(report.repo_count, "repo", "repos"),
-                        plural(report.workspace_count, "workspace", "workspaces")
+                        plural(report.workspace_count, "workspace", "workspaces"),
+                        plural(report.spare_workspaces, "spare", "spares")
                     ),
                 );
                 row(
@@ -1160,7 +1169,37 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         },
 
         Commands::BurnPlan { args } => run_burn_plan(&engine, &cwd, &args),
+
+        Commands::RefillSpares { repo } => {
+            // Claiming a spare keeps macOS's disk service busy for about this long. Attaching
+            // another volume meanwhile takes twice as long, and slows down the next `bayou new`.
+            thread::sleep(Duration::from_millis(300));
+            engine.refill_spares(&repo)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+/// Best effort: without a spare, the next `bayou new` just takes longer.
+fn start_refill(paths: &BayouPaths, repo: &str) {
+    let start = || {
+        Command::new(std::env::current_exe()?)
+            .args(["__refill-spares", repo])
+            .env("BAYOU_HOME", std::path::absolute(&paths.root)?)
+            .env(
+                "BAYOU_CONFIG",
+                std::path::absolute(&paths.global_config_path)?,
+            )
+            // Neither a folder nor a pipe of the caller's may be kept in use.
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Survive Ctrl-C in the terminal that ran the command.
+            .process_group(0)
+            .spawn()
+    };
+    let _: io::Result<_> = start();
 }
 
 /// Compute `[host_dir, rewritten_argv...]` when `cwd` is inside a workspace targeted by `raw_args`.
@@ -1721,6 +1760,7 @@ mod tests {
                     active_generation_id: "gen-1".into(),
                     generations: Vec::new(),
                     next_seq: 1,
+                    spares: Vec::new(),
                 },
             );
         }

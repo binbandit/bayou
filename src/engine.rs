@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -7,13 +8,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
 
-use crate::backend::{AttachSpec, ExpectedBacking, MountStatus, StorageBackend};
+use crate::backend::{AttachSpec, AttachedVolume, ExpectedBacking, MountStatus, StorageBackend};
 use crate::config;
 use crate::error::{BayouError, Result};
 use crate::git;
 use crate::model::{
-    BaseGeneration, BayouState, LayerRef, RepoRecord, SlotEnv, WorkspaceGitStatus, WorkspaceRecord,
-    now_epoch, workspace_key,
+    BaseGeneration, BayouState, EffectiveRepoConfig, LayerRef, RepoRecord, SlotEnv, SpareRecord,
+    WorkspaceGitStatus, WorkspaceRecord, now_epoch, workspace_key,
 };
 use crate::paths::{BayouPaths, PrivateTempDir, default_repo_name, sanitize_slug};
 use crate::state::StateStore;
@@ -21,6 +22,8 @@ use crate::state::StateStore;
 pub struct BayouEngine<B: StorageBackend> {
     pub paths: BayouPaths,
     pub backend: B,
+    /// Starts `refill_spares` for a repository without waiting for it.
+    start_refill: Option<fn(&BayouPaths, &str)>,
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +217,7 @@ pub struct DoctorReport {
     pub config_exists: bool,
     pub repo_count: usize,
     pub workspace_count: usize,
+    pub spare_workspaces: usize,
     pub unmounted_workspaces: Vec<String>,
     pub orphan_files: usize,
     pub total_disk_bytes: u64,
@@ -221,7 +225,17 @@ pub struct DoctorReport {
 
 impl<B: StorageBackend> BayouEngine<B> {
     pub fn new(paths: BayouPaths, backend: B) -> Self {
-        Self { paths, backend }
+        Self {
+            paths,
+            backend,
+            start_refill: None,
+        }
+    }
+
+    /// Keep spare workspaces ready, using `start_refill` to prepare them in the background.
+    pub fn with_spares(mut self, start_refill: fn(&BayouPaths, &str)) -> Self {
+        self.start_refill = Some(start_refill);
+        self
     }
 
     pub fn store(&self) -> StateStore {
@@ -398,10 +412,12 @@ impl<B: StorageBackend> BayouEngine<B> {
             active_generation_id: gen_id,
             generations: vec![generation],
             next_seq: 1,
+            spares: Vec::new(),
         };
         let base_bytes = self.backend.physical_bytes(&base_image);
         guard.state.repos.insert(repo_name, repo.clone());
         guard.commit()?;
+        self.request_refill(&repo, &effective);
 
         Ok(InitResult {
             repo,
@@ -447,12 +463,11 @@ impl<B: StorageBackend> BayouEngine<B> {
         let slot = StateStore::allocate_slot(&guard.state, &repo_name);
         self.paths.ensure_repo_dirs(&repo_name)?;
         let mount_point = self.paths.workspace_mount_point(&repo_name, &ws_id);
-        let shadow_path = self.paths.workspace_shadow_path(&repo_name, &ws_id);
+        let instance_id = generate_instance_id();
+        let mut shadow_path = self
+            .paths
+            .workspace_shadow_path(&repo_name, &ws_id, &instance_id);
         let readonly_shadows = active_gen.readonly_shadow_paths();
-
-        if shadow_path.exists() {
-            return Err(BayouError::WorkspaceAlreadyExists(key));
-        }
 
         let pin_suffix = format!("{repo_name}/ws-{ws_id}");
         let attach_spec = AttachSpec {
@@ -462,8 +477,12 @@ impl<B: StorageBackend> BayouEngine<B> {
             mount_point: mount_point.clone(),
             read_only: false,
         };
+        let spare = repo_snapshot
+            .spares
+            .iter()
+            .find(|spare| effective.spare_workspaces > 0 && self.can_claim(spare, &active_gen));
         // Everything the host can answer overlaps with the slower `diskutil image attach`.
-        let (attach_res, setup_res) = std::thread::scope(|scope| {
+        let (attached, setup_res) = std::thread::scope(|scope| {
             let host_handle = scope.spawn(|| -> Result<_> {
                 let tags = scope.spawn(|| git::host_tags(&repo_snapshot.git_objects_dir));
                 let config =
@@ -482,12 +501,31 @@ impl<B: StorageBackend> BayouEngine<B> {
                 };
                 let mut config = config.join().unwrap()?;
                 config.host_tags = tags.join().unwrap()?;
-                git::pin_host_commit(&repo_snapshot.host_path, &pin_suffix, &target_commit)?;
+                // The base's own commit stays pinned for as long as a workspace uses the base.
+                if target_commit != active_gen.head_commit {
+                    git::pin_host_commit(&repo_snapshot.host_path, &pin_suffix, &target_commit)?;
+                }
                 Ok((target_commit, config))
             });
-            let attach_res = self.backend.attach(&attach_spec);
-            (attach_res, host_handle.join().unwrap())
+            let attached = match spare {
+                Some(_) => None,
+                None => Some(self.backend.attach(&attach_spec)),
+            };
+            (attached, host_handle.join().unwrap())
         });
+        // Work on a spare where it is and move it last, so nobody can see an unfinished workspace.
+        let spare = spare.filter(|spare| self.can_claim(spare, &active_gen));
+        let attach_res = match (spare, attached) {
+            (Some(spare), _) => {
+                shadow_path = spare.shadow_path.clone();
+                Ok(AttachedVolume {
+                    device: spare.device.clone(),
+                    mount_point: spare.mount_point.clone(),
+                })
+            }
+            (None, Some(attached)) => attached,
+            (None, None) => self.backend.attach(&attach_spec),
+        };
 
         let vol = match attach_res {
             Ok(v) => v,
@@ -501,12 +539,20 @@ impl<B: StorageBackend> BayouEngine<B> {
 
         let ws_backing =
             ExpectedBacking::workspace(active_gen.base_image.clone(), shadow_path.clone());
-        let (target_commit, git_config) = setup_res.inspect_err(|_| {
-            let _ = self
+        let discard_volume = || {
+            // Setup may have changed a spare. If so, its seal is broken and a refill replaces it.
+            if spare.is_some() {
+                self.request_refill(&repo_snapshot, &effective);
+                return;
+            }
+            let detached = self
                 .backend
                 .detach(&ws_backing, &vol.mount_point, true, true);
-            let _ = fs::remove_file(&shadow_path);
-        })?;
+            if detached.is_ok() {
+                let _ = fs::remove_file(&shadow_path);
+            }
+        };
+        let (target_commit, git_config) = setup_res.inspect_err(|_| discard_volume())?;
 
         let host_exclude = host_exclude_path(&repo_snapshot.git_objects_dir);
 
@@ -524,10 +570,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             git_config,
         ) {
             git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
-            let _ = self
-                .backend
-                .detach(&ws_backing, &vol.mount_point, true, true);
-            let _ = fs::remove_file(&shadow_path);
+            discard_volume();
             return Err(err);
         }
 
@@ -540,15 +583,14 @@ impl<B: StorageBackend> BayouEngine<B> {
                 None
             };
 
-        let env = config::build_slot_env(&effective, &repo_name, &ws_id, slot, &vol.mount_point);
-        let instance_id = generate_instance_id();
+        let env = config::build_slot_env(&effective, &repo_name, &ws_id, slot, &mount_point);
         let workspace = WorkspaceRecord {
             id: ws_id,
             repo: repo_name,
             instance_id,
             branch: branch_name,
             slot,
-            mount_point: vol.mount_point,
+            mount_point,
             device: vol.device,
             base_image: active_gen.base_image,
             readonly_shadows,
@@ -561,10 +603,273 @@ impl<B: StorageBackend> BayouEngine<B> {
             created_at_epoch: now_epoch(),
         };
 
-        guard.state.workspaces.insert(key, workspace.clone());
-        guard.commit()?;
+        if let Some(repo) = guard.state.repos.get_mut(&workspace.repo) {
+            repo.spares
+                .retain(|spare| spare.shadow_path != workspace.shadow_path);
+        }
+        guard
+            .state
+            .workspaces
+            .insert(key.clone(), workspace.clone());
+        guard.save()?;
+        if let Some(spare) = spare
+            && let Err(err) = self
+                .backend
+                .rename_mount(&spare.mount_point, &workspace.mount_point)
+        {
+            guard.state.workspaces.remove(&key);
+            if let Some(repo) = guard.state.repos.get_mut(&workspace.repo) {
+                repo.spares.push(SpareRecord {
+                    ready: false,
+                    ..spare.clone()
+                });
+            }
+            guard.save()?;
+            git::unpin_host_ref(&repo_snapshot.host_path, &pin_suffix);
+            self.request_refill(&repo_snapshot, &effective);
+            return Err(err);
+        }
+        drop(guard);
+        self.request_refill(&repo_snapshot, &effective);
 
         Ok(CreateWorkspaceResult { workspace, env })
+    }
+
+    /// Whether a spare is still mounted, untouched, and what a new workspace on `generation` needs.
+    fn can_claim(&self, spare: &SpareRecord, generation: &BaseGeneration) -> bool {
+        spare.ready
+            && spare.is_built_from(generation)
+            && self.backend.is_mounted(&spare.mount_point)
+            && spare.sealed_vol_modtime.is_some()
+            && self.backend.volume_modtime(&spare.mount_point) == spare.sealed_vol_modtime
+            && spare.shadow_path.exists()
+    }
+
+    fn request_refill(&self, repo: &RepoRecord, config: &EffectiveRepoConfig) {
+        if let Some(start_refill) = self.start_refill
+            && (config.spare_workspaces > 0 || !repo.spares.is_empty())
+        {
+            start_refill(&self.paths, &repo.name);
+        }
+    }
+
+    /// Throw away the spares `bayou new` can no longer use, then build the missing ones.
+    ///
+    /// Holding the repository lock throughout keeps `sync` from changing the base meanwhile, and
+    /// `burn` and `gc` from sweeping files that are still being built.
+    pub fn refill_spares(&self, repo_name: &str) -> Result<()> {
+        // The home can be gone by now. Taking a lock would bring its folder back.
+        if !self.paths.state_file().exists() {
+            return Ok(());
+        }
+        // One refill waiting is enough. It sees every change made before its turn comes.
+        let Some(turn) = self.store().try_queue_refill(repo_name)? else {
+            return Ok(());
+        };
+        let _repo_lock = self.store().lock_repo(repo_name)?;
+        drop(turn);
+
+        let Some(repo) = self.store().load_readonly()?.repos.remove(repo_name) else {
+            return Ok(());
+        };
+        let config = config::resolve_effective_config(
+            &self.paths.global_config_path,
+            repo_name,
+            &repo.host_path,
+        )?;
+        self.retire_unusable_spares(repo_name, config.spare_workspaces)?;
+        let built = self.build_missing_spares(repo_name, &config);
+
+        // `sync` had to keep an old base that a spare was built on, and `burn` leaves files alone
+        // while this holds the repository lock.
+        let guard = self.store().lock()?;
+        let orphans =
+            collect_unreferenced_repo_files(&self.backend, &self.paths, &guard.state, repo_name)?;
+        delete_files(&self.backend, &orphans);
+        built
+    }
+
+    fn build_missing_spares(&self, repo_name: &str, config: &EffectiveRepoConfig) -> Result<()> {
+        while self.make_room_for_spare(repo_name, config)? {
+            let Some((repo, generation, spare)) = self.reserve_spare(repo_name, config)? else {
+                break;
+            };
+            self.build_spare(&repo, &generation, spare)?;
+        }
+        Ok(())
+    }
+
+    fn retire_unusable_spares(&self, repo_name: &str, wanted: usize) -> Result<usize> {
+        let mut kept = 0;
+        self.retire_spares(repo_name, |spare, generation| {
+            let keep = kept < wanted && self.can_claim(spare, generation);
+            kept += usize::from(keep);
+            keep
+        })
+    }
+
+    /// Eject and delete the spares `keep` turns down, and return how many are gone. The caller
+    /// holds the repository lock.
+    fn retire_spares(
+        &self,
+        repo_name: &str,
+        mut keep: impl FnMut(&SpareRecord, &BaseGeneration) -> bool,
+    ) -> Result<usize> {
+        let mut guard = self.store().lock()?;
+        let Some(repo) = guard.state.repos.get_mut(repo_name) else {
+            return Ok(0);
+        };
+        let Some(generation) = repo.active_generation().cloned() else {
+            return Ok(0);
+        };
+        // Save this first, so `bayou new` can't claim a spare while it is being ejected.
+        for spare in &mut repo.spares {
+            spare.ready = spare.ready && keep(spare, &generation);
+        }
+        let mut retired: Vec<_> = repo.spares.iter().filter(|s| !s.ready).cloned().collect();
+        if retired.is_empty() {
+            return Ok(0);
+        }
+        guard.commit()?;
+        // One that is in use stays on record, and the next refill tries again.
+        retired.retain(|spare| self.discard_spare(spare).is_ok());
+        self.update_spares(repo_name, |spares| {
+            spares.retain(|spare| !retired.contains(spare));
+        })?;
+        Ok(retired.len())
+    }
+
+    fn update_spares(
+        &self,
+        repo_name: &str,
+        update: impl FnOnce(&mut Vec<SpareRecord>),
+    ) -> Result<()> {
+        let mut guard = self.store().lock()?;
+        if let Some(repo) = guard.state.repos.get_mut(repo_name) {
+            update(&mut repo.spares);
+        }
+        guard.commit()
+    }
+
+    /// While the limit across all repositories is reached, take spares from whichever has most.
+    /// Returns whether another spare may be built.
+    ///
+    /// A repository without any always gets one. After that it only takes from one that still has as
+    /// many left, so repositories in use at once don't keep taking each other's.
+    fn make_room_for_spare(&self, repo_name: &str, config: &EffectiveRepoConfig) -> Result<bool> {
+        let count = |repo: &RepoRecord| repo.spares.len();
+        loop {
+            let state = self.store().load_readonly()?;
+            let own = state.repos.get(repo_name).map_or(0, count);
+            if own >= config.spare_workspaces {
+                return Ok(false);
+            }
+            if state.repos.values().map(count).sum::<usize>() < config.max_spare_workspaces {
+                return Ok(true);
+            }
+            let mut candidates: Vec<_> = state
+                .repos
+                .values()
+                .filter(|repo| repo.name != repo_name)
+                .filter(|repo| count(repo) > own + usize::from(own > 0))
+                .flat_map(|repo| repo.spares.iter().map(move |spare| (repo, spare)))
+                .collect();
+            candidates.sort_by_key(|(repo, spare)| (Reverse(count(repo)), spare.created_at_epoch));
+            let mut freed = 0;
+            for (giver, candidate) in candidates {
+                // Never wait for another repository: its own refill may be waiting for this one.
+                if let Some(_giver_lock) = self.store().try_lock_repo(&giver.name)? {
+                    freed = self.retire_spares(&giver.name, |spare, _| {
+                        spare.shadow_path != candidate.shadow_path
+                    })?;
+                }
+                // One that is in use can't be ejected, so try the next.
+                if freed > 0 {
+                    break;
+                }
+            }
+            if freed == 0 {
+                return Ok(false);
+            }
+        }
+    }
+
+    /// Record a spare before it exists, so a refill that dies halfway leaves something for the next
+    /// one to find and clean up.
+    fn reserve_spare(
+        &self,
+        repo_name: &str,
+        config: &EffectiveRepoConfig,
+    ) -> Result<Option<(RepoRecord, BaseGeneration, SpareRecord)>> {
+        let mut guard = self.store().lock()?;
+        let total: usize = guard.state.repos.values().map(|r| r.spares.len()).sum();
+        let Some(repo) = guard.state.repos.get_mut(repo_name) else {
+            return Ok(None);
+        };
+        let Some(generation) = repo.active_generation().cloned() else {
+            return Ok(None);
+        };
+        if total >= config.max_spare_workspaces {
+            return Ok(None);
+        }
+        let id = format!("spare-{}", generate_instance_id());
+        let spare = SpareRecord {
+            mount_point: self.paths.seed_mount_point(repo_name, &id),
+            device: String::new(),
+            base_image: generation.base_image.clone(),
+            readonly_shadows: generation.readonly_shadow_paths(),
+            shadow_path: self.paths.checkpoint_shadow_path(repo_name, &id),
+            sealed_vol_modtime: None,
+            ready: false,
+            created_at_epoch: now_epoch(),
+        };
+        repo.spares.push(spare.clone());
+        let repo = repo.clone();
+        guard.commit()?;
+        Ok(Some((repo, generation, spare)))
+    }
+
+    fn build_spare(
+        &self,
+        repo: &RepoRecord,
+        generation: &BaseGeneration,
+        reserved: SpareRecord,
+    ) -> Result<()> {
+        let built = self.backend.attach(&reserved.attach_spec()).map(|volume| {
+            let sealed_vol_modtime = self.backend.volume_modtime(&volume.mount_point);
+            git::warm_file_cache(
+                &volume.mount_point,
+                &repo.git_objects_dir,
+                &generation.index_path,
+            );
+            SpareRecord {
+                device: volume.device,
+                sealed_vol_modtime,
+                ready: true,
+                ..reserved.clone()
+            }
+        });
+        let abandoned = built.is_err() && self.discard_spare(&reserved).is_ok();
+        self.update_spares(&repo.name, |spares| {
+            if let Ok(built) = &built
+                && let Some(spare) = spares.iter_mut().find(|spare| **spare == reserved)
+            {
+                *spare = built.clone();
+            }
+            spares.retain(|spare| !(abandoned && *spare == reserved));
+        })?;
+        built.map(drop)
+    }
+
+    /// Eject a spare wherever it is mounted, then delete it. Nothing using it is stopped: the error
+    /// leaves it alone instead.
+    fn discard_spare(&self, spare: &SpareRecord) -> Result<()> {
+        self.backend.eject(&spare.backing())?;
+        let _ = fs::remove_dir(&spare.mount_point);
+        if file_exists_strict(&spare.shadow_path)? {
+            fs::remove_file(&spare.shadow_path)?;
+        }
+        Ok(())
     }
 
     /// Re-attach an unmounted workspace (for example after a reboot) without losing its shadow delta.
@@ -607,12 +912,15 @@ impl<B: StorageBackend> BayouEngine<B> {
                         updated.shadow_path.display()
                     )));
                 }
+                // Unmounting a volume leaves its image attached, and it can't be attached twice.
+                self.backend.eject(&updated.backing())?;
                 let vol = self.backend.attach(&updated.attach_spec())?;
                 updated.device = vol.device.clone();
                 if let Some(ws_mut) = guard.state.workspaces.get_mut(&key) {
                     ws_mut.device = vol.device;
                 }
                 guard.commit()?;
+                self.request_refill(&repo, &effective);
             }
         }
 
@@ -872,6 +1180,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         for suffix in refs_to_unpin {
             git::unpin_host_ref(&repo_snapshot.host_path, &format!("{repo_name}/{suffix}"));
         }
+        // Replace outdated spares, but don't build the first ones for a repository nobody uses.
+        if !repo_snapshot.spares.is_empty() {
+            self.request_refill(&repo_snapshot, &effective);
+        }
 
         Ok(SyncResult {
             repo: repo_name,
@@ -931,10 +1243,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         let child_key = workspace_key(&repo_name, &child_id);
         let child_slot = StateStore::allocate_slot(&guard.state, &repo_name);
         let child_mount = self.paths.workspace_mount_point(&repo_name, &child_id);
-        let child_shadow = self.paths.workspace_shadow_path(&repo_name, &child_id);
-        if child_shadow.exists() {
-            return Err(BayouError::WorkspaceAlreadyExists(child_key));
-        }
+        let instance_id = generate_instance_id();
+        let child_shadow = self
+            .paths
+            .workspace_shadow_path(&repo_name, &child_id, &instance_id);
 
         // If bayou itself was launched from inside the source workspace, move our own CWD away so
         // we don't block our own eject.
@@ -982,6 +1294,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                 if !src_ws.shadow_path.exists() {
                     return Err(BayouError::UnmountedWorkspace { name: src_ws.key() });
                 }
+                // Never copy a shadow that is still in use at another path.
+                self.backend.eject(&src_backing)?;
             }
         }
 
@@ -1101,7 +1415,6 @@ impl<B: StorageBackend> BayouEngine<B> {
             &child_vol.mount_point,
         );
 
-        let instance_id = generate_instance_id();
         let child_ws = WorkspaceRecord {
             id: child_id,
             repo: repo_name,
@@ -1287,9 +1600,16 @@ impl<B: StorageBackend> BayouEngine<B> {
         let mut saved_branch = None;
         let mut saved_commit = None;
         let ws_backing = ws.backing();
-        let mount_status = self.backend.mount_status(&ws.mount_point, &ws_backing)?;
+        let (mount_status, busy) = std::thread::scope(|scope| {
+            let busy = scope.spawn(|| match force {
+                true => Vec::new(),
+                false => self.backend.open_processes(&ws.mount_point),
+            });
+            let status = self.backend.mount_status(&ws.mount_point, &ws_backing);
+            (status, busy.join().unwrap())
+        });
 
-        match mount_status {
+        match mount_status? {
             MountStatus::MountedForeign => {
                 return Err(BayouError::Backend(format!(
                     "refusing to inspect or burn workspace '{key}': mount point '{}' is occupied by a different volume",
@@ -1299,18 +1619,15 @@ impl<B: StorageBackend> BayouEngine<B> {
             MountStatus::MountedExpected => {
                 // Check busy processes BEFORE inspection unless `--force` so we never SIGKILL an
                 // active editor/agent holding unsaved buffers on a clean mount.
-                if !force {
-                    let busy = self.backend.open_processes(&ws.mount_point);
-                    if !busy.is_empty() {
-                        return Err(BayouError::BusyWorkspace {
-                            name: key.to_string(),
-                            detail: format!(
-                                "active process(es) {:?} still have open files in {}",
-                                busy,
-                                ws.mount_point.display()
-                            ),
-                        });
-                    }
+                if !busy.is_empty() {
+                    return Err(BayouError::BusyWorkspace {
+                        name: key.to_string(),
+                        detail: format!(
+                            "active process(es) {:?} still have open files in {}",
+                            busy,
+                            ws.mount_point.display()
+                        ),
+                    });
                 }
 
                 // Capture APFS volume_modtime BEFORE running live Git inspection so any write that
@@ -1420,9 +1737,9 @@ impl<B: StorageBackend> BayouEngine<B> {
                 }
             }
             MountStatus::NotMounted => {
-                // Strictly check shadow existence so an EACCES permission error is never mistaken
-                // for a genuinely absent shadow file!
-                let shadow_exists = file_exists_strict(&ws.shadow_path)?;
+                let shadow_exists = self.shadow_exists(&ws)?;
+                // A `bayou new` that died on its last step leaves the volume at its hidden path.
+                self.backend.eject(&ws_backing)?;
                 if shadow_exists {
                     // Unmounted workspace (e.g. after reboot) whose shadow file STILL holds potential work!
                     let check = BurnCheck {
@@ -1465,6 +1782,30 @@ impl<B: StorageBackend> BayouEngine<B> {
             reclaimed_bytes: shadow_bytes,
             refs_to_unpin,
         })
+    }
+
+    /// Whether a workspace's changes are still on disk. A recorded path can lead somewhere else, for
+    /// example once a symlink it went through has moved, so a different file of that name in this
+    /// home is an error: forgetting the workspace would sweep the only copy away.
+    fn shadow_exists(&self, ws: &WorkspaceRecord) -> Result<bool> {
+        let exists = file_exists_strict(&ws.shadow_path)?;
+        let recorded = fs::canonicalize(&ws.shadow_path).ok();
+        let name = ws.shadow_path.file_name().unwrap_or_default();
+        for dir in [
+            self.paths.repo_shadows_dir(&ws.repo),
+            self.paths.repo_checkpoints_dir(&ws.repo),
+        ] {
+            let here = dir.join(name);
+            if file_exists_strict(&here)? && fs::canonicalize(&here).ok() != recorded {
+                return Err(BayouError::State(format!(
+                    "the changes in workspace '{}' were recorded at '{}', but this home has them at '{}'; make the recorded path lead there again",
+                    ws.key(),
+                    ws.shadow_path.display(),
+                    here.display()
+                )));
+            }
+        }
+        Ok(exists)
     }
 
     fn verify_frozen_shadow(
@@ -1956,6 +2297,10 @@ impl<B: StorageBackend> BayouEngine<B> {
             )));
         }
 
+        // Spares first: one that is in use stops the removal, so stop before burning anything.
+        for spare in &repo_record.spares {
+            self.discard_spare(spare)?;
+        }
         let mut reclaimed_bytes = 0u64;
         for key in &ws_keys {
             let pending = self.burn_workspace_locked(&mut guard.state, key, true, None, None)?;
@@ -1999,6 +2344,29 @@ impl<B: StorageBackend> BayouEngine<B> {
     }
 
     pub fn gc(&self, dry_run: bool, prune_unmounted: bool) -> Result<GcResult> {
+        // An outdated spare would otherwise keep its whole base image from being reclaimed.
+        if !dry_run {
+            let state = self.store().load_readonly()?;
+            let mut total = 0usize;
+            for repo in state.repos.values().filter(|r| !r.spares.is_empty()) {
+                let others = total;
+                total += repo.spares.len();
+                // One project's broken config must not stop the others from being cleaned up.
+                let Ok(config) = config::resolve_effective_config(
+                    &self.paths.global_config_path,
+                    &repo.name,
+                    &repo.host_path,
+                ) else {
+                    continue;
+                };
+                if let Some(_repo_lock) = self.store().try_lock_repo(&repo.name)? {
+                    let room = config.max_spare_workspaces.saturating_sub(others);
+                    let wanted = config.spare_workspaces.min(room);
+                    let removed = self.retire_unusable_spares(&repo.name, wanted)?;
+                    total = total.saturating_sub(removed);
+                }
+            }
+        }
         let mut guard = self.store().lock()?;
         let mut stale_workspaces_removed = Vec::new();
         let mut unmounted_workspaces_preserved = Vec::new();
@@ -2041,7 +2409,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 unmounted_workspaces_preserved.push(key);
                 continue;
             }
-            let shadow_exists = match file_exists_strict(&ws.shadow_path) {
+            let shadow_exists = match self.shadow_exists(&ws) {
                 Ok(exists) => exists,
                 Err(_) => {
                     unmounted_workspaces_preserved.push(key);
@@ -2049,6 +2417,11 @@ impl<B: StorageBackend> BayouEngine<B> {
                 }
             };
             if shadow_exists && !prune_unmounted {
+                unmounted_workspaces_preserved.push(key);
+                continue;
+            }
+            // The volume can still be attached somewhere else. Its record is what finds it again.
+            if !dry_run && self.backend.eject(&ws.backing()).is_err() {
                 unmounted_workspaces_preserved.push(key);
                 continue;
             }
@@ -2163,6 +2536,12 @@ impl<B: StorageBackend> BayouEngine<B> {
             config_exists: self.paths.global_config_path.exists(),
             repo_count: state.repos.len(),
             workspace_count: state.workspaces.len(),
+            spare_workspaces: state
+                .repos
+                .values()
+                .flat_map(|repo| &repo.spares)
+                .filter(|spare| spare.ready && self.backend.is_mounted(&spare.mount_point))
+                .count(),
             unmounted_workspaces,
             orphan_files,
             total_disk_bytes,
@@ -2395,15 +2774,12 @@ fn collect_unreferenced_repo_files<B: StorageBackend>(
     state: &BayouState,
     repo_name: &str,
 ) -> Result<Vec<PathBuf>> {
-    // Canonicalize referenced paths so symlink aliases (e.g. `/tmp` vs `/private/tmp`) never
-    // cause active base images, indexes, or shadows to be misclassified as orphans!
-    let mut referenced = HashSet::new();
-    for p in StateStore::referenced_files(state, repo_name) {
-        if let Ok(canon) = fs::canonicalize(&p) {
-            referenced.insert(canon);
-        }
-        referenced.insert(p);
-    }
+    // Compare names, which are unique within a repository. A recorded path can stop resolving, for
+    // example once a symlink it went through is gone, and must not make live work look unused.
+    let referenced: HashSet<_> = StateStore::referenced_files(state, repo_name)
+        .iter()
+        .filter_map(|path| path.file_name().map(ToOwned::to_owned))
+        .collect();
     let root_dev = fs::metadata(&paths.root).ok().map(|m| m.dev());
     let mut orphans = Vec::new();
     for dir in [
@@ -2428,8 +2804,7 @@ fn collect_unreferenced_repo_files<B: StorageBackend>(
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let path = entry.path();
-            let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if path.is_file() && !referenced.contains(&path) && !referenced.contains(&canon) {
+            if path.is_file() && !referenced.contains(&entry.file_name()) {
                 orphans.push(path);
             }
         }
@@ -2774,7 +3149,6 @@ fn path_equals_canon(path: &Path, target: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::AttachedVolume;
     use std::collections::HashMap;
     use std::sync::Mutex;
     use tempfile::TempDir;
@@ -2792,6 +3166,8 @@ mod tests {
         busy_pids: Mutex<HashMap<PathBuf, Vec<u32>>>,
         next_disk: Mutex<u32>,
         fail_mount_status: Mutex<bool>,
+        fail_attach: Mutex<bool>,
+        vol_modtime: Mutex<Option<(i64, i64)>>,
         /// Optional one-shot file write injected right before `detach` snapshots the mount,
         /// simulating a racing editor writing between mounted check and eject.
         pre_detach_write: Mutex<Option<(PathBuf, PathBuf, Vec<u8>)>>,
@@ -2888,7 +3264,14 @@ mod tests {
             Ok(())
         }
 
+        fn volume_modtime(&self, _mount_point: &Path) -> Option<(i64, i64)> {
+            *self.vol_modtime.lock().unwrap()
+        }
+
         fn attach(&self, spec: &AttachSpec) -> Result<AttachedVolume> {
+            if *self.fail_attach.lock().unwrap() {
+                return Err(BayouError::Backend("simulated attach failure".into()));
+            }
             fs::create_dir_all(&spec.mount_point)?;
             let layers = self.layers.lock().unwrap();
             let mut merged = merge_layers(&layers, &spec.base_image, &spec.readonly_shadows);
@@ -2923,6 +3306,29 @@ mod tests {
                 device: dev,
                 mount_point: spec.mount_point.clone(),
             })
+        }
+
+        fn rename_mount(&self, from: &Path, to: &Path) -> Result<()> {
+            let mut mounts = self.mounts.lock().unwrap();
+            fs::rename(from, to)?;
+            let mount = mounts.remove(from).expect("renaming an unmounted path");
+            mounts.insert(to.to_path_buf(), mount);
+            Ok(())
+        }
+
+        fn eject(&self, expected: &ExpectedBacking) -> Result<()> {
+            let mounts = self.mounts.lock().unwrap();
+            let mount_point = mounts
+                .iter()
+                .find_map(|(path, mount)| (&mount.backing == expected).then(|| path.clone()));
+            drop(mounts);
+            let Some(mount_point) = mount_point else {
+                return Ok(());
+            };
+            if self.busy_pids.lock().unwrap().contains_key(&mount_point) {
+                return Err(BayouError::Backend("resource busy".into()));
+            }
+            self.detach(expected, &mount_point, false, false)
         }
 
         fn detach(
@@ -3204,6 +3610,303 @@ mod tests {
                 })
                 .unwrap()
         }
+    }
+
+    impl TestCtx {
+        fn spares(&self, repo: &str) -> Vec<SpareRecord> {
+            let state = self.engine.store().load_readonly().unwrap();
+            state.repos[repo].spares.clone()
+        }
+
+        fn refill(&self) -> Vec<SpareRecord> {
+            self.engine.refill_spares("monorepo").unwrap();
+            self.spares("monorepo")
+        }
+
+        fn set_modtime(&self, time: i64) {
+            *self.engine.backend.vol_modtime.lock().unwrap() = Some((time, 0));
+        }
+
+        fn set_config(&self, toml: &str) {
+            fs::write(self.tmp.path().join("config.toml"), toml).unwrap();
+        }
+
+        fn set_busy(&self, mount_point: &Path) {
+            let mut busy = self.engine.backend.busy_pids.lock().unwrap();
+            busy.insert(mount_point.to_path_buf(), vec![4242]);
+        }
+    }
+
+    #[test]
+    fn new_claims_a_spare_and_a_mistyped_ref_does_not_waste_it() {
+        let ctx = TestCtx::new();
+        ctx.set_modtime(1);
+        let spares = ctx.refill();
+        assert_eq!(spares.len(), 2);
+
+        let mistyped = ctx.engine.create_workspace(CreateWorkspaceOptions {
+            repo: None,
+            cwd: ctx.host.clone(),
+            name: Some("typo".into()),
+            git_ref: Some("no-such-ref".into()),
+            owner_pid: None,
+        });
+        assert!(mistyped.is_err());
+        assert_eq!(ctx.spares("monorepo"), spares);
+
+        let ws = ctx.new_ws("feat/login").workspace;
+        assert_eq!(ws.shadow_path, spares[0].shadow_path);
+        assert!(!spares[0].mount_point.exists());
+        assert!(ws.mount_point.join("node_modules/pkg/index.js").exists());
+        assert_eq!(git_output(&ws.mount_point, &["status", "--porcelain"]), "");
+        assert_eq!(ctx.spares("monorepo"), spares[1..]);
+
+        // The usual protection applies, and cleaning up leaves the other spare alone.
+        fs::write(ws.mount_point.join("app.ts"), "work\n").unwrap();
+        ctx.set_modtime(2);
+        assert!(matches!(
+            ctx.burn("feat-login"),
+            Err(BayouError::DirtyWorkspace { .. })
+        ));
+        run_git(&ws.mount_point, &["checkout", "--", "app.ts"]);
+        ctx.burn("feat-login").unwrap();
+        ctx.set_modtime(1);
+        ctx.engine.gc(false, false).unwrap();
+        assert_eq!(ctx.refill()[0], spares[1]);
+        assert!(spares[1].shadow_path.exists());
+    }
+
+    #[test]
+    fn only_untouched_current_spares_are_claimed_and_the_rest_are_replaced() {
+        let ctx = TestCtx::new();
+        let assert_replaced = |old: &[SpareRecord], name: &str| {
+            let shadow = ctx.new_ws(name).workspace.shadow_path;
+            assert!(old.iter().all(|spare| spare.shadow_path != shadow));
+            let new = ctx.refill();
+            assert_eq!(new.len(), 2);
+            for spare in old {
+                assert!(!new.contains(spare) && !spare.shadow_path.exists());
+                assert!(!ctx.engine.backend.is_mounted(&spare.mount_point));
+            }
+            new
+        };
+
+        // Without a seal there is no telling whether anything wrote to it.
+        let spares = ctx.refill();
+        assert_ne!(
+            ctx.new_ws("no-seal").workspace.shadow_path,
+            spares[0].shadow_path
+        );
+
+        ctx.set_modtime(1);
+        let spares = assert_replaced(&spares, "sealed");
+        ctx.set_modtime(2);
+        let spares = assert_replaced(&spares, "after-a-write");
+
+        commit_file(&ctx.host, "app.ts", "export const v = 2;\n", "v2");
+        run_git(&ctx.host, &["push", "-q", "origin", "main"]);
+        ctx.sync();
+        let spares = assert_replaced(&spares, "after-a-sync");
+
+        ctx.engine.backend.simulate_reboot();
+        assert_replaced(&spares, "after-a-reboot");
+    }
+
+    #[test]
+    fn refill_cleans_up_after_a_crash_or_a_failed_build() {
+        let ctx = TestCtx::new();
+        *ctx.engine.backend.fail_attach.lock().unwrap() = true;
+        assert!(ctx.engine.refill_spares("monorepo").is_err());
+        assert!(ctx.spares("monorepo").is_empty());
+        *ctx.engine.backend.fail_attach.lock().unwrap() = false;
+
+        // A refill died while building the second one.
+        ctx.set_modtime(1);
+        let spares = ctx.refill();
+        ctx.engine
+            .update_spares("monorepo", |spares| spares[1].ready = false)
+            .unwrap();
+        let rebuilt = ctx.refill();
+        assert_eq!((rebuilt.len(), &rebuilt[0]), (2, &spares[0]));
+        assert!(!spares[1].shadow_path.exists());
+        assert!(!ctx.engine.backend.is_mounted(&spares[1].mount_point));
+    }
+
+    #[test]
+    fn a_new_that_died_before_moving_its_spare_can_be_resumed_or_cleaned_up() {
+        let ctx = TestCtx::new();
+        ctx.set_modtime(1);
+        // The workspace is on record, but its volume is still at the spare's hidden path.
+        let die_before_the_move = |name: &str| {
+            let spare = ctx.refill().remove(0);
+            let ws = ctx.new_ws(name).workspace;
+            assert_eq!(ws.shadow_path, spare.shadow_path);
+            let backend = &ctx.engine.backend;
+            backend
+                .rename_mount(&ws.mount_point, &spare.mount_point)
+                .unwrap();
+            (ws, spare.mount_point)
+        };
+        let is_gone = |(ws, hidden): &(WorkspaceRecord, PathBuf)| {
+            !ctx.engine.backend.is_mounted(hidden) && !ws.shadow_path.exists()
+        };
+
+        let resumed = die_before_the_move("resumed");
+        ctx.engine
+            .resume_workspace(Some("resumed"), None, &ctx.host)
+            .unwrap();
+        assert!(ctx.engine.backend.is_mounted(&resumed.0.mount_point));
+
+        let forked = die_before_the_move("forked");
+        ctx.set_busy(&forked.1);
+        assert!(ctx.fork("forked", "child").is_err());
+        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.fork("forked", "child").unwrap();
+        assert!(!ctx.engine.backend.is_mounted(&forked.1));
+
+        let burned = die_before_the_move("burned");
+        ctx.burn("burned").unwrap();
+        assert!(is_gone(&burned));
+
+        // Its record is what finds the volume, so it stays for as long as the volume does.
+        let pruned = die_before_the_move("pruned");
+        ctx.set_busy(&pruned.1);
+        let kept = ctx.engine.gc(false, true).unwrap();
+        assert_eq!(kept.unmounted_workspaces_preserved, ["monorepo/pruned"]);
+        assert!(pruned.0.shadow_path.exists());
+        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.engine.gc(false, true).unwrap();
+        assert!(is_gone(&pruned));
+
+        ctx.engine.remove_repo("monorepo", true).unwrap();
+        assert!(ctx.engine.backend.mounts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_shadow_that_is_not_where_it_was_recorded_is_never_swept() {
+        let ctx = TestCtx::new();
+        let shadow = ctx.new_ws("work").workspace.shadow_path;
+        ctx.engine.backend.simulate_reboot();
+        // As when `BAYOU_HOME` was a symlink that now leads to another home.
+        let elsewhere = ctx.tmp.path().join("other-home/shadows/monorepo");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let mut guard = ctx.engine.store().lock().unwrap();
+        let ws = guard.state.workspaces.get_mut("monorepo/work").unwrap();
+        ws.shadow_path = elsewhere.join(shadow.file_name().unwrap());
+        guard.commit().unwrap();
+
+        // The other home may even have a file of the same name.
+        let namesake = elsewhere.join(shadow.file_name().unwrap());
+        for namesake_exists in [false, true] {
+            if namesake_exists {
+                fs::write(&namesake, b"mock-shadow").unwrap();
+            }
+            for prune in [false, true] {
+                let kept = ctx.engine.gc(false, prune).unwrap();
+                assert_eq!(kept.unmounted_workspaces_preserved, ["monorepo/work"]);
+            }
+            let refused = ctx.burn("work").unwrap_err().to_string();
+            assert!(refused.contains(shadow.to_str().unwrap()), "{refused}");
+            assert!(shadow.exists());
+        }
+        assert!(namesake.exists());
+    }
+
+    #[test]
+    fn refill_reclaims_an_old_base_once_nothing_uses_it() {
+        let ctx = TestCtx::new();
+        ctx.set_modtime(1);
+        ctx.set_config("[defaults]\nmax_sync_depth = 1\n");
+        let compact = |version: &str| {
+            commit_file(&ctx.host, "app.ts", version, "next");
+            run_git(&ctx.host, &["push", "-q", "origin", "main"]);
+            assert!(ctx.sync().compacted);
+        };
+
+        // One spare on the old base is in use when the others are replaced.
+        let old = ctx.refill();
+        ctx.set_busy(&old[0].mount_point);
+        compact("two\n");
+        ctx.refill();
+        assert!(old[0].base_image.exists());
+        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.refill();
+        assert!(!old[0].base_image.exists());
+
+        // The last workspace on the old base is burned while a refill is running.
+        let ws = ctx.new_ws("last").workspace;
+        compact("three\n");
+        ctx.refill();
+        let refill_running = ctx.engine.store().lock_repo("monorepo").unwrap();
+        ctx.burn("last").unwrap();
+        assert!(ws.base_image.exists());
+        drop(refill_running);
+        ctx.refill();
+        assert!(!ws.base_image.exists());
+    }
+
+    #[test]
+    fn a_spare_in_use_is_kept_until_it_is_free_and_never_piles_up() {
+        let ctx = TestCtx::new();
+        ctx.set_modtime(1);
+        let spares = ctx.refill();
+        let busy = &spares[0].mount_point;
+        ctx.set_busy(busy);
+        ctx.set_config("[defaults]\nspare_workspaces = 0\n");
+        for _ in 0..3 {
+            let left = ctx.refill();
+            assert_eq!(left.len(), 1);
+            assert!(!left[0].ready && ctx.engine.backend.is_mounted(busy));
+        }
+        assert_ne!(ctx.new_ws("a").workspace.shadow_path, spares[0].shadow_path);
+
+        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.engine.gc(false, false).unwrap();
+        assert!(ctx.spares("monorepo").is_empty() && !spares[0].shadow_path.exists());
+    }
+
+    #[test]
+    fn spares_stay_within_the_limit_for_all_repositories() {
+        let ctx = TestCtx::new();
+        ctx.set_modtime(1);
+        ctx.init(&ctx.host, Some("other")).unwrap();
+        ctx.init(&ctx.host, Some("third")).unwrap();
+        ctx.set_config("max_spare_workspaces = 3\n");
+        // A project can ask for any number, but only the user's own config sets the limit.
+        fs::write(ctx.host.join(".bayou.toml"), "spare_workspaces = 50\n").unwrap();
+
+        let counts = || ["other", "monorepo", "third"].map(|repo| ctx.spares(repo).len());
+        ctx.engine.refill_spares("other").unwrap();
+        assert_eq!(counts(), [3, 0, 0]);
+        // Whoever asks next gets one, even if the oldest is in use, and asking again takes no more
+        // than a fair share.
+        ctx.set_busy(&ctx.spares("other")[0].mount_point);
+        for repo in ["monorepo", "other", "monorepo"] {
+            ctx.engine.refill_spares(repo).unwrap();
+            assert_eq!(counts(), [2, 1, 0]);
+        }
+
+        // A busy repository's spares are left alone.
+        let busy = ["other", "monorepo"].map(|repo| ctx.engine.store().lock_repo(repo).unwrap());
+        ctx.engine.refill_spares("third").unwrap();
+        assert_eq!(counts(), [2, 1, 0]);
+        drop(busy);
+        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.engine.refill_spares("third").unwrap();
+        assert_eq!(counts(), [1, 1, 1]);
+
+        // Lowering the limit takes effect at the next `gc`, which a broken project can't stop.
+        ctx.set_config("max_spare_workspaces = 2\n");
+        ctx.engine.gc(false, false).unwrap();
+        assert_eq!(counts().iter().sum::<usize>(), 2);
+        fs::write(ctx.host.join(".bayou.toml"), "not toml").unwrap();
+        ctx.engine.gc(false, false).unwrap();
+        fs::remove_file(ctx.host.join(".bayou.toml")).unwrap();
+
+        for repo in ["monorepo", "other", "third"] {
+            ctx.engine.remove_repo(repo, false).unwrap();
+        }
+        assert!(ctx.engine.backend.mounts.lock().unwrap().is_empty());
     }
 
     #[test]

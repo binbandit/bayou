@@ -26,6 +26,16 @@ Because APFS resolves reads straight through the kernel block layer and redirect
 - **File I/O and FSEvents run at native kernel APFS speed** (~1.6 GB/s into a fresh workspace).
 - **Burning verifies zero unsaved work and unlinks the shadow** in ~0.15s for an untouched workspace of any size (after edits, 0.7s at 100k files and 7.8s at a million) by combining APFS `volume_modtime` checks, in-place read-only APFS freeze verification, native `libproc` open-handle detection, and a 16-core `getattrlistbulk(2)` binary index scanner ([benchmarks](/docs/benchmarks)).
 
+## Spare Workspaces
+
+Nearly all the time `bayou new` takes goes to attaching the disk image. A background process started by `bayou init` and `bayou new` therefore attaches, mounts and warms up to `spare_workspaces` volumes ahead of time, at hidden paths such as `mnt/<repo>/.spare-<id>`:
+
+1. **Seal** - `bayou` records the volume's modification time right after mounting it. Any later write moves that time, and a spare that was written to is never used.
+2. **Claim** - `bayou new` sets up Git inside the spare and saves the workspace to `state.json` while the volume is still hidden.
+3. **Publish** - The last step renames the mount to `mnt/<repo>/<workspace>`. If `bayou` is interrupted before that, `bayou resume` picks the workspace up.
+
+`bayou sync` replaces spares built on the old base, and `bayou gc` removes any that can no longer be used. See [Configuration](/docs/configuration#spare-workspaces) for the limits and what a spare costs.
+
 ## Filesystem Layout
 
 By default `bayou` stores all data under `~/Library/Application Support/bayou` (override with `BAYOU_HOME`). Using `Application Support` instead of `~/Library/Caches` guarantees macOS never auto-purges active workspace shadow deltas under storage pressure, and `bayou` excludes the directory from Time Machine via the native `com.apple.metadata:com_apple_backup_excludeItem` xattr.
@@ -46,17 +56,19 @@ By default `bayou` stores all data under `~/Library/Application Support/bayou` (
     </Folder>
     <Folder name="shadows" defaultOpen>
       <Folder name="<repo>" defaultOpen>
-        <File name="feat-billing-fix.shadow" />
+        <File name="feat-billing-fix-<id>.shadow" />
       </Folder>
     </Folder>
     <Folder name="checkpoints">
       <Folder name="<repo>">
         <File name="ckpt-3.shadow" />
+        <File name="spare-<id>.shadow" />
       </Folder>
     </Folder>
     <Folder name="mnt" defaultOpen>
       <Folder name="<repo>" defaultOpen>
         <File name="feat-billing-fix/" />
+        <File name=".spare-<id>/" />
       </Folder>
     </Folder>
   </Folder>

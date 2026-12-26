@@ -229,13 +229,6 @@ pub fn unpin_all_repo_refs(host_repo: &Path, repo_name: &str) {
     }
 }
 
-pub fn read_host_user_identity(host_repo: &Path) -> (Option<String>, Option<String>) {
-    (
-        git_config(host_repo, "user.name").ok().flatten(),
-        git_config(host_repo, "user.email").ok().flatten(),
-    )
-}
-
 pub fn current_symbolic_branch(repo_path: &Path) -> Option<String> {
     git_text(repo_path, &["symbolic-ref", "HEAD"])
         .ok()
@@ -322,7 +315,6 @@ pub struct WorkspaceGitConfig {
 /// remotes for explicit pulls. Only copy URLs, never arbitrary host fetch destinations.
 pub fn workspace_config(repo: &RepoRecord, branch: Option<&str>) -> Result<WorkspaceGitConfig> {
     let host = &repo.host_path;
-    let (user_name, user_email) = read_host_user_identity(host);
     let mut remotes = BTreeMap::from([(
         repo.remote_name.clone(),
         RemoteUrls {
@@ -331,23 +323,41 @@ pub fn workspace_config(repo: &RepoRecord, branch: Option<&str>) -> Result<Works
             promisor: None,
         },
     )]);
+    let (mut user_name, mut user_email) = (None, None);
+    let (mut tracked_remote, mut tracked_ref) = (None, None);
+    // One call for everything, as each one takes longer than all the parsing.
     let out = run(
         git(host).args([
             "config",
-            "--local",
-            "--includes",
+            "--show-scope",
             "--null",
             "--get-regexp",
-            r"^remote\..*\.(url|pushurl|promisor|partialclonefilter)$",
+            r"^(user\.(name|email)|remote\..*\.(url|pushurl|promisor|partialclonefilter)|branch\..*\.(remote|merge))$",
         ]),
         &[0, 1],
     )?;
-    for entry in String::from_utf8_lossy(&out.stdout).split_terminator('\0') {
+    let out = String::from_utf8_lossy(&out.stdout);
+    let mut fields = out.split_terminator('\0');
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
         let Some((key, value)) = entry.split_once('\n') else {
             continue;
         };
-        let Some((name, kind)) = key.strip_prefix("remote.").and_then(|k| k.rsplit_once('.'))
-        else {
+        // Git lists the value that wins last.
+        match key {
+            "user.name" => user_name = Some(value.to_owned()),
+            "user.email" => user_email = Some(value.to_owned()),
+            _ => {}
+        }
+        let Some((section, kind)) = key.rsplit_once('.') else {
+            continue;
+        };
+        if branch.is_some() && section.strip_prefix("branch.") == branch {
+            match kind {
+                "remote" => tracked_remote = Some(value.to_owned()),
+                _ => tracked_ref = Some(value.to_owned()),
+            }
+        }
+        let Some(name) = section.strip_prefix("remote.").filter(|_| scope == "local") else {
             continue;
         };
         if matches!(kind, "promisor" | "partialclonefilter") {
@@ -374,16 +384,11 @@ pub fn workspace_config(repo: &RepoRecord, branch: Option<&str>) -> Result<Works
     }
     // A fresh feature branch has no implicit pull target. Preserve existing same-name
     // tracking so a workspace for a host branch can also use plain `git pull`.
-    let upstream = if let Some(branch) = branch
-        && let Some(remote) = git_config(host, &format!("branch.{branch}.remote"))?
-        && remotes.get(&remote).is_some_and(|r| !r.urls.is_empty())
-        && git_config(host, &format!("branch.{branch}.merge"))?
-            == Some(format!("refs/heads/{branch}"))
-    {
-        Some((branch.to_owned(), remote))
-    } else {
-        None
-    };
+    let upstream = branch
+        .filter(|branch| tracked_ref == Some(format!("refs/heads/{branch}")))
+        .zip(tracked_remote)
+        .filter(|(_, remote)| remotes.get(remote).is_some_and(|r| !r.urls.is_empty()))
+        .map(|(branch, remote)| (branch.to_owned(), remote));
     Ok(WorkspaceGitConfig {
         remotes,
         upstream,
@@ -509,6 +514,27 @@ pub fn setup_workspace_git(
     }
     git_dir.keep();
     Ok(())
+}
+
+/// Have Git look at every file once, so the first `git status` in a workspace finds them cached.
+/// Borrows the host's Git directory and writes nothing. Best effort, as it only saves time.
+pub fn warm_file_cache(mount_point: &Path, host_objects_dir: &Path, base_index_path: &Path) {
+    let Some(host_git_dir) = host_objects_dir.parent() else {
+        return;
+    };
+    let _ = run(
+        git(mount_point)
+            .env("GIT_DIR", host_git_dir)
+            .env("GIT_WORK_TREE", mount_point)
+            .env("GIT_INDEX_FILE", base_index_path)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            // A file system monitor would keep running and hold the volume open.
+            .args(["-c", "core.fsmonitor=false"])
+            .args(["-c", "core.checkStat=minimal"])
+            .args(["status", "--porcelain", "--no-renames"]),
+        &[0],
+    );
 }
 
 /// Inspect a workspace's Git state. Pass `strict = true` before destructive burn checks so
@@ -1394,7 +1420,10 @@ fn refresh_index(mount: &Path) -> Result<()> {
 
 fn checkout(mount: &Path, commit: &str) -> Result<()> {
     run(
-        git(mount).args(["checkout", "--detach", "--force", commit]),
+        git(mount)
+            // Git's file system monitor would keep running and hold the volume open.
+            .args(["-c", "core.fsmonitor=false"])
+            .args(["checkout", "--detach", "--force", commit]),
         &[0],
     )?;
     Ok(())

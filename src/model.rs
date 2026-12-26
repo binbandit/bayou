@@ -9,6 +9,8 @@ use crate::backend::{AttachSpec, ExpectedBacking};
 pub const STATE_VERSION: u32 = 1;
 pub const DEFAULT_IMAGE_SIZE: &str = "100g";
 pub const DEFAULT_MAX_SYNC_DEPTH: usize = 4;
+pub const DEFAULT_SPARE_WORKSPACES: usize = 2;
+pub const DEFAULT_MAX_SPARE_WORKSPACES: usize = 4;
 pub const DEFAULT_PORT_BASE: u16 = 3000;
 pub const DEFAULT_PORT_STRIDE: u16 = 10;
 
@@ -81,6 +83,45 @@ pub struct RepoRecord {
     pub generations: Vec<BaseGeneration>,
     #[serde(default)]
     pub next_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spares: Vec<SpareRecord>,
+}
+
+/// A volume attached and mounted ahead of time, so `bayou new` only has to rename it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SpareRecord {
+    pub mount_point: PathBuf,
+    pub device: String,
+    pub base_image: PathBuf,
+    pub readonly_shadows: Vec<PathBuf>,
+    pub shadow_path: PathBuf,
+    /// The volume's modification time once it was finished. Any write since then moves it.
+    pub sealed_vol_modtime: Option<(i64, i64)>,
+    /// False while it is being built or thrown away, so nothing can claim it.
+    pub ready: bool,
+    pub created_at_epoch: u64,
+}
+
+impl SpareRecord {
+    pub fn backing(&self) -> ExpectedBacking {
+        ExpectedBacking::workspace(self.base_image.clone(), self.shadow_path.clone())
+    }
+
+    pub fn attach_spec(&self) -> AttachSpec {
+        AttachSpec {
+            base_image: self.base_image.clone(),
+            readonly_shadows: self.readonly_shadows.clone(),
+            writable_shadow: Some(self.shadow_path.clone()),
+            mount_point: self.mount_point.clone(),
+            read_only: false,
+        }
+    }
+
+    /// Whether it holds exactly what a new workspace on `generation` starts from.
+    pub fn is_built_from(&self, generation: &BaseGeneration) -> bool {
+        self.base_image == generation.base_image
+            && self.readonly_shadows == generation.readonly_shadow_paths()
+    }
 }
 
 impl RepoRecord {
@@ -195,6 +236,7 @@ pub struct RepoConfig {
     pub remote: Option<String>,
     pub image_size: Option<String>,
     pub max_sync_depth: Option<usize>,
+    pub spare_workspaces: Option<usize>,
     pub port_base: Option<u16>,
     pub port_stride: Option<u16>,
     #[serde(default)]
@@ -206,6 +248,8 @@ pub struct RepoConfig {
 /// Global configuration loaded from `~/.config/bayou/config.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GlobalConfig {
+    /// Limit on spares across all repositories, which no project's own config can raise.
+    pub max_spare_workspaces: Option<usize>,
     #[serde(default)]
     pub defaults: RepoConfig,
     #[serde(default)]
@@ -220,6 +264,10 @@ pub struct EffectiveRepoConfig {
     pub remote: String,
     pub image_size: String,
     pub max_sync_depth: usize,
+    /// How many workspaces to prepare in the background, ready for the next `bayou new`.
+    pub spare_workspaces: usize,
+    /// The limit across all repositories.
+    pub max_spare_workspaces: usize,
     pub port_base: u16,
     pub port_stride: u16,
     pub env: BTreeMap<String, String>,
