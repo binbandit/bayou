@@ -29,18 +29,25 @@ A commit is safe to drop when any of these reach it:
 
 - the workspace's starting commit
 - a remote-tracking branch, now or at any earlier point. This covers a branch that was rebased on the remote, and one that was squash-merged and deleted
-- any branch, tag or remote-tracking ref in the host checkout
+- any branch, tag or remote-tracking ref in the host checkout, as long as the host also has every Git LFS file stored in the workspace
 - something Git recorded as fetched or pulled from a remote, such as a pull request head or a pull by URL
 
 A tag is safe to drop when it is unchanged since the workspace was created, Git recorded fetching it from a remote, or the host has the same tag. Changing an annotation creates a different object, so an edited tag counts as yours even if it still points to the same commit.
 
-Commits you make always count until you push or save them. That includes a merge commit from `git pull`, and a commit that a rebase rewrote after you pushed it. Fetching from another directory, such as a second workspace, proves nothing, because those commits may not exist anywhere else.
+Commits you make always count until you push or save them. That includes a merge commit from `git pull`, and a commit that a rebase rewrote after you pushed it. Fetching from another directory proves nothing unless you added it as a remote, because those commits may not exist anywhere else. A remote that points to a Bayou workspace, or to a folder that is missing, never counts.
 
 <Callout type="info">
   Once you have pushed a commit, Bayou treats it as published even if someone later overwrites or deletes that remote branch.
 </Callout>
 
-The proof lives in the workspace's own Git logs, so new workspaces keep a log for every ref and turn off automatic pruning of remote-tracking branches. If you delete those logs, or run `git fetch --prune` yourself, Bayou may ask about work that was already published. If a fetch fails because an old remote branch `x` blocks a new one called `x/y`, run `git remote prune <remote>` as Git suggests. Workspaces created by older versions have no log for fetched tags. For those, run `git fetch --tags <remote>` in the host checkout and try again.
+Some of that proof does not last. The next `git fetch` forgets what the previous one fetched, and deleting a remote branch deletes its log. So `bayou ls` and `bayou push` note the published commits they see in the workspace, in `.git/info/bayou-published`. If you fetch a pull request, fetch again and burn without running either, Bayou asks about the pull request's commits. Fetching it straight into a branch avoids that, because Git then logs where the branch came from:
+
+```bash
+git fetch origin refs/pull/7/head:pr-7
+git switch pr-7
+```
+
+The rest of the proof lives in the workspace's own Git logs, so new workspaces keep a log for every ref and turn off automatic pruning of remote-tracking branches. If you delete those logs, or run `git fetch --prune` yourself, Bayou may ask about work that was already published. If a fetch fails because an old remote branch `x` blocks a new one called `x/y`, run `git remote prune <remote>` as Git suggests. Workspaces created by older versions have no log for fetched tags. For those, run `git fetch --tags <remote>` in the host checkout and try again.
 
 ## What `--save <branch>` Protects
 

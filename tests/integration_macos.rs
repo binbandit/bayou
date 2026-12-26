@@ -331,13 +331,91 @@ fn only_work_made_in_the_workspace_blocks_burn() {
     git(&review, &["tag", "mine"]);
     refuses(&review, "1 local tag: mine");
     git(&review, &["tag", "-d", "mine"]);
+    // The next fetch overwrites Git's only record of where the pull request came from.
+    h.bayou_ok(&h.host_repo, &["ls"]);
+    git(&review, &["fetch", "-q", "--tags", "origin"]);
     burns(&review);
+
+    // Pushed, then cleaned up on the remote from here. Git drops the tracking ref and its log.
+    let cleaned = h.new_ws("cleaned");
+    commit_file(&cleaned, "cleaned.txt", "mine\n", "pushed and cleaned up");
+    h.bayou_ok(&cleaned, &["push"]);
+    git(&cleaned, &["push", "-q", "origin", "--delete", "cleaned"]);
+    burns(&cleaned);
 
     // Copying commits out of another workspace does not publish them.
     let copy = h.new_ws("copy");
     git(&copy, &["fetch", "-q", ahead.to_str().unwrap(), "HEAD"]);
     git(&copy, &["checkout", "-q", "-b", "copied", "FETCH_HEAD"]);
     refuses(&copy, "not pushed yet");
+    git(&copy, &["remote", "add", "other", ahead.to_str().unwrap()]);
+    git(&copy, &["fetch", "-q", "other"]);
+    refuses(&copy, "not pushed yet");
+}
+
+/// Each of these once looked published although the workspace held the only copy.
+#[test]
+fn burn_is_not_fooled_by_evidence_that_only_looks_external() {
+    let h = E2eHarness::new();
+    h.bayou_ok(&h.host_repo, &["init"]);
+    let refuses = |ws: &Path, work: &str| {
+        let refused = h.bayou_err_json(&h.host_repo, &["burn", ws.to_str().unwrap()], 3);
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains(work), "{message}");
+    };
+    let titled = h.new_ws("titled");
+    let looped = h.new_ws("looped");
+    let sideways = h.new_ws("sideways");
+    let pointer = h.new_ws("pointer");
+
+    // `git pull --rebase` logs the subject of every commit it replays.
+    commit_file(&titled, "titled.txt", "mine\n", "fix: fast-forward");
+    commit_file(&h.host_repo, "newer.txt", "new\n", "upstream moved");
+    git(&h.host_repo, &["push", "-q", "origin", "main"]);
+    git(&titled, &["pull", "-q", "--rebase", "origin", "main"]);
+    refuses(&titled, "fix: fast-forward");
+
+    // A remote that leads back to the workspace is not another copy.
+    commit_file(&looped, "looped.txt", "mine\n", "only copy");
+    git(&looped, &["remote", "add", "self", "."]);
+    git(&looped, &["fetch", "-q", "self", "HEAD"]);
+    refuses(&looped, "only copy");
+    git(&looped, &["fetch", "-q", "self"]);
+    refuses(&looped, "only copy");
+    // Its folder is still there after an eject, but nothing is in it.
+    git(
+        &looped,
+        &["remote", "set-url", "self", looped.to_str().unwrap()],
+    );
+    diskutil(&["eject".as_ref(), looped.as_os_str()]);
+    refuses(&looped, "only copy");
+
+    // Pushing to another workspace is not publishing, even from Bayou.
+    commit_file(&sideways, "sideways.txt", "mine\n", "pushed sideways");
+    git(
+        &sideways,
+        &["remote", "set-url", "origin", titled.to_str().unwrap()],
+    );
+    h.bayou_ok(&sideways, &["push"]);
+    refuses(&sideways, "pushed sideways");
+
+    // Copying a commit into the host brings its Git LFS pointer but not the file itself.
+    commit_file(&pointer, "asset.bin", "lfs pointer\n", "large asset");
+    let payload = "lfs/objects/ab/cd/abcd";
+    fs::create_dir_all(pointer.join(".git/lfs/objects/ab/cd")).unwrap();
+    fs::write(pointer.join(".git").join(payload), "the real file").unwrap();
+    git(
+        &h.host_repo,
+        &["fetch", "-q", pointer.to_str().unwrap(), "HEAD:copied"],
+    );
+    refuses(&pointer, "large asset");
+    fs::create_dir_all(h.host_repo.join(".git/lfs/objects/ab/cd")).unwrap();
+    fs::copy(
+        pointer.join(".git").join(payload),
+        h.host_repo.join(".git").join(payload),
+    )
+    .unwrap();
+    h.bayou_ok(&h.host_repo, &["burn", "pointer"]);
 }
 
 #[test]

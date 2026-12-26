@@ -8,7 +8,7 @@ use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
@@ -18,10 +18,15 @@ use crate::fast_git::{
     self, IGNORED_EXACT_REFS, IGNORED_REF_PREFIXES, is_hex_oid, is_ignored_bookkeeping_ref,
     run_git_stdout, run_git_with_input,
 };
+use crate::git::has_lfs_files_missing_from_host;
 use crate::model::WorkExamples;
 
 /// The host's tags when the workspace was created, stored inside its Git directory.
 pub(crate) const BASE_TAGS: &str = "info/bayou-base-tags";
+
+/// Commits here that Bayou has seen on a remote, one per line. Git's own proof does not last: the
+/// next fetch replaces FETCH_HEAD, and deleting a remote branch deletes its log.
+const SEEN: &str = "info/bayou-published";
 
 type Git = fn(&Path) -> Command;
 
@@ -36,6 +41,8 @@ pub(crate) struct Unpublished {
     pub outside_head: usize,
     /// Tag names without `refs/tags/`.
     pub tags: Vec<String>,
+    /// Branch tips and commits that a remote is known to have had. See `remember`.
+    pub seen: Vec<String>,
 }
 
 pub(crate) struct Workspace<'a> {
@@ -58,32 +65,56 @@ impl Workspace<'_> {
         let remotes = || remotes.get_or_init(|| Remotes::read(self.mount, self.git));
         let tags = self.classify_tags(&refs, &remotes)?;
 
-        let mut covered: HashSet<&str> = tags.published.iter().map(String::as_str).collect();
-        covered.insert(self.base_commit);
-        covered.extend(
-            refs.iter()
-                .filter(|(name, _)| name.starts_with(b"refs/remotes/"))
-                .map(|(_, oid)| oid.as_str()),
-        );
+        let tracked: HashSet<&str> = refs
+            .iter()
+            .filter_map(|(name, oid)| Some((name.strip_prefix(b"refs/remotes/")?, oid)))
+            .filter(|(name, _)| remotes().is_external_ref(name))
+            .map(|(_, oid)| oid.as_str())
+            .collect();
+        let mut tips: HashSet<&str> = refs
+            .iter()
+            .filter(|(name, _)| name.starts_with(b"refs/heads/"))
+            .map(|(_, oid)| oid.as_str())
+            .collect();
+        tips.insert(head);
+        tips.remove(self.base_commit);
+        let is_covered = |oid: &str| {
+            oid == self.base_commit || tracked.contains(oid) || tags.published.contains(oid)
+        };
         let obviously_clean = trusted
-            && covered.contains(head)
+            && is_covered(head)
             && refs.iter().all(|(name, oid)| {
-                covered.contains(oid.as_str())
-                    || std::str::from_utf8(name).is_ok_and(is_ignored_bookkeeping_ref)
+                is_covered(oid) || std::str::from_utf8(name).is_ok_and(is_ignored_bookkeeping_ref)
             });
         if obviously_clean {
             return Ok(Unpublished {
                 tags: tags.local,
+                seen: tips
+                    .intersection(&tracked)
+                    .map(ToString::to_string)
+                    .collect(),
                 ..Default::default()
             });
         }
 
-        let mut commits = self.local_commits(&tags.published)?;
+        let candidates = self.local_commits(&tags.published, remotes())?;
+        let mut commits = candidates.clone();
+        let mut fetched = HashSet::new();
+        if !commits.is_empty() {
+            fetched = self.fetched_commits(remotes());
+            if !fetched.is_empty() {
+                commits = self.not_reachable_from(&commits, &negated(&fetched))?;
+            }
+        }
+        let seen = tips
+            .into_iter()
+            .chain(candidates.iter().map(String::as_str))
+            .filter(|oid| tracked.contains(oid) || fetched.contains(*oid))
+            .map(str::to_owned)
+            .collect();
+        // Last, because `seen` must not include a commit that only the host is holding on to.
         if let Some(host) = self.host {
             self.drop_commits_in_host(host, &mut commits)?;
-        }
-        if !commits.is_empty() {
-            self.drop_fetched_commits(remotes(), &mut commits)?;
         }
         let outside_head = if commits.is_empty() {
             0
@@ -94,6 +125,7 @@ impl Workspace<'_> {
             commits,
             outside_head,
             tags: tags.local,
+            seen,
         })
     }
 
@@ -119,7 +151,7 @@ impl Workspace<'_> {
     }
 
     /// Commits on any user ref that neither the base nor a remote-tracking branch reaches.
-    fn local_commits(&self, published: &HashSet<String>) -> Result<Vec<String>> {
+    fn local_commits(&self, published: &HashSet<String>, remotes: &Remotes) -> Result<Vec<String>> {
         let excludes = IGNORED_EXACT_REFS
             .iter()
             .map(|name| format!("--exclude={name}"))
@@ -131,7 +163,14 @@ impl Workspace<'_> {
             .collect::<Vec<_>>();
         let mut args = vec!["rev-list", "--ignore-missing", "--stdin", "HEAD"];
         args.extend(excludes.iter().map(String::as_str));
-        args.extend(["--all", "--not", self.base_commit, "--remotes"]);
+        args.extend(["--all", "--not", self.base_commit]);
+        let workspaces = remotes
+            .workspaces
+            .iter()
+            .map(|name| format!("--exclude={name}/*"))
+            .collect::<Vec<_>>();
+        args.extend(workspaces.iter().map(String::as_str));
+        args.push("--remotes");
         let input = negated(published);
         lines(run_git_with_input(
             self.mount,
@@ -181,7 +220,7 @@ impl Workspace<'_> {
             .into_iter()
             .filter(|line| is_hex_oid(line))
             .collect();
-        if present.is_empty() {
+        if present.is_empty() || has_lfs_files_missing_from_host(self.mount, host)? {
             return Ok(());
         }
         // An object with no ref is waiting for `git gc`. Our own pins vanish with the workspace.
@@ -211,15 +250,19 @@ impl Workspace<'_> {
 
     /// Use Git's own record of what it fetched or pushed. This covers a branch that was rebased
     /// on the remote, a pull request head, and a pull from a URL, none of which leave a ref.
-    fn drop_fetched_commits(&self, remotes: &Remotes, commits: &mut Vec<String>) -> Result<()> {
+    fn fetched_commits(&self, remotes: &Remotes) -> HashSet<String> {
         let git_dir = self.mount.join(".git");
-        let mut published = HashSet::new();
+        let mut published: HashSet<String> = read_seen(self.mount).into_iter().collect();
         // Every value a remote-tracking ref ever had was on that remote at the time. One entry
         // is just the ref's current value, which `--remotes` covers. Skipping those by size
         // avoids reading thousands of logs: each entry needs two object IDs, a name and a date.
         const TWO_ENTRIES: u64 = 2 * 106;
-        fast_git::walk_files(&git_dir.join("logs/refs/remotes"), &mut |path, size| {
-            if size >= TWO_ENTRIES {
+        let logs = git_dir.join("logs/refs/remotes");
+        fast_git::walk_files(&logs, &mut |path, size| {
+            let external = path
+                .strip_prefix(&logs)
+                .is_ok_and(|name| remotes.is_external_ref(name.as_os_str().as_bytes()));
+            if size >= TWO_ENTRIES && external {
                 read_log(path, &mut |entry| {
                     published.insert(entry.oid.to_owned());
                 });
@@ -242,11 +285,7 @@ impl Workspace<'_> {
                     .map(str::to_owned),
             );
         }
-        if published.is_empty() {
-            return Ok(());
-        }
-        *commits = self.not_reachable_from(commits, &negated(&published))?;
-        Ok(())
+        published
     }
 
     fn classify_tags<'r>(&self, refs: &Refs, remotes: &impl Fn() -> &'r Remotes) -> Result<Tags> {
@@ -284,9 +323,19 @@ impl Workspace<'_> {
                 .collect(),
             None => HashMap::new(),
         };
+        let in_host = |name: &Vec<u8>, oid: &String| host.get(name) == Some(oid);
+        // Without its LFS files the host has the tag, but not everything its commits need.
+        let host_is_complete = match self.host {
+            Some(host) if unproven.iter().any(|(name, oid)| in_host(name, oid)) => {
+                !has_lfs_files_missing_from_host(self.mount, host)?
+            }
+            _ => true,
+        };
         for (name, oid) in unproven {
-            if host.get(name) == Some(oid) {
-                result.published.insert(oid.clone());
+            if in_host(name, oid) {
+                if host_is_complete {
+                    result.published.insert(oid.clone());
+                }
             } else {
                 let short = name.strip_prefix(b"refs/tags/").unwrap_or(name);
                 result.local.push(String::from_utf8_lossy(short).into());
@@ -294,6 +343,39 @@ impl Workspace<'_> {
         }
         result.local.sort_unstable();
         Ok(result)
+    }
+}
+
+fn read_seen(mount: &Path) -> Vec<String> {
+    fs::read_to_string(mount.join(".git").join(SEEN))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| is_hex_oid(line))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Note a finished push, unless it went to another workspace.
+pub(crate) fn remember_push(mount: &Path, remote: &str, oid: &str, git: Git) {
+    if Remotes::read(mount, git).names.contains(remote) {
+        remember(mount, &[oid.to_owned()]);
+    }
+}
+
+/// Keep proof of publication before Git loses it. This is best effort: without it, burn only asks
+/// about work that was already published.
+pub(crate) fn remember(mount: &Path, seen: &[String]) {
+    if seen.is_empty() {
+        return;
+    }
+    let known: HashSet<String> = read_seen(mount).into_iter().collect();
+    let new = joined(seen.iter().filter(|oid| !known.contains(*oid)));
+    if !new.is_empty() {
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(mount.join(".git").join(SEEN))
+            .and_then(|mut file| file.write_all(new.as_bytes()));
     }
 }
 
@@ -351,23 +433,38 @@ fn read_log(path: &Path, visit: &mut impl FnMut(LogEntry<'_>)) {
 struct Remotes {
     names: HashSet<String>,
     urls: HashSet<String>,
+    /// Remotes that lead to this or another workspace, which can be burned, so they prove nothing.
+    workspaces: Vec<String>,
 }
 
 impl Remotes {
     fn read(mount: &Path, git: Git) -> Self {
         let mut remotes = Self::default();
-        let args = ["config", "--null", "--get-regexp", r"^remote\..*\.url$"];
+        let args = [
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^remote\..*\.(url|pushurl)$",
+        ];
         // No configured remote exits nonzero, which leaves nothing to trust by name.
         let out = run_git_stdout(mount, &args, git).unwrap_or_default();
         for entry in String::from_utf8_lossy(&out).split_terminator('\0') {
             if let Some((key, url)) = entry.split_once('\n')
-                && let Some(name) = key
+                && let Some((name, _)) = key
                     .strip_prefix("remote.")
-                    .and_then(|k| k.strip_suffix(".url"))
+                    .and_then(|key| key.rsplit_once('.'))
             {
-                remotes.names.insert(name.into());
-                remotes.urls.insert(trimmed_url(url).into());
+                if is_outside_workspaces(mount, url) {
+                    remotes.names.insert(name.into());
+                    remotes.urls.insert(trimmed_url(url).into());
+                } else {
+                    remotes.workspaces.push(name.into());
+                }
             }
+        }
+        // One bad address is enough to distrust a remote that also has a good one.
+        for name in &remotes.workspaces {
+            remotes.names.remove(name);
         }
         remotes
     }
@@ -380,11 +477,24 @@ impl Remotes {
             || is_network_url(source)
     }
 
+    /// `name` is a remote-tracking ref without `refs/remotes/`.
+    fn is_external_ref(&self, name: &[u8]) -> bool {
+        !self.workspaces.iter().any(|remote| {
+            name.strip_prefix(remote.as_bytes())
+                .is_some_and(|rest| rest.starts_with(b"/"))
+        })
+    }
+
     /// Recognise the reflog messages Git writes when a ref moves to exactly what a remote sent.
     fn supplied(&self, message: &str) -> bool {
-        let Some((action, outcome)) = message.rsplit_once(": ") else {
+        // Split at the first colon: a replayed commit's subject comes last and can say anything.
+        let Some((action, outcome)) = message.split_once(": ") else {
             return false;
         };
+        // `pull --rebase` marks each step, and only the first lands on what the remote sent.
+        if action.ends_with(')') && !action.ends_with(" (start)") {
+            return false;
+        }
         let mut words = action.split(' ');
         let pulled = match words.next() {
             Some("pull") => true,
@@ -410,8 +520,8 @@ impl Remotes {
         match words.find(|word| !word.starts_with('-') && *word != "(start)") {
             Some(source) => self.contains(source),
             // Git used the default remote. A local upstream (`.`) can fast-forward HEAD that way
-            // but never stores refs.
-            None => stored,
+            // but never stores refs. The log does not say which remote, so all must be external.
+            None => stored && self.workspaces.is_empty(),
         }
     }
 
@@ -431,6 +541,26 @@ impl Remotes {
 fn trimmed_url(url: &str) -> &str {
     let url = url.trim_end_matches('/');
     url.strip_suffix(".git").unwrap_or(url)
+}
+
+/// A remote can be a plain directory. Only trust a repository that is there now and is not inside
+/// a Bayou workspace. An ejected workspace leaves an empty folder behind.
+fn is_outside_workspaces(mount: &Path, url: &str) -> bool {
+    if is_network_url(url) {
+        return true;
+    }
+    let path = url.strip_prefix("file://").unwrap_or(url);
+    // Git also accepts the path without its `.git` suffix.
+    let found = fs::canonicalize(mount.join(path))
+        .or_else(|_| fs::canonicalize(mount.join(format!("{path}.git"))));
+    let (Ok(mount), Ok(path)) = (fs::canonicalize(mount), found) else {
+        return false;
+    };
+    let is_repo = path.join("HEAD").is_file() || path.join(".git").is_dir();
+    is_repo
+        && !path
+            .ancestors()
+            .any(|dir| dir == mount || dir.join(".git").join(BASE_TAGS).exists())
 }
 
 fn is_network_url(source: &str) -> bool {
@@ -514,9 +644,10 @@ mod tests {
 
     #[test]
     fn only_messages_naming_a_real_remote_prove_publication() {
-        let remotes = Remotes {
+        let mut remotes = Remotes {
             names: HashSet::from(["origin".to_owned()]),
             urls: HashSet::from(["/srv/mono".to_owned()]),
+            workspaces: Vec::new(),
         };
         for published in [
             "fetch --tags origin: storing tag",
@@ -543,6 +674,8 @@ mod tests {
             "pull . topic: Fast-forward",
             "pull origin main: Merge made by the 'ort' strategy.",
             "pull --rebase origin main (pick): mine",
+            "pull --rebase origin main (pick): fast-forward",
+            "pull --rebase origin main (pick): fix: fast-forward",
             "pull --rebase origin main (finish): returning to refs/heads/main",
             "",
         ] {
@@ -561,5 +694,12 @@ mod tests {
         ));
         assert!(!fetched("branch 'topic' of ."));
         assert!(!fetched("branch 'topic' of ../other-workspace"));
+
+        // Without a name in the message, the source could be the remote that is a workspace.
+        remotes.workspaces.push("other".into());
+        assert!(!remotes.supplied("fetch: storing tag"));
+        assert!(remotes.supplied("fetch origin: storing tag"));
+        assert!(!remotes.is_external_ref(b"other/feat/x"));
+        assert!(remotes.is_external_ref(b"others/main"));
     }
 }

@@ -618,6 +618,9 @@ fn inspect_workspace_git_fallback(
     };
     let unpublished = workspace.unpublished(&head_sha, None)?;
     let examples = workspace.describe(&unpublished, strict);
+    if !strict {
+        published::remember(mount_point, &unpublished.seen);
+    }
 
     let stash_exists = run(
         git(mount_point).args(["show-ref", "--verify", "--quiet", "refs/stash"]),
@@ -727,6 +730,24 @@ fn copy_workspace_lfs_objects_to_host(
     }
     let dst_root = resolve_lfs_objects_dir(host_repo, None)?;
     copy_lfs_tree(&src_root, &dst_root)
+}
+
+/// Whether the workspace holds Git LFS files that the host does not. Fetching a commit into the
+/// host copies only its LFS pointers, so the host cannot stand in for the workspace.
+pub(crate) fn has_lfs_files_missing_from_host(workspace: &Path, host_repo: &Path) -> Result<bool> {
+    let src = resolve_lfs_objects_dir(workspace, None)?;
+    if !src.exists() {
+        // A custom `lfs.storage` can be an absolute path into a workspace that is not mounted.
+        return Ok(git_config(workspace, "lfs.storage")?.is_some());
+    }
+    let dst = resolve_lfs_objects_dir(host_repo, None)?;
+    let mut missing = false;
+    let complete = fast_git::walk_files(&src, &mut |path, _| {
+        missing |= !path
+            .strip_prefix(&src)
+            .is_ok_and(|name| dst.join(name).is_file());
+    });
+    Ok(missing || !complete)
 }
 
 fn resolve_lfs_objects_dir(
@@ -844,6 +865,7 @@ pub fn push_workspace_commit(
         git(mount_point).args(["update-ref", "--", &tracking, pinned_sha]),
         &[0],
     )?;
+    published::remember_push(mount_point, remote_name, pinned_sha, git);
 
     if current_symbolic_branch(mount_point).as_deref() == Some(branch_name) {
         let _ = set_upstream(&mount_point.join(".git"), branch_name, remote_name);

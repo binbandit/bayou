@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use crate::error::{BayouError, Result};
 use crate::model::WorkspaceGitStatus;
-use crate::published::{Unpublished, Workspace};
+use crate::published::{self, Unpublished, Workspace};
 
 /// Internal tool/bookkeeping ref prefixes that never represent unpushed user branches, tags,
 /// or notes (e.g. Kite's `refs/kite/pre_land`, `refs/kite/keepalive/*`, `refs/kite/land_state`).
@@ -1234,6 +1234,10 @@ pub(crate) fn inspect_workspace_fast_with_workers(
     };
     let (stash_count, unpublished) = inspect_refs_fast(&workspace, &git_dir, &head_sha, workers)?;
     let examples = workspace.describe(&unpublished, strict);
+    // Burn checks must leave the workspace untouched, so only listings take notes.
+    if !strict {
+        published::remember(mount_point, &unpublished.seen);
+    }
 
     let initialized_submodules =
         count_initialized_submodules(mount_point, &git_dir, &gitlink_paths, git_cmd_builder)?;
