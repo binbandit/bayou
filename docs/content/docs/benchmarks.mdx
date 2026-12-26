@@ -7,22 +7,25 @@ Every number on this page was measured, on one machine, against `git worktree` o
 
 ## Setup
 
-- Apple M4 Max (16 cores, 48 GB), macOS 27.3, internal SSD, Git 2.56.1, `bayou` 0.1.0 release build.
-- Synthetic repositories of 10, 1,000, 10,000, 100,000, and 1,000,000 TypeScript-like files, 100 to a directory, every file unique. The million-file checkout is 4.3 GiB on disk.
+- Apple M4 Max (16 cores, 48 GB), macOS 27.4, internal SSD, Git 2.98.0, `bayou` 0.1.0 release build.
+- Synthetic repositories of 10, 1,000, 10,000, 100,000, and 1,000,000 TypeScript-like files, 100 to a directory, every file unique. The million-file checkout is 4.2 GiB on disk.
 - Each repository is a fresh clone of a local bare `origin`, registered with `bayou init` and no warm command, so neither tool has dependencies to install.
-- Each timing is the median of 10 runs (5 at 100,000 files, 3 at a million) after one warmup run, measured with [hyperfine](https://github.com/sharkdp/hyperfine). The previous workspace is removed before each spawn, and a fresh one created before each teardown, outside the timed command.
+- Each timing is the median of 10 runs (5 at 100,000 files, 3 at a million) after one warmup run, with a one-second pause before each timed command. Every run spawns a workspace and tears it down again.
+- At each size `bayou` runs first and `git worktree` second, so `bayou` is never timed while the disk is still clearing a deleted checkout.
 
 ## Spawning a workspace
 
 | Files | `git worktree add` | `bayou new` |
 | ---: | ---: | ---: |
-| 10 | 0.02s | 0.57s |
-| 1,000 | 0.10s | 0.57s |
-| 10,000 | 0.73s | 0.60s |
-| 100,000 | 7.0s | 0.54s |
-| 1,000,000 | 70.6s | 0.59s |
+| 10 | 0.04s | 0.36s |
+| 1,000 | 0.10s | 0.34s |
+| 10,000 | 0.66s | 0.36s |
+| 100,000 | 6.5s | 0.37s |
+| 1,000,000 | 69.2s | 0.41s |
 
-`bayou new` stays flat: attaching a shadow over the base image and APFS-cloning the pre-built Git index via `clonefile(2)` costs the same whatever the image holds. `git worktree add` checks out every file, so it grows with the repository. Below about 10,000 files `git worktree` is faster; above that `bayou` pulls ahead, 13x faster at 100,000 files and 119x faster at a million.
+`bayou new` stays flat: attaching a shadow over the base image and APFS-cloning the pre-built Git index via `clonefile(2)` costs the same whatever the image holds. `git worktree add` checks out every file, so it grows with the repository. In the smallest repositories `git worktree` is faster. `bayou` is ahead by 10,000 files, 17x faster at 100,000 files and 170x faster at a million.
+
+macOS detaches a burned workspace's disk in the background, so a `bayou new` that starts the moment a burn returns takes 0.5s to 0.6s instead.
 
 `git worktree` here only checks out files. A real workspace also needs its dependencies and build caches, which a `bayou` base image already holds.
 
@@ -30,17 +33,18 @@ Every number on this page was measured, on one machine, against `git worktree` o
 
 | Files | `git worktree remove` | `bayou burn` (untouched) | `bayou burn` (after edit + commit + push) |
 | ---: | ---: | ---: | ---: |
-| 10 | 0.01s | 0.47s | 0.46s |
-| 1,000 | 0.08s | 0.49s | 0.41s |
-| 10,000 | 0.60s | 0.46s | 0.42s |
-| 100,000 | 4.6s | 0.46s | 1.28s |
-| 1,000,000 | 44.5s | 1.90s | 10.6s |
+| 10 | 0.03s | 0.14s | 0.17s |
+| 1,000 | 0.09s | 0.14s | 0.17s |
+| 10,000 | 0.60s | 0.14s | 0.23s |
+| 100,000 | 4.4s | 0.14s | 0.71s |
+| 1,000,000 | 43.3s | 0.15s | 7.8s |
 
 Before deleting a shadow file, `bayou burn` proves the workspace holds no unsaved work with zero TOCTOU window: it checks open file descriptors via native `libproc`, checks the APFS volume modification timestamp, unmounts the live mount in place, remounts the exact same attached block device strictly read-only, verifies no late write landed during unmount, and lets macOS detach the device in the background (see [Safety & Burn Guarantees](/docs/safety)).
 
-- **Untouched workspaces** skip the full working-tree walk using APFS's strictly monotonic `volume_modtime`: 0.46s up to 100,000 files (10x faster than `git worktree remove`) and 1.90s at a million files (23x faster than `git worktree remove`, and 72x faster than running two `git status` passes).
-- **Edited workspaces** parse `.git/index` directly in Rust and scan directories across up to 16 cores with macOS `getattrlistbulk(2)`, keeping `bayou burn` 3.6x faster than `git worktree remove` at 100,000 files (1.28s vs 4.6s) and 4.2x faster at a million files (10.6s vs 44.5s).
-- **`bayou ls`** on an untouched workspace takes 13ms flat from 10 files to a million.
+- **Untouched workspaces** skip the full working-tree walk using APFS's strictly monotonic `volume_modtime`: about 0.15s from 10 files to a million, 31x faster than `git worktree remove` at 100,000 files and 287x faster at a million.
+- **Edited workspaces** need every file checked, so this grows with the repository. `bayou` parses `.git/index` directly in Rust and scans directories across up to 16 cores with macOS `getattrlistbulk(2)`, which keeps `bayou burn` 6.1x faster than `git worktree remove` at 100,000 files (0.71s vs 4.4s) and 5.5x faster at a million files (7.8s vs 43.3s).
+- **Small repositories** are quicker to remove with `git worktree`, which has few files to delete.
+- **`bayou ls`** on an untouched workspace takes about 33ms from 10 files to a million, or 13 to 15ms when you run it again straight away.
 
 ## One-time setup
 
@@ -48,11 +52,11 @@ Before deleting a shadow file, `bayou burn` proves the workspace holds no unsave
 
 | Files | `bayou init` |
 | ---: | ---: |
-| 10 | 2.4s |
-| 1,000 | 1.6s |
-| 10,000 | 2.3s |
-| 100,000 | 6.7s |
-| 1,000,000 | 86s |
+| 10 | 1.4s |
+| 1,000 | 1.4s |
+| 10,000 | 1.8s |
+| 100,000 | 4.5s |
+| 1,000,000 | 48s |
 
 ## Workspace size
 
@@ -60,4 +64,4 @@ Because `bayou new` clones `.bayou-base-index` into `.git/index` with APFS `clon
 
 ## Write speed
 
-Writing a 4 GiB file of random data into a fresh workspace, `sync` included, ran at 1.3 to 1.6 GB/s over five runs (median 1.4 GB/s). The same write to a new file on the host volume ran at 0.7 to 2.3 GB/s (median 1.9 GB/s). Rewriting space a workspace has already allocated reaches 2.2 to 2.4 GB/s.
+Writing a 4 GiB file of random data into a fresh workspace, `sync` included, ran at 1.0 to 2.1 GB/s over ten runs (median 1.6 GB/s). The same write to a new file on the host volume ran at 1.2 to 3.8 GB/s (median 2.2 GB/s). Rewriting space a workspace has already allocated ran at 0.8 to 3.5 GB/s (median 1.9 GB/s).

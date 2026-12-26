@@ -22,9 +22,9 @@ Every workspace spawn (`bayou new`, `bayou go`, `bayou run`, `bayou hook claude-
 ```
 
 Because APFS resolves reads straight through the kernel block layer and redirects writes copy-on-write into the workspace's `.shadow` file:
-- **Spawning is O(1)** (~0.59s, 14 to 15 MiB delta) regardless of whether the base image holds 10 files or a million, because `.git/index` is zero-copy cloned from `.bayou-base-index` via `clonefile(2)`.
-- **File I/O and FSEvents run at native kernel APFS speed** (~1.4 GB/s into a fresh workspace).
-- **Burning verifies zero unsaved work and unlinks the shadow** in ~0.46s up to 100k files (1.9s at a million) by combining APFS `volume_modtime` checks, in-place read-only APFS freeze verification, native `libproc` open-handle detection, and a 16-core `getattrlistbulk(2)` binary index scanner ([benchmarks](/docs/benchmarks)).
+- **Spawning is O(1)** (~0.4s, 14 to 15 MiB delta) regardless of whether the base image holds 10 files or a million, because `.git/index` is zero-copy cloned from `.bayou-base-index` via `clonefile(2)`.
+- **File I/O and FSEvents run at native kernel APFS speed** (~1.6 GB/s into a fresh workspace).
+- **Burning verifies zero unsaved work and unlinks the shadow** in ~0.15s for an untouched workspace of any size (after edits, 0.7s at 100k files and 7.8s at a million) by combining APFS `volume_modtime` checks, in-place read-only APFS freeze verification, native `libproc` open-handle detection, and a 16-core `getattrlistbulk(2)` binary index scanner ([benchmarks](/docs/benchmarks)).
 
 ## Filesystem Layout
 
