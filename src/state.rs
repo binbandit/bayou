@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{BayouError, Result};
-use crate::model::BayouState;
+use crate::model::{BayouState, WorkspaceRecord};
 use crate::paths::BayouPaths;
 
 pub struct StateStore {
@@ -202,14 +202,38 @@ fn read_state(path: &Path) -> Result<BayouState> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BayouState::default()),
         Err(error) => return Err(error.into()),
     };
-    serde_json::from_slice(&data)
-        .map_err(|error| BayouError::State(format!("{}: {error}", path.display())))
+    let mut state: BayouState = serde_json::from_slice(&data)
+        .map_err(|error| BayouError::State(format!("{}: {error}", path.display())))?;
+    state
+        .workspaces
+        .values_mut()
+        .for_each(finish_interrupted_fork);
+    Ok(state)
+}
+
+/// Only a `fork` that died leaves pending shadows behind: its checkpoint of the workspace, and the
+/// shadow it was moving the workspace to. Someone may have worked there since, so finish the move.
+fn finish_interrupted_fork(ws: &mut WorkspaceRecord) {
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    let [checkpoint, shadow] = ws.pending_shadows.as_slice() else {
+        return;
+    };
+    // An older Bayou went back to the old shadow. It no longer matches the checkpoint if it was
+    // used after that.
+    let checkpointed = modified(checkpoint);
+    if shadow.exists() && checkpointed.is_some() && modified(&ws.shadow_path) == checkpointed {
+        ws.readonly_shadows.push(checkpoint.clone());
+        ws.shadow_path = shadow.clone();
+        ws.clean_vol_modtime = None;
+        ws.pending_shadows.clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{BaseGeneration, LayerRef, RepoRecord, WorkspaceRecord, workspace_key};
+    use crate::model::{BaseGeneration, LayerRef, RepoRecord, workspace_key};
+    use std::time::{Duration, SystemTime};
     use tempfile::TempDir;
 
     fn sample_ws(repo: &str, id: &str, slot: u32) -> WorkspaceRecord {
@@ -322,5 +346,41 @@ mod tests {
         assert!(refs.contains(&PathBuf::from("/b/sync-1.shadow")));
         assert!(refs.contains(&PathBuf::from("/b/index-sync-1")));
         assert!(refs.contains(&PathBuf::from("/tmp/shadows/old.shadow")));
+    }
+
+    #[test]
+    fn an_interrupted_fork_is_finished_unless_the_old_shadow_was_used_since() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::new(BayouPaths::with_root(
+            tmp.path(),
+            tmp.path().join("config.toml"),
+        ));
+        let [old, checkpoint, new] = ["old", "ckpt", "new"].map(|name| tmp.path().join(name));
+        let checkpointed = SystemTime::now() - Duration::from_secs(60);
+        for path in [&old, &checkpoint] {
+            File::create(path)
+                .unwrap()
+                .set_modified(checkpointed)
+                .unwrap();
+        }
+        let mut ws = sample_ws("monorepo", "work", 0);
+        ws.shadow_path = old.clone();
+        ws.pending_shadows = vec![checkpoint.clone(), new.clone()];
+        let mut guard = store.lock().unwrap();
+        guard.state.workspaces.insert(ws.key(), ws.clone());
+        guard.commit().unwrap();
+        let load = || store.load_readonly().unwrap().workspaces.remove(&ws.key());
+
+        // It died before the workspace was attached to the new shadow.
+        assert_eq!(load().unwrap(), ws);
+
+        File::create(&new).unwrap();
+        let moved = load().unwrap();
+        assert_eq!(moved.shadow_path, new);
+        assert_eq!(moved.readonly_shadows, [checkpoint]);
+        assert!(moved.pending_shadows.is_empty());
+
+        File::create(&old).unwrap();
+        assert_eq!(load().unwrap(), ws);
     }
 }

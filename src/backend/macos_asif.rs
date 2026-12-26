@@ -829,17 +829,20 @@ fn attached_images(plist: &Value) -> impl Iterator<Item = (&Dictionary, Attached
 
 /// The disk an image is attached as right now, whether or not its volume is mounted.
 fn attached_disk(expected: &ExpectedBacking) -> Result<Option<String>> {
-    let snapshot = read_attached_images()?;
-    let info = attached_images(&snapshot).find(|(_, info)| info.matches(expected));
-    match info {
-        Some((_, info)) => info.whole_disk.map(Some).ok_or_else(|| {
-            BayouError::Backend(format!(
-                "attached image {} has no disk device",
-                expected.base_image.display()
-            ))
-        }),
-        None => Ok(None),
+    // While another image is being attached or detached, `hdiutil` can leave this one out of a list.
+    for _ in 0..3 {
+        let snapshot = read_attached_images()?;
+        let info = attached_images(&snapshot).find(|(_, info)| info.matches(expected));
+        if let Some((_, info)) = info {
+            return info.whole_disk.map(Some).ok_or_else(|| {
+                BayouError::Backend(format!(
+                    "attached image {} has no disk device",
+                    expected.base_image.display()
+                ))
+            });
+        }
     }
+    Ok(None)
 }
 
 fn read_attached_images() -> Result<Value> {
