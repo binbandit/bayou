@@ -11,6 +11,7 @@ use std::sync::Mutex;
 
 use crate::error::{BayouError, Result};
 use crate::model::WorkspaceGitStatus;
+use crate::published::{Unpublished, Workspace};
 
 /// Internal tool/bookkeeping ref prefixes that never represent unpushed user branches, tags,
 /// or notes (e.g. Kite's `refs/kite/pre_land`, `refs/kite/keepalive/*`, `refs/kite/land_state`).
@@ -1081,13 +1082,13 @@ pub(crate) fn inspect_workspace_fast_with_workers(
         untracked: Vec<UntrackedCandidate>,
     }
 
-    let workers = if dir_index.tracked_dirs.len() <= 8 {
+    let walkers = if dir_index.tracked_dirs.len() <= 8 {
         1
     } else {
         workers
     };
     parallel_bfs(
-        workers,
+        walkers,
         &b""[..],
         || WalkLocal {
             buf: vec![0u8; 64 * 1024],
@@ -1225,14 +1226,14 @@ pub(crate) fn inspect_workspace_fast_with_workers(
     )?;
 
     // 5. Refs, commits ahead, stashes, tags, submodules, in-progress ops, linked worktrees.
-    let (commits_ahead_of_base, commits_outside_head, stash_count, local_tags) = inspect_refs_fast(
-        mount_point,
-        &git_dir,
-        &head_sha,
+    let workspace = Workspace {
+        mount: mount_point,
         base_commit,
-        host_repo,
-        git_cmd_builder,
-    )?;
+        host: host_repo,
+        git: git_cmd_builder,
+    };
+    let (stash_count, unpublished) = inspect_refs_fast(&workspace, &git_dir, &head_sha, workers)?;
+    let examples = workspace.describe(&unpublished, strict);
 
     let initialized_submodules =
         count_initialized_submodules(mount_point, &git_dir, &gitlink_paths, git_cmd_builder)?;
@@ -1244,10 +1245,11 @@ pub(crate) fn inspect_workspace_fast_with_workers(
         current_branch,
         dirty_files,
         untracked_files,
-        commits_ahead_of_base,
-        commits_outside_head,
+        commits_ahead_of_base: unpublished.commits.len(),
+        commits_outside_head: unpublished.outside_head,
         stash_count,
-        local_tags,
+        local_tags: unpublished.tags.len(),
+        examples,
         initialized_submodules,
         in_progress_git_op,
         linked_worktrees,
@@ -1562,7 +1564,7 @@ fn batch_check_ignore(
     Ok(ignored)
 }
 
-fn run_git_stdout(
+pub(crate) fn run_git_stdout(
     mount_point: &Path,
     args: &[&str],
     git_cmd_builder: fn(&Path) -> Command,
@@ -1570,14 +1572,17 @@ fn run_git_stdout(
     run_git_with_input(mount_point, args, git_cmd_builder, &[])
 }
 
-fn run_git_with_input(
+pub(crate) fn run_git_with_input(
     mount_point: &Path,
     args: &[&str],
     git_cmd_builder: fn(&Path) -> Command,
     input: &[u8],
 ) -> Result<Vec<u8>> {
     let mut cmd = git_cmd_builder(mount_point);
-    cmd.env("GIT_OPTIONAL_LOCKS", "0").args(args);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        // Inspections are offline. A partial clone would otherwise fetch whatever is missing.
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .args(args);
     let out = if input.is_empty() {
         cmd.output()?
     } else {
@@ -1688,227 +1693,90 @@ fn resolve_ref_file(git_dir: &Path, ref_name: &str, depth: usize) -> Option<Stri
     found
 }
 
-fn is_hex_oid(s: &str) -> bool {
+pub(crate) fn is_hex_oid(s: &str) -> bool {
     (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_ignored_bookkeeping_ref(ref_name: &str) -> bool {
+pub(crate) fn is_ignored_bookkeeping_ref(ref_name: &str) -> bool {
     IGNORED_EXACT_REFS.contains(&ref_name)
         || IGNORED_REF_PREFIXES
             .iter()
             .any(|prefix| ref_name.starts_with(prefix))
 }
 
-fn collect_all_refs(git_dir: &Path) -> (HashMap<String, String>, bool) {
+/// Read every ref natively. The flag reports a user ref that could not be understood.
+fn collect_all_refs(git_dir: &Path, workers: usize) -> (HashMap<String, String>, bool) {
     let mut refs = HashMap::new();
     // Packed refs first (loose refs override packed refs).
-    let mut saw_unparseable_user_ref = !for_each_packed_ref(git_dir, |name, oid| {
+    let mut unparseable = !for_each_packed_ref(git_dir, |name, oid| {
         refs.insert(name.to_string(), oid.to_string());
     });
-    walk_loose_refs(
-        git_dir,
-        &git_dir.join("refs"),
-        "refs",
-        &mut refs,
-        &mut saw_unparseable_user_ref,
-    );
-    (refs, saw_unparseable_user_ref)
-}
-
-fn walk_loose_refs(
-    git_dir: &Path,
-    dir: &Path,
-    prefix: &str,
-    out: &mut HashMap<String, String>,
-    saw_unparseable_user_ref: &mut bool,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            *saw_unparseable_user_ref = true;
-            continue;
-        };
-        let full_ref = format!("{prefix}/{name}");
-        let path = entry.path();
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_dir() {
-            walk_loose_refs(git_dir, &path, &full_ref, out, saw_unparseable_user_ref);
-        } else if ft.is_file() {
-            let resolved = fs::read_to_string(&path)
+    let mut loose = Vec::new();
+    unparseable |= !walk_files(&git_dir.join("refs"), &mut |path, _| {
+        loose.push(path.to_path_buf());
+    });
+    // One `git pull` in a busy monorepo can leave thousands of loose remote-tracking refs.
+    let workers = if loose.len() < 64 { 1 } else { workers };
+    let found = Mutex::new((refs, unparseable));
+    parallel_slice(
+        &loose,
+        workers,
+        || (Vec::new(), false),
+        |path, (resolved, bad)| {
+            let name = path.strip_prefix(git_dir).ok().and_then(Path::to_str);
+            let oid = fs::read_to_string(path)
                 .ok()
                 .and_then(|raw| resolve_ref_text(git_dir, &raw, 8));
-            if let Some(oid) = resolved {
-                out.insert(full_ref, oid);
-            } else if !is_ignored_bookkeeping_ref(&full_ref) {
-                *saw_unparseable_user_ref = true;
+            match (name, oid) {
+                (Some(name), Some(oid)) => resolved.push((name.to_owned(), oid)),
+                (Some(name), None) if is_ignored_bookkeeping_ref(name) => {}
+                _ => *bad = true,
             }
-        }
-    }
+            true
+        },
+        |(resolved, bad)| {
+            let mut found = found.lock().unwrap();
+            found.0.extend(resolved);
+            found.1 |= bad;
+        },
+    );
+    found.into_inner().unwrap()
 }
 
-pub(crate) const BASE_TAGS: &str = "info/bayou-base-tags";
-
-pub(crate) fn list_tags(repo: &Path, git_cmd_builder: fn(&Path) -> Command) -> Result<Vec<u8>> {
-    run_git_stdout(
-        repo,
-        &[
-            "for-each-ref",
-            "--format=%(objectname) %(refname)",
-            "refs/tags/",
-        ],
-        git_cmd_builder,
-    )
-}
-
-// Keep names as bytes and compare the actual ref OID, so editing an annotated tag
-// is still local work even if it peels to the same commit.
-fn tag_refs(bytes: &[u8]) -> impl Iterator<Item = (&[u8], &str)> {
-    bytes.split(|&b| b == b'\n').filter_map(|line| {
-        let mut fields = line.splitn(2, |&b| b == b' ');
-        let oid = std::str::from_utf8(fields.next()?).ok()?;
-        let name = fields.next()?;
-        is_hex_oid(oid).then_some((name, oid))
-    })
-}
-
-fn base_tags(git_dir: &Path, git_cmd_builder: fn(&Path) -> Command) -> Result<Vec<u8>> {
-    match fs::read(git_dir.join(BASE_TAGS)) {
-        Err(err) if err.kind() == io::ErrorKind::NotADirectory => return Ok(Vec::new()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        result => return Ok(result?),
-    }
-    // Older workspaces have just the absolute host objects path written by
-    // initialize_git_dir. With no identifiable host, treat every tag as local.
-    if let Ok(raw) = fs::read(git_dir.join("objects/info/alternates")) {
-        let path = Path::new(OsStr::from_bytes(raw.strip_suffix(b"\n").unwrap_or(&raw)));
-        if path.is_absolute()
-            && path.ends_with("objects")
-            && let Some(host) = path.parent()
-            && host != git_dir
-            && host.join("HEAD").is_file()
-        {
-            return list_tags(host, git_cmd_builder);
-        }
-    }
-    Ok(Vec::new())
-}
-
-#[derive(Default)]
-pub(crate) struct WorkspaceTags {
-    pub local: usize,
-    inherited: HashSet<String>,
-}
-
-impl WorkspaceTags {
-    pub fn read(
-        mount_point: &Path,
-        host_repo: Option<&Path>,
-        git_cmd_builder: fn(&Path) -> Command,
-    ) -> Result<Self> {
-        let refs = list_tags(mount_point, git_cmd_builder)?;
-        Self::classify(
-            &mount_point.join(".git"),
-            tag_refs(&refs),
-            host_repo,
-            git_cmd_builder,
-        )
-    }
-
-    fn classify<'a>(
-        git_dir: &Path,
-        tags: impl Iterator<Item = (&'a [u8], &'a str)>,
-        host_repo: Option<&Path>,
-        git_cmd_builder: fn(&Path) -> Command,
-    ) -> Result<Self> {
-        let mut tags = tags.peekable();
-        let mut result = Self::default();
-        if tags.peek().is_none() {
-            return Ok(result);
-        }
-        let snapshot = base_tags(git_dir, git_cmd_builder)?;
-        let base: HashMap<_, _> = tag_refs(&snapshot).collect();
-        let mut unmatched = Vec::new();
-        for (name, oid) in tags {
-            if let Some(&original) = base.get(name) {
-                // Even if a tag moved, its original history is still covered.
-                result.inherited.insert(original.to_owned());
-                if oid == original {
-                    continue;
-                }
+/// Visit every file below `dir` with its size. A missing directory is empty. Returns false if
+/// something there could not be read as a plain file or directory.
+pub(crate) fn walk_files(dir: &Path, visit: &mut impl FnMut(&Path, u64)) -> bool {
+    let mut complete = true;
+    let mut pending = vec![dir.to_path_buf()];
+    let mut buf = vec![0u8; 64 * 1024];
+    while let Some(dir) = pending.pop() {
+        let read = for_each_dir_entry(&dir, &mut buf, |entry| {
+            let path = dir.join(OsStr::from_bytes(entry.name));
+            match entry.obj_type {
+                ObjType::Dir => pending.push(path),
+                ObjType::Reg => visit(&path, entry.size),
+                ObjType::Link | ObjType::Other => complete = false,
             }
-            unmatched.push((name, oid));
-        }
-        // Only query the host when a workspace fetched tags after its creation.
-        if !unmatched.is_empty()
-            && let Some(host) = host_repo
-        {
-            let current = list_tags(host, git_cmd_builder)?;
-            let current: HashMap<_, _> = tag_refs(&current).collect();
-            for (name, oid) in unmatched {
-                if current.get(name) == Some(&oid) {
-                    result.inherited.insert(oid.to_owned());
-                } else {
-                    result.local += 1;
-                }
-            }
-        } else {
-            result.local = unmatched.len();
-        }
-        Ok(result)
+        });
+        complete &= read.is_ok() || !dir.exists();
     }
-
-    // Thousands of tags can exceed ARG_MAX. Send negative revisions via stdin.
-    fn exclusions(&self) -> Vec<u8> {
-        let mut input = Vec::new();
-        for oid in &self.inherited {
-            input.push(b'^');
-            input.extend_from_slice(oid.as_bytes());
-            input.push(b'\n');
-        }
-        input
-    }
-
-    pub fn count_unpushed(
-        &self,
-        mount: &Path,
-        base: &str,
-        host_repo: Option<&Path>,
-        git: fn(&Path) -> Command,
-    ) -> Result<(usize, usize)> {
-        let mut input = self.exclusions();
-        // The host may have fetched or pushed a branch since this workspace was created.
-        if let Some(host) = host_repo {
-            input.extend(run_git_stdout(
-                host,
-                &["for-each-ref", "--format=^%(objectname)", "refs/remotes/"],
-                git,
-            )?);
-        }
-        let count = |exclude_head| rev_list(mount, base, exclude_head, git, &input);
-        let ahead = count(false)?;
-        Ok((ahead, if ahead == 0 { 0 } else { count(true)? }))
-    }
+    complete
 }
 
+/// Stashes and unpublished work, reading refs natively to avoid spawning Git when it can.
 fn inspect_refs_fast(
-    mount_point: &Path,
+    workspace: &Workspace<'_>,
     git_dir: &Path,
     head_sha: &str,
-    base_commit: &str,
-    host_repo: Option<&Path>,
-    git_cmd_builder: fn(&Path) -> Command,
-) -> Result<(usize, usize, usize, usize)> {
-    let (all_refs, saw_unparseable_user_ref) = collect_all_refs(git_dir);
+    workers: usize,
+) -> Result<(usize, Unpublished)> {
+    let (all_refs, saw_unparseable_user_ref) = collect_all_refs(git_dir, workers);
 
     let stash_count = if all_refs.contains_key("refs/stash") {
         run_git_stdout(
-            mount_point,
+            workspace.mount,
             &["rev-list", "--walk-reflogs", "--count", "refs/stash"],
-            git_cmd_builder,
+            workspace.git,
         )
         .ok()
         .and_then(|out| {
@@ -1922,90 +1790,13 @@ fn inspect_refs_fast(
         0
     };
 
-    let tags = if saw_unparseable_user_ref {
-        WorkspaceTags::read(mount_point, host_repo, git_cmd_builder)?
-    } else {
-        let refs = all_refs
-            .iter()
-            .filter(|(name, _)| name.starts_with("refs/tags/"))
-            .map(|(name, oid)| (name.as_bytes(), oid.as_str()));
-        WorkspaceTags::classify(git_dir, refs, host_repo, git_cmd_builder)?
-    };
-
-    let mut covered_oids: HashSet<&str> = HashSet::new();
-    covered_oids.insert(base_commit);
-    covered_oids.extend(tags.inherited.iter().map(String::as_str));
-    for (name, oid) in &all_refs {
-        if name.starts_with("refs/remotes/") {
-            covered_oids.insert(oid.as_str());
-        }
-    }
-
-    let mut needs_rev_list = saw_unparseable_user_ref || !covered_oids.contains(head_sha);
-    if !needs_rev_list {
-        for (name, oid) in &all_refs {
-            if !is_ignored_bookkeeping_ref(name) && !covered_oids.contains(oid.as_str()) {
-                needs_rev_list = true;
-                break;
-            }
-        }
-    }
-
-    if !needs_rev_list {
-        return Ok((0, 0, stash_count, tags.local));
-    }
-
-    let (ahead, outside) =
-        tags.count_unpushed(mount_point, base_commit, host_repo, git_cmd_builder)?;
-    Ok((ahead, outside, stash_count, tags.local))
-}
-
-pub fn rev_list_count_unpushed(
-    mount_point: &Path,
-    base_commit: &str,
-    exclude_head: bool,
-    git_cmd_builder: fn(&Path) -> Command,
-) -> Result<usize> {
-    let input = WorkspaceTags::read(mount_point, None, git_cmd_builder)?.exclusions();
-    rev_list(
-        mount_point,
-        base_commit,
-        exclude_head,
-        git_cmd_builder,
-        &input,
-    )
-}
-
-fn rev_list(
-    mount_point: &Path,
-    base_commit: &str,
-    exclude_head: bool,
-    git_cmd_builder: fn(&Path) -> Command,
-    exclusions: &[u8],
-) -> Result<usize> {
-    let mut args: Vec<String> = vec!["rev-list".into(), "--count".into()];
-    if !exclude_head {
-        args.push("HEAD".into());
-    }
-    args.extend(IGNORED_EXACT_REFS.iter().map(|r| format!("--exclude={r}")));
-    args.extend(
-        IGNORED_REF_PREFIXES
-            .iter()
-            .map(|p| format!("--exclude={p}*")),
-    );
-    args.extend(["--all".into(), "--not".into()]);
-    if exclude_head {
-        args.push("HEAD".into());
-    }
-    args.extend([base_commit.into(), "--remotes".into()]);
-    if !exclusions.is_empty() {
-        args.push("--stdin".into());
-    }
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = run_git_with_input(mount_point, &arg_refs, git_cmd_builder, exclusions)?;
-    let text = String::from_utf8_lossy(stdout.strip_suffix(b"\n").unwrap_or(&stdout));
-    text.parse()
-        .map_err(|error| BayouError::Git(format!("invalid commit count: {error}")))
+    let refs = (!saw_unparseable_user_ref).then(|| {
+        all_refs
+            .into_iter()
+            .map(|(name, oid)| (name.into_bytes(), oid))
+            .collect()
+    });
+    Ok((stash_count, workspace.unpublished(head_sha, refs)?))
 }
 
 /// Count initialized submodules and populated embedded Git repositories (`160000` gitlinks with

@@ -7,5 +7,6 @@ pub mod fast_git;
 pub mod git;
 pub mod model;
 pub mod paths;
+mod published;
 pub mod state;
 mod ui;

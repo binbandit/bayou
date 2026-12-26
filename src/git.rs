@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::{BayouError, Result};
 use crate::fast_git;
 use crate::model::{RepoRecord, WorkspaceGitStatus};
+use crate::published::{self, Workspace};
 
 pub const BASE_INDEX_IN_IMAGE: &str = ".bayou-base-index";
 
@@ -134,6 +135,26 @@ pub fn resolve_ref(repo_path: &Path, git_ref: &str) -> Result<String> {
             &format!("{git_ref}^{{commit}}"),
         ],
     )
+}
+
+/// The newest commit of the base branch the host already has, if it builds on `base`.
+/// Offline: it reads what the last `git pull` or `git fetch` left behind.
+pub fn newer_host_commit(repo: &RepoRecord, branch: &str, base: &str) -> Option<String> {
+    let tracking = if branch.starts_with("refs/") || branch == "HEAD" {
+        branch.to_owned()
+    } else if repo.remote_url.is_some() {
+        format!("refs/remotes/{}/{branch}", repo.remote_name)
+    } else {
+        format!("refs/heads/{branch}")
+    };
+    let tip = resolve_ref(&repo.host_path, &tracking).ok()?;
+    let builds_on_base = tip != base
+        && run(
+            git(&repo.host_path).args(["merge-base", "--is-ancestor", base, &tip]),
+            &[0],
+        )
+        .is_ok();
+    builds_on_base.then_some(tip)
 }
 
 pub fn fetch_remote(host_repo: &Path, remote: &str, branch: &str) -> Result<String> {
@@ -278,6 +299,13 @@ pub struct RepoGitContext<'a> {
 struct RemoteUrls {
     urls: Vec<String>,
     push_urls: Vec<String>,
+    /// Set for a partial clone, whose missing objects Git downloads from this remote on demand.
+    promisor: Option<PartialClone>,
+}
+
+#[derive(Debug, Default)]
+struct PartialClone {
+    filter: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -286,6 +314,8 @@ pub struct WorkspaceGitConfig {
     upstream: Option<(String, String)>,
     user_name: Option<String>,
     user_email: Option<String>,
+    /// The host's tags right now, which become the workspace's baseline.
+    pub host_tags: Vec<u8>,
 }
 
 /// Keep the registered remote for Bayou operations and expose the host's other named
@@ -298,6 +328,7 @@ pub fn workspace_config(repo: &RepoRecord, branch: Option<&str>) -> Result<Works
         RemoteUrls {
             urls: repo.remote_url.iter().cloned().collect(),
             push_urls: repo.remote_push_urls.clone(),
+            promisor: None,
         },
     )]);
     let out = run(
@@ -307,7 +338,7 @@ pub fn workspace_config(repo: &RepoRecord, branch: Option<&str>) -> Result<Works
             "--includes",
             "--null",
             "--get-regexp",
-            r"^remote\..*\.(url|pushurl)$",
+            r"^remote\..*\.(url|pushurl|promisor|partialclonefilter)$",
         ]),
         &[0, 1],
     )?;
@@ -319,6 +350,17 @@ pub fn workspace_config(repo: &RepoRecord, branch: Option<&str>) -> Result<Works
         else {
             continue;
         };
+        if matches!(kind, "promisor" | "partialclonefilter") {
+            let remote = remotes.entry(name.into()).or_default();
+            if kind == "promisor" && value != "true" {
+                continue;
+            }
+            let partial = remote.promisor.get_or_insert_default();
+            if kind == "partialclonefilter" {
+                partial.filter = Some(value.into());
+            }
+            continue;
+        }
         if name == repo.remote_name {
             continue;
         }
@@ -347,6 +389,7 @@ pub fn workspace_config(repo: &RepoRecord, branch: Option<&str>) -> Result<Works
         upstream,
         user_name,
         user_email,
+        host_tags: Vec::new(),
     })
 }
 
@@ -406,6 +449,15 @@ pub fn materialize_base_index(
     )
 }
 
+/// Workspaces start with isolated refs, but a later fetch can bring in the host's tags. This
+/// records what they were, without creating thousands of refs.
+pub fn host_tags(host_objects_dir: &Path) -> Result<Vec<u8>> {
+    let common_dir = host_objects_dir
+        .parent()
+        .ok_or_else(|| BayouError::Git("host objects directory has no parent".into()))?;
+    published::read_tags(common_dir, git)
+}
+
 pub fn setup_workspace_git(
     mount_point: &Path,
     ctx: RepoGitContext<'_>,
@@ -431,17 +483,6 @@ pub fn setup_workspace_git(
     }
     let git_dir = GitDir::create(mount_point)?;
     initialize_git_dir(&git_dir.0, ctx, base_commit, Some(cfg))?;
-    // Workspaces start with isolated refs. A later fetch can bring in the host's tags.
-    // Snapshot each new workspace (including after sync) without creating Git refs.
-    let common_dir = ctx
-        .objects_dir
-        .parent()
-        .ok_or_else(|| BayouError::Git("host objects directory has no parent".into()))?;
-    fs::write(
-        git_dir.0.join(fast_git::BASE_TAGS),
-        fast_git::list_tags(common_dir, git)?,
-    )?;
-
     // Prefer zero-copy APFS `clonefile` from `.bayou-base-index` inside the base image so
     // workspaces incur 0 shadow bytes and <1ms for even a 100 MiB (1M-file) Git index.
     let in_image_index = mount_point.join(BASE_INDEX_IN_IMAGE);
@@ -569,9 +610,14 @@ fn inspect_workspace_git_fallback(
     }
 
     let git_dir = mount_point.join(".git");
-    let tags = fast_git::WorkspaceTags::read(mount_point, host_repo, git)?;
-    let (commits_ahead_of_base, commits_outside_head) =
-        tags.count_unpushed(mount_point, base_commit, host_repo, git)?;
+    let workspace = Workspace {
+        mount: mount_point,
+        base_commit,
+        host: host_repo,
+        git,
+    };
+    let unpublished = workspace.unpublished(&head_sha, None)?;
+    let examples = workspace.describe(&unpublished, strict);
 
     let stash_exists = run(
         git(mount_point).args(["show-ref", "--verify", "--quiet", "refs/stash"]),
@@ -618,10 +664,11 @@ fn inspect_workspace_git_fallback(
         current_branch,
         dirty_files,
         untracked_files,
-        commits_ahead_of_base,
-        commits_outside_head,
+        commits_ahead_of_base: unpublished.commits.len(),
+        commits_outside_head: unpublished.outside_head,
         stash_count,
-        local_tags: tags.local,
+        local_tags: unpublished.tags.len(),
+        examples,
         initialized_submodules,
         in_progress_git_op,
         linked_worktrees,
@@ -837,6 +884,7 @@ pub fn sync_mount_to_commit(
             index_path: prev_index_path,
             commit: prev_commit,
             is_clean: false,
+            config: None,
         },
         new_commit,
         new_index_dest,
@@ -849,6 +897,8 @@ pub(crate) struct BaseSyncSource<'a> {
     pub commit: &'a str,
     /// The immutable base was verified clean and no warm hook ran afterwards.
     pub is_clean: bool,
+    /// Lets the checkout of a partial clone download the files it needs.
+    pub config: Option<WorkspaceGitConfig>,
 }
 
 pub(crate) fn sync_base_to_commit(
@@ -860,7 +910,7 @@ pub(crate) fn sync_base_to_commit(
     verify_clean: bool,
 ) -> Result<BaseIndexMetadata> {
     let git_dir = GitDir::create(mount_point)?;
-    initialize_git_dir(&git_dir.0, ctx, source.commit, None)?;
+    initialize_git_dir(&git_dir.0, ctx, source.commit, source.config)?;
     let in_image_index = mount_point.join(BASE_INDEX_IN_IMAGE);
     if in_image_index.is_file() {
         fast_git::clone_or_copy_file(&in_image_index, &git_dir.0.join("index"))?;
@@ -1106,6 +1156,12 @@ fn initialize_git_dir(
     fs::create_dir_all(path.join("info"))?;
     fs::create_dir_all(path.join("refs/heads"))?;
     fs::write(path.join("objects/info/alternates"), alternates)?;
+    // Without the host's shallow boundary, Git walks into history the host never downloaded.
+    if let Some(shallow) = host_objects_dir.parent().map(|dir| dir.join("shallow"))
+        && shallow.is_file()
+    {
+        fs::copy(shallow, path.join("shallow"))?;
+    }
 
     let mut excludes = String::from(MACOS_ROOT_EXCLUDES);
     if let Some(host_ex) = ctx.host_exclude
@@ -1116,11 +1172,13 @@ fn initialize_git_dir(
     }
     fs::write(path.join("info/exclude"), excludes)?;
     fs::write(path.join("HEAD"), format!("{commit}\n"))?;
+    // `logAllRefUpdates = always` makes Git note whether a tag was fetched or created here, which
+    // is how `published` tells them apart.
     let mut config_body = if ctx.object_format == "sha1" || ctx.object_format.is_empty() {
-        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n".to_string()
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n\tlogAllRefUpdates = always\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n".to_string()
     } else {
         format!(
-            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n[extensions]\n\tobjectformat = {}\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
+            "[core]\n\trepositoryformatversion = 1\n\tfilemode = true\n\tbare = false\n\tcheckStat = minimal\n\tuntrackedCache = true\n\tlogAllRefUpdates = always\n[extensions]\n\tobjectformat = {}\n[gc]\n\tauto = 0\n[maintenance]\n\tauto = false\n",
             ctx.object_format
         )
     };
@@ -1142,8 +1200,18 @@ fn initialize_git_dir(
         upstream,
         user_name,
         user_email,
+        host_tags,
     } = cfg.unwrap_or_default();
-    for (remote_name, RemoteUrls { urls, push_urls }) in &remotes {
+    fs::write(path.join(published::BASE_TAGS), host_tags)?;
+    for (
+        remote_name,
+        RemoteUrls {
+            urls,
+            push_urls,
+            promisor,
+        },
+    ) in &remotes
+    {
         let remote_safe = !remote_name.contains(['\r', '\n']);
         let mut remote_lines = String::new();
         for url in urls {
@@ -1169,6 +1237,22 @@ fn initialize_git_dir(
             // Auto-followed tags have no remote-tracking counterpart. Keep branch pulls
             // lightweight even in repositories with years of release tags.
             remote_lines.push_str("\ttagOpt = --no-tags\n");
+            // After a merge the remote branch is often deleted. Its tracking ref is then the only
+            // proof that the work was pushed, so a global `fetch.prune` must not remove it.
+            remote_lines.push_str("\tprune = false\n");
+        }
+        if let Some(PartialClone { filter }) = promisor {
+            remote_lines.push_str("\tpromisor = true\n");
+            if let Some(filter) = filter {
+                push_cfg(
+                    &mut remote_lines,
+                    "partialclonefilter",
+                    format!("remote.{remote_name}.partialclonefilter"),
+                    filter,
+                    remote_safe,
+                    false,
+                );
+            }
         }
         for push_url in push_urls {
             push_cfg(
@@ -1374,11 +1458,13 @@ mod tests {
                 RemoteUrls {
                     urls: info.remote_url.iter().cloned().collect(),
                     push_urls: info.remote_push_urls.clone(),
+                    promisor: None,
                 },
             )]),
             upstream: None,
             user_name: user_name.map(str::to_owned),
             user_email: user_email.map(str::to_owned),
+            host_tags: host_tags(&info.objects_dir).unwrap(),
         }
     }
 
@@ -1527,6 +1613,7 @@ mod tests {
                         index_path: &idx1,
                         commit: &prev,
                         is_clean: clean,
+                        config: None,
                     },
                     &next,
                     &idx2,
@@ -1612,6 +1699,7 @@ mod tests {
                 index_path: &idx1,
                 commit: &sha1,
                 is_clean: true,
+                config: None,
             },
             &sha2,
             &idx2,
@@ -1643,6 +1731,7 @@ mod tests {
                 index_path: &idx2,
                 commit: &sha2,
                 is_clean: false,
+                config: None,
             },
             &sha1,
             &idx1,
@@ -1737,8 +1826,11 @@ mod tests {
         g(&mount, &["reset", "--hard", "-q", &base]);
         check(1, 1, 2); // The local commit now survives only through a moved tag.
 
-        // Workspaces predating snapshots can only compare with current host tags.
-        fs::remove_file(mount.join(".git").join(fast_git::BASE_TAGS)).unwrap();
+        // Git's own log proves `ci/0` was fetched even with no snapshot to compare against.
+        fs::remove_file(mount.join(".git").join(published::BASE_TAGS)).unwrap();
+        check(1, 1, 2);
+        // Older workspaces have neither, so they can only compare with current host tags.
+        fs::remove_dir_all(mount.join(".git/logs/refs/tags")).unwrap();
         check(1, 1, 3);
         g(&host, &["tag", "ci/0", &build]);
         g(&mount, &["tag", "-d", "mine", "ci/1"]);

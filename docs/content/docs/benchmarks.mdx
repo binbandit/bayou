@@ -36,7 +36,7 @@ Every number on this page was measured, on one machine, against `git worktree` o
 | 100,000 | 4.6s | 0.46s | 1.28s |
 | 1,000,000 | 44.5s | 1.90s | 10.6s |
 
-Before deleting a shadow file, `bayou burn` proves the workspace holds no unsaved work with zero TOCTOU window: it checks open file descriptors via native `libproc`, checks the APFS volume modification timestamp, unmounts the live mount in place, remounts the exact same attached block device strictly read-only, verifies no late write landed during unmount, and detaches once (see [Safety & Burn Guarantees](/docs/safety)).
+Before deleting a shadow file, `bayou burn` proves the workspace holds no unsaved work with zero TOCTOU window: it checks open file descriptors via native `libproc`, checks the APFS volume modification timestamp, unmounts the live mount in place, remounts the exact same attached block device strictly read-only, verifies no late write landed during unmount, and lets macOS detach the device in the background (see [Safety & Burn Guarantees](/docs/safety)).
 
 - **Untouched workspaces** skip the full working-tree walk using APFS's strictly monotonic `volume_modtime`: 0.46s up to 100,000 files (10x faster than `git worktree remove`) and 1.90s at a million files (23x faster than `git worktree remove`, and 72x faster than running two `git status` passes).
 - **Edited workspaces** parse `.git/index` directly in Rust and scan directories across up to 16 cores with macOS `getattrlistbulk(2)`, keeping `bayou burn` 3.6x faster than `git worktree remove` at 100,000 files (1.28s vs 4.6s) and 4.2x faster at a million files (10.6s vs 44.5s).

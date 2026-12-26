@@ -262,6 +262,102 @@ fn pull_and_fetch_tags_preserve_only_unpublished_work() {
     h.bayou_ok(&h.host_repo, &["burn", "topic"]);
 }
 
+/// A workspace in a busy monorepo ends up holding commits and tags from many directions. Burn must
+/// let go of whatever other people published, however it arrived, and still keep the user's work.
+#[test]
+fn only_work_made_in_the_workspace_blocks_burn() {
+    let h = E2eHarness::new();
+    // Deletes the tracking branch that proves a push once the remote branch is gone.
+    git(&h.host_repo, &["config", "fetch.prune", "true"]);
+    h.bayou_ok(&h.host_repo, &["init"]);
+    let mate = h.origin_bare.with_file_name("teammate");
+    git(
+        &h.origin_bare,
+        &["clone", "-q", ".", mate.to_str().unwrap()],
+    );
+    git(&mate, &["config", "user.name", "Teammate"]);
+    git(&mate, &["config", "user.email", "mate@bayou.local"]);
+    let burns = |ws: &Path| h.bayou_ok(&h.host_repo, &["burn", ws.to_str().unwrap()]);
+    let refuses = |ws: &Path, work: &str| {
+        let refused = h.bayou_err_json(&h.host_repo, &["burn", ws.to_str().unwrap()], 3);
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains(work), "{message}");
+    };
+
+    // Pushed, squash-merged by a teammate, then the remote branch was deleted.
+    let merged = h.new_ws("merged");
+    commit_file(&merged, "merged.txt", "mine\n", "my feature");
+    git(&merged, &["push", "-q", "origin", "HEAD"]);
+    git(&mate, &["fetch", "-q"]);
+    git(&mate, &["merge", "-q", "--squash", "origin/merged"]);
+    git(&mate, &["commit", "-q", "-m", "squashed"]);
+    git(&mate, &["push", "-q", "origin", "main", ":merged"]);
+    git(&merged, &["fetch", "-q"]);
+    burns(&merged);
+
+    // The branch was rebased on the remote, then pulled into the workspace.
+    let rebased = h.new_ws("rebased");
+    let joined = h.new_ws("joined");
+    let ahead = h.new_ws("ahead");
+    for ws in [&rebased, &joined, &ahead] {
+        let branch = git(ws, &["symbolic-ref", "--short", "HEAD"]);
+        commit_file(ws, &format!("{branch}.txt"), "one\n", "pushed");
+        git(ws, &["push", "-q", "-u", "origin", "HEAD"]);
+        git(&mate, &["fetch", "-q"]);
+        git(&mate, &["checkout", "-q", &branch]);
+        git(&mate, &["rebase", "-q", "main"]);
+        git(&mate, &["push", "-q", "--force", "origin", &branch]);
+    }
+    git(&rebased, &["pull", "-q", "--rebase"]);
+    burns(&rebased);
+    git(&joined, &["pull", "-q", "--no-rebase", "--no-edit"]);
+    refuses(&joined, "1 unpushed commit");
+    refuses(&joined, "Merge branch 'joined'");
+    commit_file(&ahead, "extra.txt", "two\n", "not pushed yet");
+    git(&ahead, &["pull", "-q", "--rebase"]);
+    refuses(&ahead, "1 unpushed commit");
+    refuses(&ahead, "not pushed yet");
+
+    // Someone else's pull request, which no branch or tag names, and release tags the host lacks.
+    let review = h.new_ws("review");
+    git(&mate, &["checkout", "-q", "--detach", "main"]);
+    commit_file(&mate, "pr.txt", "pr\n", "someone's pull request");
+    git(&mate, &["push", "-q", "origin", "HEAD:refs/pull/7/head"]);
+    git(&mate, &["tag", "-a", "v2", "-m", "release", "main"]);
+    git(&mate, &["push", "-q", "origin", "v2"]);
+    git(&review, &["fetch", "-q", "--tags", "origin"]);
+    git(&review, &["fetch", "-q", "origin", "refs/pull/7/head"]);
+    git(&review, &["checkout", "-q", "-b", "pr-7", "FETCH_HEAD"]);
+    git(&review, &["tag", "mine"]);
+    refuses(&review, "1 local tag: mine");
+    git(&review, &["tag", "-d", "mine"]);
+    burns(&review);
+
+    // Copying commits out of another workspace does not publish them.
+    let copy = h.new_ws("copy");
+    git(&copy, &["fetch", "-q", ahead.to_str().unwrap(), "HEAD"]);
+    git(&copy, &["checkout", "-q", "-b", "copied", "FETCH_HEAD"]);
+    refuses(&copy, "not pushed yet");
+}
+
+#[test]
+fn new_starts_from_the_newest_published_main_in_the_host() {
+    let h = E2eHarness::new();
+    let base = git(&h.host_repo, &["rev-parse", "HEAD"]);
+    h.bayou_ok(&h.host_repo, &["init"]);
+
+    let newer = commit_file(&h.host_repo, "newer.txt", "new\n", "after init");
+    let unpublished = h.new_ws("unpublished");
+    assert_eq!(git(&unpublished, &["rev-parse", "HEAD"]), base);
+
+    // Pushing moves origin/main in the host, as `git pull` does for someone else's commit.
+    git(&h.host_repo, &["push", "-q", "origin", "main"]);
+    let published = h.new_ws("published");
+    assert_eq!(git(&published, &["rev-parse", "HEAD"]), newer);
+    assert_eq!(git(&published, &["status", "--porcelain"]), "");
+    h.bayou_ok(&h.host_repo, &["burn", "--all"]);
+}
+
 #[test]
 fn real_macos_asif_end_to_end_lifecycle_and_safety() {
     let h = E2eHarness::new();
@@ -371,7 +467,11 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
         "survives reboot",
     );
     diskutil(&["eject".as_ref(), ws_b.as_os_str()]);
-    assert!(!ws_b.exists());
+    // An editor that is still open must not leave files where the volume has to be mounted again,
+    // and `bayou cd` must not land in the empty folder.
+    assert!(fs::write(ws_b.join("autosave"), "").is_err());
+    let path_err = h.bayou_err_json(&h.host_repo, &["path", "fix-b"], 3);
+    assert_eq!(path_err["error"]["kind"], "unmounted_workspace");
     let listed = h.bayou_json(&h.host_repo, &["ls", "--fast"]);
     assert_eq!(listed[0]["mounted"], false);
     assert!(listed[0]["git_error"].is_null());

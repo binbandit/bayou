@@ -3,8 +3,9 @@ use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
@@ -119,14 +120,22 @@ impl StorageBackend for AsifShadowBackend {
             fs::create_dir_all(parent_dir(shadow))?;
         }
 
+        // Mounting through `diskutil` waits on DiskArbitration and doubles the time to attach.
+        // Attach the device alone, then mount its volume directly.
         let output = run(Command::new(DISKUTIL).args(build_attach_args(spec)))?;
-        let device = parse_attached_device(&output.stdout).inspect_err(|_| {
-            if self.is_mounted(&spec.mount_point) {
-                let _ = run(Command::new(DISKUTIL).arg("eject").arg(&spec.mount_point));
-            }
+        let disk = parse_attached_disk(&output.stdout)?;
+        let mount = || {
+            let volume = disk.volume.as_deref().ok_or_else(|| {
+                BayouError::Backend("attached image contains no APFS volume".into())
+            })?;
+            mount_apfs_device(volume, &spec.mount_point, spec.read_only)
+        };
+        mount().inspect_err(|_| {
+            let _ = detach_target(OsStr::new(&disk.whole), None, true);
+            let _ = fs::remove_dir(&spec.mount_point);
         })?;
         Ok(AttachedVolume {
-            device,
+            device: disk.whole,
             mount_point: spec.mount_point.clone(),
         })
     }
@@ -380,11 +389,6 @@ impl StorageBackend for AsifShadowBackend {
             }
         }
 
-        if let Err(err) = fs::create_dir_all(inspect_mount) {
-            let _ = mount_apfs_device(&slice_dev, mount_point, false);
-            return Err(err.into());
-        }
-
         if let Err(err) = mount_apfs_device(&slice_dev, inspect_mount, true) {
             let _ = fs::remove_dir(inspect_mount);
             if mount_apfs_device(&slice_dev, mount_point, false).is_err() {
@@ -409,13 +413,34 @@ impl StorageBackend for AsifShadowBackend {
         Ok(())
     }
 
+    fn discard_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
+        unmount_path(&handle.inspect_mount, false)
+            .or_else(|_| unmount_path(&handle.inspect_mount, true))?;
+        // Detaching flushes the whole shadow to disk, which takes longer than the rest of a burn
+        // and is wasted on a file we are deleting. Let it finish after we return.
+        const DETACH: &str =
+            r#"hdiutil detach "$1" || hdiutil detach -force "$1" || diskutil eject force "$1""#;
+        Command::new("/bin/sh")
+            .args(["-c", DETACH, "sh", &handle.whole_disk])
+            .env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin")
+            .current_dir("/")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Survive Ctrl-C in the terminal that ran the burn.
+            .process_group(0)
+            .spawn()?;
+        let _ = fs::remove_dir(&handle.inspect_mount);
+        let _ = fs::remove_dir(&handle.original_mount);
+        Ok(())
+    }
+
     fn restore_frozen_mount(
         &self,
         handle: FrozenMountHandle,
         restore_spec: &AttachSpec,
     ) -> Result<Option<String>> {
         unmount_and_remove(&handle.inspect_mount);
-        let _ = fs::create_dir_all(&handle.original_mount);
         if mount_apfs_device(&handle.slice_dev, &handle.original_mount, false).is_ok() {
             return Ok(None);
         }
@@ -448,6 +473,13 @@ fn unmount_and_remove(mount_point: &Path) {
 }
 
 fn mount_apfs_device(slice_dev: &str, mount_point: &Path, read_only: bool) -> Result<()> {
+    // The folder outlives a volume ejected behind our back. Keep it read-only so an editor that is
+    // still open cannot save files there, which would be lost and would stop `resume` mounting.
+    fs::create_dir_all(parent_dir(mount_point))?;
+    match fs::DirBuilder::new().mode(0o500).create(mount_point) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
+        _ => {}
+    }
     let opts = if read_only {
         "rdonly,nodev,nosuid,noowners,noatime,nobrowse"
     } else {
@@ -532,18 +564,9 @@ fn parse_macos_major_version(version: &str) -> Option<u32> {
 }
 
 fn build_attach_args(spec: &AttachSpec) -> Vec<OsString> {
-    let mut args = [
-        "image",
-        "--plist",
-        "attach",
-        "--nobrowse",
-        "--mountOptions",
-        "noatime",
-        "--mountPoint",
-    ]
-    .map(OsString::from)
-    .to_vec();
-    args.push(spec.mount_point.as_os_str().to_owned());
+    let mut args = ["image", "--plist", "attach", "--noMount", "--nobrowse"]
+        .map(OsString::from)
+        .to_vec();
     if spec.read_only {
         args.push("--readOnly".into());
     }
@@ -556,16 +579,35 @@ fn build_attach_args(spec: &AttachSpec) -> Vec<OsString> {
     args
 }
 
-fn parse_attached_device(plist_bytes: &[u8]) -> Result<String> {
+#[derive(Debug, PartialEq, Eq)]
+struct AttachedDisk {
+    /// The image's own disk, which is what gets detached.
+    whole: String,
+    /// The APFS volume inside it, which lives on a separate synthesized disk.
+    volume: Option<String>,
+}
+
+fn parse_attached_disk(plist_bytes: &[u8]) -> Result<AttachedDisk> {
     let plist = Value::from_reader_xml(plist_bytes)
         .map_err(|error| BayouError::Backend(format!("invalid diskutil attach plist: {error}")))?;
-    let mut slice_disk = None;
-    let disk = find_whole_disk(&plist, &mut slice_disk)
-        .or(slice_disk)
+    let whole = find_whole_disk(&plist, &mut None)
+        .map(|disk| format!("/dev/{disk}"))
         .ok_or_else(|| {
             BayouError::Backend("diskutil attach plist contains no disk device".into())
         })?;
-    Ok(format!("/dev/{disk}"))
+    let volume = plist
+        .as_dictionary()
+        .and_then(|dict| dict.get("system-entities"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_dictionary)
+        .find(|entity| entity.get("filesystem-type").and_then(Value::as_string) == Some("apfs"))
+        .and_then(|entity| entity.get("dev-entry"))
+        .and_then(Value::as_string)
+        .filter(|device| disk_identifier(device).is_some())
+        .map(|device| format!("/dev/{}", device.strip_prefix("/dev/").unwrap_or(device)));
+    Ok(AttachedDisk { whole, volume })
 }
 
 fn find_whole_disk<'a>(value: &'a Value, slice_disk: &mut Option<&'a str>) -> Option<&'a str> {
@@ -1286,37 +1328,36 @@ mod tests {
     }
 
     #[test]
-    fn parse_attached_device_prefers_whole_disk() {
-        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>system-entities</key>
-  <array>
-    <dict>
-      <key>dev-entry</key>
-      <string>/dev/disk12s1</string>
-    </dict>
-    <dict>
-      <key>dev-entry</key>
-      <string>/dev/disk12</string>
-    </dict>
-  </array>
-</dict>
-</plist>"#;
-        assert_eq!(parse_attached_device(xml).unwrap(), "/dev/disk12");
-    }
-
-    #[test]
-    fn parse_attached_device_falls_back_to_slice_parent() {
-        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0">
-<dict>
-  <key>DeviceIdentifier</key>
-  <string>disk9s2</string>
-</dict>
-</plist>"#;
-        assert_eq!(parse_attached_device(xml).unwrap(), "/dev/disk9");
+    fn parse_attached_disk_separates_the_image_from_its_volume() {
+        // Entity order and keys as printed by `diskutil image --plist attach --noMount`.
+        let entity = |device: &str, extra: &str| {
+            format!("<dict><key>dev-entry</key><string>{device}</string>{extra}</dict>")
+        };
+        let plist = |entities: &str| {
+            format!(
+                "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict>\
+                 <key>system-entities</key><array>{entities}</array></dict></plist>"
+            )
+        };
+        let image = entity("disk27", "") + &entity("disk27s1", "") + &entity("disk28", "");
+        let volume = entity(
+            "disk28s1",
+            "<key>filesystem-type</key><string>apfs</string>",
+        );
+        assert_eq!(
+            parse_attached_disk(plist(&(image.clone() + &volume)).as_bytes()).unwrap(),
+            AttachedDisk {
+                whole: "/dev/disk27".into(),
+                volume: Some("/dev/disk28s1".into()),
+            }
+        );
+        assert_eq!(
+            parse_attached_disk(plist(&image).as_bytes())
+                .unwrap()
+                .volume,
+            None
+        );
+        assert!(parse_attached_disk(plist("").as_bytes()).is_err());
     }
 
     #[test]
@@ -1341,11 +1382,8 @@ mod tests {
                 "image",
                 "--plist",
                 "attach",
+                "--noMount",
                 "--nobrowse",
-                "--mountOptions",
-                "noatime",
-                "--mountPoint",
-                "/tmp/mnt/slot-0",
                 "--shadow",
                 "/tmp/s1.shadow",
                 "--shadow",

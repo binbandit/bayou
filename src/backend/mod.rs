@@ -177,6 +177,12 @@ pub trait StorageBackend: Send + Sync {
         Ok(())
     }
 
+    /// Tear down a frozen mount whose shadow is about to be deleted. The volume is unmounted when
+    /// this returns, but the device may still be going away, so its files must not be reused.
+    fn discard_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
+        self.finalize_frozen_mount(handle)
+    }
+
     /// Restore a frozen mount handle back to `original_mount` read-write (used when frozen
     /// verification detects unsaved work and cancels burn). Returns `Some(new_device)` if a full
     /// re-attach was needed.

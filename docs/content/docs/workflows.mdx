@@ -22,7 +22,7 @@ bayou push
 bayou burn
 ```
 
-Want to start a workspace from a specific commit, tag, or branch instead of the base image `HEAD`? Pass `--ref`:
+Want to start a workspace from a specific commit, tag, or branch? Pass `--ref`:
 
 ```bash
 bayou go feat/hotfix --ref origin/release-2.4
@@ -32,11 +32,13 @@ bayou go feat/hotfix --ref origin/release-2.4
   `bayou` pins every base generation and workspace starting `--ref` under `refs/bayou/*` in the host repository so host `git gc` never prunes commits needed by active workspaces.
 </Callout>
 
+Without `--ref`, a workspace starts from the newest base-branch commit your host checkout has fetched. Run `git pull` or `git fetch` in the host and the next `bayou new` picks it up, with no `bayou sync` needed first.
+
 ## Pulling from upstream
 
 New workspaces inherit the host's named remotes. If the host has an `upstream` remote, you can update a feature branch with `git pull --rebase upstream main`. When a host branch already tracks a remote branch of the same name, a new workspace with that branch name also supports plain `git pull`.
 
-Routine pulls and fetches in new workspaces skip tags. If you need release tags, run `git fetch --tags upstream` in both the workspace and the host checkout. See [how Bayou verifies tags](/docs/safety#how-bayou-counts-commits-and-tags).
+Routine pulls and fetches in new workspaces skip tags. If you need release tags, run `git fetch --tags upstream` in the workspace. Fetched tags do not block a burn. See [how Bayou tells them apart from yours](/docs/safety#how-bayou-counts-commits-and-tags).
 
 ## Running Parallel AI Coding Agents
 
