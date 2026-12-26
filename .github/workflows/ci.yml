@@ -46,6 +46,7 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+  # Build docs is a required check, so only skip steps inside the job.
   docs:
     name: Build docs
     runs-on: ubuntu-latest
@@ -56,19 +57,67 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          fetch-depth: 0
           persist-credentials: false
 
+      - name: Detect docs changes
+        id: changes
+        working-directory: .
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          set -e
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Fork PRs can omit either SHA. The merge parents are base first, then head.
+            if [[ -z "$PR_BASE" || -z "$PR_HEAD" ]]; then
+              merge=$(git rev-list -1 --parents HEAD)
+              read -r sha base head extra <<< "$merge"
+              if [[ ! "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ ||
+                    "$sha" != "$GITHUB_SHA" || -z "$head" || -n "$extra" ]]; then
+                echo "::error::Expected the pull request merge commit with two parents."
+                exit 1
+              fi
+              if [[ ( -n "$PR_BASE" && "$PR_BASE" != "$base" ) ||
+                    ( -n "$PR_HEAD" && "$PR_HEAD" != "$head" ) ]]; then
+                echo "::error::Pull request SHA disagrees with the merge parents."
+                exit 1
+              fi
+              PR_BASE=$base
+              PR_HEAD=$head
+            fi
+
+            BEFORE=$(git merge-base "$PR_BASE" "$PR_HEAD")
+            AFTER=$PR_HEAD
+          elif [[ "$BEFORE" =~ ^0+$ ]]; then
+            # A newly created branch has no previous tree.
+            BEFORE=$(git mktree < /dev/null)
+          fi
+
+          files=$(git diff --name-only "$BEFORE" "$AFTER" -- docs/)
+          if [[ -n "$files" ]]; then
+            echo "docs=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No changes under docs/. Skipping docs build."
+          fi
+
       - uses: oven-sh/setup-bun@v2
+        if: steps.changes.outputs.docs == 'true'
         with:
           bun-version: latest
 
       - name: Install dependencies
+        if: steps.changes.outputs.docs == 'true'
         run: bun install --frozen-lockfile
 
       - name: Lint
+        if: steps.changes.outputs.docs == 'true'
         run: bun run lint
 
       - name: Build
+        if: steps.changes.outputs.docs == 'true'
         env:
           # Build with the same path prefix as GitHub Pages.
           NEXT_PUBLIC_BASE_PATH: /bayou
