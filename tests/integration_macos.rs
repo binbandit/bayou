@@ -351,6 +351,43 @@ fn only_work_made_in_the_workspace_blocks_burn() {
     git(&copy, &["remote", "add", "other", ahead.to_str().unwrap()]);
     git(&copy, &["fetch", "-q", "other"]);
     refuses(&copy, "not pushed yet");
+    // Nor does changing the remote's address afterwards, once that remote is gone.
+    git(
+        &copy,
+        &[
+            "remote",
+            "set-url",
+            "other",
+            h.origin_bare.to_str().unwrap(),
+        ],
+    );
+    h.bayou_ok(&h.host_repo, &["ls"]);
+    git(&copy, &["remote", "remove", "other"]);
+    git(&copy, &["fetch", "-q", "origin"]);
+    refuses(&copy, "not pushed yet");
+
+    // A linked worktree of an ordinary repository is as good a remote as its main checkout.
+    let nearby = h.new_ws("nearby");
+    let linked = mate.with_file_name("linked");
+    git(
+        &mate,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "linked",
+            linked.to_str().unwrap(),
+        ],
+    );
+    commit_file(&linked, "linked.txt", "mate\n", "from a linked worktree");
+    git(
+        &nearby,
+        &["remote", "add", "mate", linked.to_str().unwrap()],
+    );
+    git(&nearby, &["fetch", "-q", "mate"]);
+    git(&nearby, &["checkout", "-q", "-b", "theirs", "mate/linked"]);
+    burns(&nearby);
 }
 
 /// Each of these once looked published although the workspace held the only copy.
