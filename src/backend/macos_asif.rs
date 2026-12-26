@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use plist::Value;
+use plist::{Dictionary, Value};
 
 use crate::backend::{
     AttachSpec, AttachedVolume, ExpectedBacking, FrozenMountHandle, MountStatus, StorageBackend,
@@ -29,6 +29,25 @@ pub struct AsifShadowBackend;
 impl AsifShadowBackend {
     pub fn new() -> Self {
         Self
+    }
+
+    /// Make sure nothing is at `mount_point`, removing the empty folder an ejected volume leaves.
+    fn clear_mount_point(&self, mount_point: &Path) -> Result<()> {
+        fs::create_dir_all(parent_dir(mount_point))?;
+        match fs::symlink_metadata(mount_point) {
+            Ok(_) if self.is_mounted(mount_point) => Err(BayouError::Backend(format!(
+                "mount point already mounted: {}",
+                mount_point.display()
+            ))),
+            Ok(_) => fs::remove_dir(mount_point).map_err(|error| {
+                BayouError::Backend(format!(
+                    "cannot use mount point {}: {error}",
+                    mount_point.display()
+                ))
+            }),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 
@@ -96,23 +115,7 @@ impl StorageBackend for AsifShadowBackend {
     }
 
     fn attach(&self, spec: &AttachSpec) -> Result<AttachedVolume> {
-        fs::create_dir_all(parent_dir(&spec.mount_point))?;
-        match fs::symlink_metadata(&spec.mount_point) {
-            Ok(_) if self.is_mounted(&spec.mount_point) => {
-                return Err(BayouError::Backend(format!(
-                    "mount point already mounted: {}",
-                    spec.mount_point.display()
-                )));
-            }
-            Ok(_) => fs::remove_dir(&spec.mount_point).map_err(|error| {
-                BayouError::Backend(format!(
-                    "cannot use mount point {}: {error}",
-                    spec.mount_point.display()
-                ))
-            })?,
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        self.clear_mount_point(&spec.mount_point)?;
 
         if !spec.read_only
             && let Some(shadow) = &spec.writable_shadow
@@ -131,13 +134,35 @@ impl StorageBackend for AsifShadowBackend {
             mount_apfs_device(volume, &spec.mount_point, spec.read_only)
         };
         mount().inspect_err(|_| {
-            let _ = detach_target(OsStr::new(&disk.whole), None, true);
+            let backing = ExpectedBacking::from_attach_spec(spec);
+            let _ = detach_target(OsStr::new(&disk.whole), &backing, None, true);
             let _ = fs::remove_dir(&spec.mount_point);
         })?;
         Ok(AttachedVolume {
             device: disk.whole,
             mount_point: spec.mount_point.clone(),
         })
+    }
+
+    fn rename_mount(&self, from: &Path, to: &Path) -> Result<()> {
+        self.clear_mount_point(to)?;
+        // An ejected volume leaves an empty folder, which would rename just as well.
+        if !self.is_mounted(from) {
+            return Err(BayouError::Backend(format!(
+                "no volume is mounted at {}",
+                from.display()
+            )));
+        }
+        // The kernel moves the whole mount when its root is renamed within one folder.
+        fs::rename(from, to)?;
+        Ok(())
+    }
+
+    fn eject(&self, expected: &ExpectedBacking) -> Result<()> {
+        if let Some(disk) = attached_disk(expected)? {
+            run(Command::new(HDIUTIL).arg("detach").arg(disk))?;
+        }
+        Ok(())
     }
 
     fn detach(
@@ -155,8 +180,15 @@ impl StorageBackend for AsifShadowBackend {
             return Ok(());
         }
 
+        // Read the device before verifying it, so nothing mounted here later is mistaken for it.
+        let kill_users_of = mounted_dev(mount_point).filter(|_| kill_open_processes);
         let target = verify_expected_mounted_disk(mount_point, expected)?;
-        detach_target(&target, kill_open_processes.then_some(mount_point), force)?;
+        detach_target(
+            &target,
+            expected,
+            kill_users_of.map(|dev| (mount_point, dev)),
+            force,
+        )?;
         let _ = fs::remove_dir(mount_point);
         Ok(())
     }
@@ -230,10 +262,9 @@ impl StorageBackend for AsifShadowBackend {
     }
 
     fn open_processes(&self, mount_point: &Path) -> Vec<u32> {
-        if !self.is_mounted(mount_point) {
-            return Vec::new();
-        }
-        list_non_ancestor_open_pids(mount_point)
+        mounted_dev(mount_point)
+            .map(list_non_ancestor_open_pids)
+            .unwrap_or_default()
             .into_iter()
             .filter_map(|p| u32::try_from(p).ok())
             .collect()
@@ -361,7 +392,9 @@ impl StorageBackend for AsifShadowBackend {
             if err.raw_os_error() == Some(libc::EBUSY) {
                 // Check both fast libproc (cwd/open FDs) and lsof (which also detects mmap'd
                 // regions and executing binaries with closed FDs) on the EBUSY path.
-                let mut busy = list_non_ancestor_open_pids(mount_point);
+                let mut busy = mounted_dev(mount_point)
+                    .map(list_non_ancestor_open_pids)
+                    .unwrap_or_default();
                 if busy.is_empty() {
                     busy = list_non_ancestor_lsof_pids(mount_point);
                 }
@@ -392,7 +425,7 @@ impl StorageBackend for AsifShadowBackend {
         if let Err(err) = mount_apfs_device(&slice_dev, inspect_mount, true) {
             let _ = fs::remove_dir(inspect_mount);
             if mount_apfs_device(&slice_dev, mount_point, false).is_err() {
-                let _ = detach_target(OsStr::new(&whole_disk), None, true);
+                let _ = detach_target(OsStr::new(&whole_disk), expected, None, true);
                 let _ = fs::remove_dir(mount_point);
             }
             return Err(err);
@@ -403,12 +436,13 @@ impl StorageBackend for AsifShadowBackend {
             slice_dev,
             original_mount: mount_point.to_path_buf(),
             inspect_mount: inspect_mount.to_path_buf(),
+            backing: expected.clone(),
         }))
     }
 
     fn finalize_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
         unmount_and_remove(&handle.inspect_mount);
-        detach_target(OsStr::new(&handle.whole_disk), None, true)?;
+        detach_target(OsStr::new(&handle.whole_disk), &handle.backing, None, true)?;
         let _ = fs::remove_dir(&handle.original_mount);
         Ok(())
     }
@@ -418,10 +452,14 @@ impl StorageBackend for AsifShadowBackend {
             .or_else(|_| unmount_path(&handle.inspect_mount, true))?;
         // Detaching flushes the whole shadow to disk, which takes longer than the rest of a burn
         // and is wasted on a file we are deleting. Let it finish after we return.
-        const DETACH: &str =
-            r#"hdiutil detach "$1" || hdiutil detach -force "$1" || diskutil eject force "$1""#;
+        // The disk number is only ours while our shadow is attached. After that it may already
+        // belong to something else.
+        const DETACH: &str = r#"for force in "" -force; do
+            hdiutil info | grep -qF "$2" || exit; hdiutil detach $force "$1" && exit; done"#;
+        let shadow = handle.backing.top_shadow.unwrap_or_default();
         Command::new("/bin/sh")
             .args(["-c", DETACH, "sh", &handle.whole_disk])
+            .arg(shadow)
             .env("PATH", "/usr/bin:/usr/sbin:/bin:/sbin")
             .current_dir("/")
             .stdin(Stdio::null())
@@ -444,7 +482,7 @@ impl StorageBackend for AsifShadowBackend {
         if mount_apfs_device(&handle.slice_dev, &handle.original_mount, false).is_ok() {
             return Ok(None);
         }
-        let _ = detach_target(OsStr::new(&handle.whole_disk), None, true);
+        let _ = detach_target(OsStr::new(&handle.whole_disk), &handle.backing, None, true);
         let restored = self.attach(restore_spec)?;
         Ok(Some(restored.device))
     }
@@ -491,38 +529,51 @@ fn mount_apfs_device(slice_dev: &str, mount_point: &Path, read_only: bool) -> Re
     Ok(())
 }
 
-/// Try fast `hdiutil detach` first (~100ms vs ~400ms for `diskutil eject`). Only scan/signal
-/// open processes or escalate to `-force` / `diskutil eject` if the initial detach fails.
-fn detach_target(target: &OsStr, kill_mount: Option<&Path>, force: bool) -> Result<()> {
-    let hdiutil =
-        |extra: &[&str]| run(Command::new(HDIUTIL).arg("detach").args(extra).arg(target)).is_ok();
-    if hdiutil(&[]) {
+/// Try fast `hdiutil detach` first (~100ms vs ~400ms for `diskutil eject`). Only signal processes
+/// using the volume (`kill_users_of`) or escalate to `-force` if the initial detach fails.
+///
+/// macOS reuses disk numbers, so every retry looks the image up again: `target` may have been
+/// ejected by someone else and its number given to another disk.
+fn detach_target(
+    target: &OsStr,
+    expected: &ExpectedBacking,
+    kill_users_of: Option<(&Path, u32)>,
+    force: bool,
+) -> Result<()> {
+    if run(Command::new(HDIUTIL).arg("detach").arg(target)).is_ok() {
         return Ok(());
     }
-    if let Some(mp) = kill_mount {
-        terminate_open_processes(mp);
-        if hdiutil(&[]) {
+    let retry = |program: &str, args: &[&str]| match attached_disk(expected)? {
+        Some(disk) => run(Command::new(program).args(args).arg(disk)).map(drop),
+        None => Ok(()),
+    };
+    if let Some((mount_point, dev)) = kill_users_of {
+        terminate_open_processes(mount_point, dev);
+        if retry(HDIUTIL, &["detach"]).is_ok() {
             return Ok(());
         }
     }
-    if force && hdiutil(&["-force"]) {
+    if force && retry(HDIUTIL, &["detach", "-force"]).is_ok() {
         return Ok(());
     }
-    match run(Command::new(DISKUTIL).arg("eject").arg(target)) {
-        Err(_) if force => {
-            run(Command::new(DISKUTIL).args(["eject", "force"]).arg(target))?;
-        }
-        result => {
-            result?;
-        }
+    match retry(DISKUTIL, &["eject"]) {
+        Err(_) if force => retry(DISKUTIL, &["eject", "force"]),
+        result => result,
     }
-    Ok(())
 }
 
 fn parent_dir(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."))
+}
+
+/// The device of the volume mounted at `mount_point`, or `None` if nothing is mounted there. An
+/// ejected volume leaves an empty folder, whose device is the disk holding everything else.
+fn mounted_dev(mount_point: &Path) -> Option<u32> {
+    let dev = fs::metadata(mount_point).ok()?.dev();
+    let parent = fs::metadata(parent_dir(mount_point)).ok()?.dev();
+    (dev != parent && dev != 0).then_some(dev as u32)
 }
 
 /// Strictly check whether `mount_point` crosses a filesystem boundary relative to its parent.
@@ -733,58 +784,59 @@ fn find_attached_image(
     mount_point: &Path,
     mounted_dev: Option<&str>,
 ) -> Option<AttachedImageInfo> {
-    let images = plist
+    let target_mount = normalize_path(mount_point);
+    attached_images(plist)
+        .find(|(entry, _)| {
+            let entities = entry.get("system-entities").and_then(Value::as_array);
+            entities.into_iter().flatten().any(|entity| {
+                let field = |name| entity.as_dictionary()?.get(name)?.as_string();
+                // The kernel knows which device is mounted. The registry's path can be out of date.
+                match mounted_dev {
+                    Some(dev) => field("dev-entry") == Some(dev),
+                    None => field("mount-point")
+                        .is_some_and(|mp| normalize_path(Path::new(mp)) == target_mount),
+                }
+            })
+        })
+        .map(|(_, info)| info)
+}
+
+fn attached_images(plist: &Value) -> impl Iterator<Item = (&Dictionary, AttachedImageInfo)> {
+    plist
         .as_dictionary()
         .and_then(|d| d.get("images"))
-        .and_then(Value::as_array)?;
-
-    let target_mount = normalize_path(mount_point);
-    for entry in images {
-        let Some(dict) = entry.as_dictionary() else {
-            continue;
-        };
-        let Some(entities) = dict.get("system-entities").and_then(Value::as_array) else {
-            continue;
-        };
-        let mounts_target = entities.iter().any(|ent| {
-            let Some(d) = ent.as_dictionary() else {
-                return false;
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let dict = entry.as_dictionary()?;
+            let path = |name| Some(PathBuf::from(dict.get(name)?.as_string()?));
+            let mut slice_disk = None;
+            let whole_disk = find_whole_disk(entry, &mut slice_disk)
+                .or(slice_disk)
+                .map(|d| format!("/dev/{d}"));
+            let info = AttachedImageInfo {
+                image_path: path("image-path")?,
+                shadow_path: path("shadow-path"),
+                whole_disk,
             };
-            let by_mount = d
-                .get("mount-point")
-                .and_then(Value::as_string)
-                .is_some_and(|mp| normalize_path(Path::new(mp)) == target_mount);
-            let by_dev = mounted_dev.is_some_and(|dev| {
-                d.get("dev-entry")
-                    .and_then(Value::as_string)
-                    .is_some_and(|e| e == dev)
-            });
-            by_mount || by_dev
-        });
-        if !mounts_target {
-            continue;
-        }
+            Some((dict, info))
+        })
+}
 
-        let Some(image_path) = dict.get("image-path").and_then(Value::as_string) else {
-            continue;
-        };
-        let shadow_path = dict
-            .get("shadow-path")
-            .and_then(Value::as_string)
-            .map(PathBuf::from);
-        let mut slice_disk = None;
-        let whole_disk = find_whole_disk(entry, &mut slice_disk)
-            .or(slice_disk)
-            .map(|d| format!("/dev/{d}"));
-
-        return Some(AttachedImageInfo {
-            image_path: PathBuf::from(image_path),
-            shadow_path,
-            whole_disk,
-        });
+/// The disk an image is attached as right now, whether or not its volume is mounted.
+fn attached_disk(expected: &ExpectedBacking) -> Result<Option<String>> {
+    let snapshot = read_attached_images()?;
+    let info = attached_images(&snapshot).find(|(_, info)| info.matches(expected));
+    match info {
+        Some((_, info)) => info.whole_disk.map(Some).ok_or_else(|| {
+            BayouError::Backend(format!(
+                "attached image {} has no disk device",
+                expected.base_image.display()
+            ))
+        }),
+        None => Ok(None),
     }
-
-    None
 }
 
 fn read_attached_images() -> Result<Value> {
@@ -1042,15 +1094,7 @@ fn pid_uses_mount_dev(pid: libc::pid_t, target_dev: u32, fd_buf: &mut Vec<u8>) -
     false
 }
 
-fn list_non_ancestor_open_pids(mount_point: &Path) -> Vec<libc::pid_t> {
-    let Ok(meta) = fs::metadata(mount_point) else {
-        return Vec::new();
-    };
-    let target_dev = meta.dev() as u32;
-    if target_dev == 0 {
-        return Vec::new();
-    }
-
+fn list_non_ancestor_open_pids(target_dev: u32) -> Vec<libc::pid_t> {
     // SAFETY: Querying process count with null buffer is documented libproc usage.
     let est = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
     if est <= 0 {
@@ -1117,13 +1161,17 @@ fn list_non_ancestor_lsof_pids(mount_point: &Path) -> Vec<libc::pid_t> {
     pids
 }
 
-fn terminate_open_processes(mount_point: &Path) {
-    let mut pids = list_non_ancestor_open_pids(mount_point);
+fn terminate_open_processes(mount_point: &Path, dev: u32) {
+    let mut pids = list_non_ancestor_open_pids(dev);
     // Also query `lsof` on the rare busy-detach path so processes holding executing binaries or
     // mmap regions without open FDs still receive SIGTERM before a forced detach.
     pids.extend(list_non_ancestor_lsof_pids(mount_point));
     pids.sort_unstable();
     pids.dedup();
+    // If the volume went away meanwhile, these can be processes using something else.
+    if mounted_dev(mount_point) != Some(dev) {
+        return;
+    }
     for &pid in &pids {
         signal(pid, libc::SIGTERM);
     }

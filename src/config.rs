@@ -7,8 +7,9 @@ use serde::de::DeserializeOwned;
 
 use crate::error::{BayouError, Result};
 use crate::model::{
-    DEFAULT_IMAGE_SIZE, DEFAULT_MAX_SYNC_DEPTH, DEFAULT_PORT_BASE, DEFAULT_PORT_STRIDE,
-    EffectiveRepoConfig, GlobalConfig, RepoConfig, SlotEnv,
+    DEFAULT_IMAGE_SIZE, DEFAULT_MAX_SPARE_WORKSPACES, DEFAULT_MAX_SYNC_DEPTH, DEFAULT_PORT_BASE,
+    DEFAULT_PORT_STRIDE, DEFAULT_SPARE_WORKSPACES, EffectiveRepoConfig, GlobalConfig, RepoConfig,
+    SlotEnv,
 };
 
 fn load_config<T: Default + DeserializeOwned>(path: &Path) -> Result<T> {
@@ -43,6 +44,10 @@ pub fn resolve_effective_config(
         remote: "origin".into(),
         image_size: DEFAULT_IMAGE_SIZE.into(),
         max_sync_depth: DEFAULT_MAX_SYNC_DEPTH,
+        spare_workspaces: DEFAULT_SPARE_WORKSPACES,
+        max_spare_workspaces: global
+            .max_spare_workspaces
+            .unwrap_or(DEFAULT_MAX_SPARE_WORKSPACES),
         port_base: DEFAULT_PORT_BASE,
         port_stride: DEFAULT_PORT_STRIDE,
         env: Default::default(),
@@ -62,6 +67,7 @@ pub fn resolve_effective_config(
         config.remote = layer.remote.unwrap_or(config.remote);
         config.image_size = layer.image_size.unwrap_or(config.image_size);
         config.max_sync_depth = layer.max_sync_depth.unwrap_or(config.max_sync_depth);
+        config.spare_workspaces = layer.spare_workspaces.unwrap_or(config.spare_workspaces);
         config.port_base = layer.port_base.unwrap_or(config.port_base);
         config.port_stride = layer.port_stride.unwrap_or(config.port_stride);
         config.env.extend(layer.env);
@@ -71,6 +77,7 @@ pub fn resolve_effective_config(
             }
         }
     }
+    config.spare_workspaces = config.spare_workspaces.min(config.max_spare_workspaces);
     for key in config.env.keys() {
         if !is_valid_shell_ident(key) {
             return Err(BayouError::Config(format!(

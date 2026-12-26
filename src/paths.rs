@@ -103,8 +103,11 @@ impl BayouPaths {
         self.repo_bases_dir(repo).join(format!("index-{id}"))
     }
 
-    pub fn workspace_shadow_path(&self, repo: &str, ws_id: &str) -> PathBuf {
-        self.repo_shadows_dir(repo).join(format!("{ws_id}.shadow"))
+    /// Never reused, even for a workspace of the same name: a burned volume finishes ejecting in
+    /// the background, and is told apart from a new one by its shadow.
+    pub fn workspace_shadow_path(&self, repo: &str, ws_id: &str, instance_id: &str) -> PathBuf {
+        self.repo_shadows_dir(repo)
+            .join(format!("{ws_id}-{instance_id}.shadow"))
     }
 
     pub fn checkpoint_shadow_path(&self, repo: &str, ckpt_id: &str) -> PathBuf {
@@ -174,7 +177,8 @@ impl Drop for PrivateTempDir {
 
 fn env_path(var: &str, default: fn() -> Result<PathBuf>) -> Result<PathBuf> {
     match std::env::var_os(var) {
-        Some(v) if !v.is_empty() => Ok(PathBuf::from(v)),
+        // Paths are saved and used again from other folders, so a relative one must not get in.
+        Some(v) if !v.is_empty() => Ok(std::path::absolute(v)?),
         _ => default(),
     }
 }

@@ -31,6 +31,7 @@ pub struct FrozenMountHandle {
     pub slice_dev: String,
     pub original_mount: PathBuf,
     pub inspect_mount: PathBuf,
+    pub backing: ExpectedBacking,
 }
 
 /// Identifies the expected backing image and topmost shadow layer for a bayou mount.
@@ -107,6 +108,13 @@ pub trait StorageBackend: Send + Sync {
 
     /// Attach an image (plus optional stacked shadow layers) at `spec.mount_point`.
     fn attach(&self, spec: &AttachSpec) -> Result<AttachedVolume>;
+
+    /// Move a mounted volume to `to`, an unused name in the same folder, without unmounting it.
+    fn rename_mount(&self, from: &Path, to: &Path) -> Result<()>;
+
+    /// Eject the image with this backing wherever it is mounted, or even if it is not. Fails if
+    /// anything is using it, and succeeds if it is not attached.
+    fn eject(&self, expected: &ExpectedBacking) -> Result<()>;
 
     /// Detach a mounted volume after verifying it is backed by `expected`.
     /// When `kill_open_processes` is true, terminates processes holding open file handles under
