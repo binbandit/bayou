@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -541,8 +542,11 @@ pub fn stop_file_monitor(mount_point: &Path) -> bool {
     // Through a link, or found from a parent folder, it would be another repository's.
     let git_dir = mount_point.join(".git");
     let is_own = fs::symlink_metadata(&git_dir).is_ok_and(|metadata| metadata.is_dir());
+    let is_socket = |path: &Path| {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_socket())
+    };
     is_own
-        && git_dir.join("fsmonitor--daemon.ipc").exists()
+        && is_socket(&git_dir.join("fsmonitor--daemon.ipc"))
         && run(
             git(mount_point)
                 .env("GIT_DIR", &git_dir)
@@ -720,8 +724,10 @@ fn inspect_workspace_git_fallback(
     })
 }
 
+/// Save `commit`, the workspace's checked `HEAD`, as a new branch in the host repository.
 pub fn save_workspace_head_to_host(
     mount_point: &Path,
+    commit: &str,
     original_mount_point: Option<&Path>,
     host_repo: &Path,
     branch_name: &str,
@@ -742,12 +748,11 @@ pub fn save_workspace_head_to_host(
         )));
     }
     let workspace_root = fs::canonicalize(mount_point)?;
-    let pinned_sha = resolve_ref(&workspace_root, "HEAD")?;
     run(
         git(host_repo)
             .args(["fetch", "--no-tags", "--quiet", "--"])
             .arg(&workspace_root)
-            .arg(format!("{pinned_sha}:{reference}")),
+            .arg(format!("{commit}:{reference}")),
         &[0],
     )?;
     copy_workspace_lfs_objects_to_host(&workspace_root, original_mount_point, host_repo)?;
@@ -1597,9 +1602,16 @@ mod tests {
         assert_eq!(st_ahead.commits_ahead_of_base, 1);
 
         assert_eq!(
-            save_workspace_head_to_host(&mount, None, &host, "feat/saved").unwrap(),
+            save_workspace_head_to_host(&mount, &st_ahead.head_sha, None, &host, "feat/saved")
+                .unwrap(),
             st_ahead.head_sha
         );
+        // It saves the commit that was checked, whatever `HEAD` is by then, or nothing at all.
+        let save =
+            |commit: &str, branch| save_workspace_head_to_host(&mount, commit, None, &host, branch);
+        assert_eq!(save(&sha1, "feat/checked").unwrap(), sha1);
+        save(&"1".repeat(40), "feat/unknown").unwrap_err();
+        assert!(resolve_ref(&host, "refs/heads/feat/unknown").is_err());
         assert_eq!(
             push_workspace_head(&mount, "origin", "feat/login", false).unwrap(),
             st_ahead.head_sha
@@ -1902,6 +1914,31 @@ mod tests {
         g(&host, &["tag", "ci/0", &build]);
         g(&mount, &["tag", "-d", "mine", "ci/1"]);
         check(0, 0, 0);
+    }
+
+    #[test]
+    fn only_a_workspaces_own_file_monitor_is_asked_to_stop() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        let tmp = TempDir::new().unwrap();
+        let [ours, theirs] = ["ours", "theirs"].map(|name| {
+            g(tmp.path(), &["init", "-q", name]);
+            tmp.path().join(name).join(".git/fsmonitor--daemon.ipc")
+        });
+        let listener = UnixListener::bind(&theirs).unwrap();
+        let first_message = std::thread::spawn(move || {
+            let mut message = [0; 4];
+            listener.accept().unwrap().0.read_exact(&mut message).ok();
+            message
+        });
+        std::os::unix::fs::symlink(&theirs, &ours).unwrap();
+
+        assert!(!stop_file_monitor(&tmp.path().join("ours")));
+        UnixStream::connect(&theirs)
+            .and_then(|mut stream| stream.write_all(b"test"))
+            .ok();
+        assert_eq!(&first_message.join().unwrap(), b"test");
     }
 
     #[test]

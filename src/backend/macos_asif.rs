@@ -160,9 +160,7 @@ impl StorageBackend for AsifShadowBackend {
 
     fn eject(&self, expected: &ExpectedBacking) -> Result<()> {
         match attached_disk(expected)? {
-            Some(disk) => {
-                detach_image(OsStr::new(&disk), expected).map_err(in_use_according_to_macos)
-            }
+            Some(disk) => detach_image(OsStr::new(&disk), expected),
             None => Ok(()),
         }
     }
@@ -171,10 +169,10 @@ impl StorageBackend for AsifShadowBackend {
         statfs_mount_device(mount_point)
     }
 
-    fn unmount(&self, device: &str, mount_point: &Path) -> Result<()> {
-        unmount_if_idle(device, mount_point)?;
+    fn unmount(&self, device: &str, mount_point: &Path) -> Result<bool> {
+        let was_mounted = unmount_if_idle(device, mount_point)?;
         let _ = fs::remove_dir(mount_point);
-        Ok(())
+        Ok(was_mounted)
     }
 
     fn detach(&self, expected: &ExpectedBacking, mount_point: &Path) -> Result<()> {
@@ -183,9 +181,8 @@ impl StorageBackend for AsifShadowBackend {
         // `mount_point` via `hdiutil info -plist` before ejecting.
         if check_mount_boundary(mount_point)? {
             let target = verify_expected_mounted_disk(mount_point, expected)?;
-            detach_image(&target, expected).map_err(|error| {
-                in_use_error(mount_point).unwrap_or_else(|| in_use_according_to_macos(error))
-            })?;
+            detach_image(&target, expected)
+                .map_err(|error| in_use_error(mount_point).unwrap_or(error))?;
             // `hdiutil` can leave an image out of its list, which looks like one that is gone.
             if check_mount_boundary(mount_point)? {
                 return Err(BayouError::Backend(format!(
@@ -377,6 +374,10 @@ impl StorageBackend for AsifShadowBackend {
         mount_point: &Path,
         inspect_mount: &Path,
     ) -> Result<Option<FrozenMountHandle>> {
+        // `unmount_if_idle` checks that this is still what is mounted.
+        let Ok(held) = hold_device(device) else {
+            return Ok(None);
+        };
         if !unmount_if_idle(device, mount_point)? {
             return Ok(None);
         }
@@ -384,6 +385,7 @@ impl StorageBackend for AsifShadowBackend {
         if let Err(err) = mount_apfs_device(device, inspect_mount, true) {
             let _ = fs::remove_dir(inspect_mount);
             if mount_apfs_device(device, mount_point, false).is_err() {
+                drop(held);
                 let _ = self.eject(expected);
                 let _ = fs::remove_dir(mount_point);
             }
@@ -392,6 +394,7 @@ impl StorageBackend for AsifShadowBackend {
 
         Ok(Some(FrozenMountHandle {
             slice_dev: device.to_owned(),
+            device: held,
             original_mount: mount_point.to_path_buf(),
             inspect_mount: inspect_mount.to_path_buf(),
             backing: expected.clone(),
@@ -417,7 +420,8 @@ impl StorageBackend for AsifShadowBackend {
         if mount_apfs_device(&handle.slice_dev, &handle.original_mount, false).is_ok() {
             return Ok(None);
         }
-        let _ = self.eject(&handle.backing);
+        drop(handle.device);
+        self.eject(&handle.backing)?;
         let restored = self.attach(restore_spec)?;
         Ok(Some(restored.device))
     }
@@ -477,6 +481,12 @@ fn unmount_if_idle(device: &str, mount_point: &Path) -> Result<bool> {
     }
 }
 
+/// Keep the disk behind `/dev/diskNsM` from being ejected, even by force, for as long as the file is
+/// open. macOS refuses to open that path while the volume is mounted, but not its raw twin.
+fn hold_device(slice_dev: &str) -> io::Result<fs::File> {
+    fs::File::open(slice_dev.replace("/dev/disk", "/dev/rdisk"))
+}
+
 fn mount_apfs_device(slice_dev: &str, mount_point: &Path, read_only: bool) -> Result<()> {
     // The folder outlives a volume ejected behind our back. Keep it read-only so an editor that is
     // still open cannot save files there, which would be lost and would stop `resume` mounting.
@@ -508,7 +518,8 @@ fn detach_image(disk: &OsStr, expected: &ExpectedBacking) -> Result<()> {
 /// `hdiutil` is quicker (~100ms vs ~400ms), but only `diskutil` asks system services to let go.
 ///
 /// macOS reuses disk numbers, so look the image up again before every other try: `disk` may have been
-/// ejected by someone else and its number given to another disk.
+/// ejected by someone else and its number given to another disk. Failing to look it up says nothing
+/// about whether it is in use.
 fn detach_with(
     disk: &OsStr,
     detach: impl Fn(&str, &str, &OsStr) -> Result<()>,
@@ -532,7 +543,7 @@ fn detach_with(
             None => return Ok(()),
         }
     }
-    result
+    result.map_err(in_use_according_to_macos)
 }
 
 /// Name what is using the volume at `mount_point`, if anything of the user's is.
@@ -1597,8 +1608,59 @@ mod tests {
         );
 
         // Not knowing where it is means leaving everything alone.
-        detach_with(disk4, refuse, || Err(BayouError::Backend("no list".into()))).unwrap_err();
+        let unknown = detach_with(disk4, refuse, || Err(refusal("hdiutil: info failed")));
         assert_eq!(calls.take(), ["detach /dev/disk4"]);
+        // That says nothing about whether anything uses it.
+        assert_eq!(unknown.unwrap_err().kind(), "command_failed");
+    }
+
+    #[test]
+    fn a_volume_keeps_its_disk_number_while_it_is_checked() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = AsifShadowBackend;
+        let base_image = tmp.path().join("base.asif");
+        backend
+            .create_blank_image(&base_image, "1g", "bayou-held")
+            .unwrap();
+        let spec = AttachSpec {
+            base_image,
+            readonly_shadows: Vec::new(),
+            writable_shadow: None,
+            mount_point: tmp.path().join("mount"),
+            read_only: false,
+        };
+        let backing = ExpectedBacking::from_attach_spec(&spec);
+        backend.attach(&spec).unwrap();
+        let device = backend.mounted_device(&spec.mount_point).unwrap();
+        let inspect = tmp.path().join("inspect");
+        let freeze = || {
+            backend
+                .freeze_mount_readonly(&device, &backing, &spec.mount_point, &inspect)
+                .unwrap()
+        };
+
+        // Nothing is reading it, but its number must not go to another disk now.
+        let frozen = freeze().unwrap();
+        backend.eject(&backing).unwrap_err();
+        assert!(attached_disk(&backing).unwrap().is_some());
+
+        assert_eq!(backend.restore_frozen_mount(frozen, &spec).unwrap(), None);
+        assert_eq!(
+            backend.mounted_device(&spec.mount_point).as_ref(),
+            Some(&device)
+        );
+        fs::write(spec.mount_point.join("file"), "writable again").unwrap();
+
+        // One that was moved away is neither frozen nor taken for unmounted.
+        let moved = tmp.path().join("moved");
+        fs::rename(&spec.mount_point, &moved).unwrap();
+        assert!(freeze().is_none());
+        assert!(!backend.unmount(&device, &spec.mount_point).unwrap());
+        fs::rename(&moved, &spec.mount_point).unwrap();
+
+        backend.release_frozen_mount(freeze().unwrap()).unwrap();
+        backend.eject(&backing).unwrap();
+        assert_eq!(attached_disk(&backing).unwrap(), None);
     }
 
     #[test]
