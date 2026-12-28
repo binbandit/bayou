@@ -142,7 +142,7 @@ bayou burn --all [-r <repo>] [--force]
 bayou burn --all-repos [--force]
 ```
 
-- `target` - Workspace name, full name (`repo/name`) or path. Omit it when inside the workspace. A full name has to match exactly, and inside a repository a name only matches that repository's workspaces, so repeating a burn never burns a different one.
+- `target` - Workspace name, full name (`repo/name`) or path (absolute, or starting with `./`). Omit it when inside the workspace. Inside a repository, a name only means that repository's workspace. A target always means the same workspace, so repeating a burn never burns a different one.
 - `-f, --force` - Discard uncommitted changes, unpushed commits, and terminate open processes.
 - `--save <branch>` - Fetch workspace `HEAD` into a local branch in the host repo before burning.
 - `--all` - Burn all active workspaces in the current (or `-r`) repository. Returns exit `3` if any dirty workspaces were skipped.

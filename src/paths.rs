@@ -202,8 +202,9 @@ pub fn sanitize_slug(raw: &str) -> Result<String> {
             }
         })
         .collect();
-    let slug = slug.trim_matches('.').trim_matches('-').to_string();
-    if slug.is_empty() || slug == "." || slug == ".." {
+    // A name that starts with a dot would look like a path.
+    let slug = slug.trim_matches(['.', '-']).to_string();
+    if slug.is_empty() {
         return Err(BayouError::InvalidInput(format!(
             "invalid name '{raw}': must contain alphanumeric characters"
         )));
@@ -257,5 +258,6 @@ mod tests {
         );
         assert!(sanitize_slug("   ").is_err());
         assert!(sanitize_slug("..").is_err());
+        assert_eq!(sanitize_slug("-.a.-").unwrap(), "a");
     }
 }

@@ -3232,40 +3232,75 @@ pub fn resolve_workspace_key(
     }
 }
 
-/// Like `resolve_workspace_key`, but never settles for a near match in place of the workspace that
-/// `target` names. Otherwise repeating a burn could burn a different workspace the second time.
+/// Resolve the workspace that a burn names. `resolve_workspace_key` finds the best match among the
+/// workspaces there are. Here a target means one workspace, whether or not it still exists, so that
+/// repeating a burn never burns a different one.
 pub fn resolve_burn_key(
     state: &BayouState,
     target: Option<&str>,
     repo_filter: Option<&str>,
     cwd: &Path,
 ) -> Result<String> {
-    let key = resolve_workspace_key(state, target, repo_filter, cwd)?;
-    let Some(target) = target.filter(|target| *target != key) else {
-        return Ok(key);
+    let Some(target) = target else {
+        return resolve_workspace_key(state, None, repo_filter, cwd);
     };
-    let ws = &state.workspaces[&key];
+    let explicit_repo = repo_filter
+        .map(|raw| resolve_repo_name(state, Some(raw), cwd))
+        .transpose()?;
+
+    // No name starts with a dot or a slash.
     let path = Path::new(target);
-    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if path_equals_canon(&path, &ws.mount_point) {
-        return Ok(key);
+    if path.is_absolute() || target.starts_with('.') {
+        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        return state
+            .workspaces
+            .values()
+            .filter(|ws| explicit_repo.as_ref().is_none_or(|repo| *repo == ws.repo))
+            .find(|ws| path_equals_canon(&path, &ws.mount_point))
+            .map(WorkspaceRecord::key)
+            .ok_or_else(|| BayouError::WorkspaceNotFound(target.to_owned()));
     }
-    let is_full_key = target
+
+    // `-r app feat/login` is a name in `app`, even if there is a repository called `feat`.
+    let full_name = target
         .split_once('/')
-        .is_some_and(|(repo, _)| match repo_filter {
-            // `-r app feat/login` is a name in `app`, even if there is a repository called `feat`.
-            Some(_) => repo == ws.repo,
-            None => state.repos.contains_key(repo),
+        .filter(|(repo, _)| match &explicit_repo {
+            Some(explicit) => repo == explicit,
+            None => state.repos.contains_key(*repo),
         });
-    let in_another_repo = repo_filter.is_none()
-        && resolve_repo_name(state, None, cwd).is_ok_and(|current| current != ws.repo);
-    if is_full_key || in_another_repo {
-        return Err(BayouError::OtherWorkspace {
-            target: target.to_owned(),
-            found: key,
-        });
+    let (repo, name) = match (full_name, explicit_repo) {
+        (Some((repo, name)), _) => (Some(repo.to_owned()), name),
+        (None, Some(repo)) => (Some(repo), target),
+        (None, None) => (current_repo(state, cwd)?, target),
+    };
+    let id = sanitize_slug(name)?;
+    let mut named = state
+        .workspaces
+        .values()
+        .filter(|ws| ws.id == id && repo.as_ref().is_none_or(|repo| *repo == ws.repo));
+    if let (Some(ws), None) = (named.next(), named.next()) {
+        return Ok(ws.key());
     }
-    Ok(key)
+    let found = resolve_workspace_key(state, Some(target), repo_filter, cwd)?;
+    Err(BayouError::OtherWorkspace {
+        target: target.to_owned(),
+        found,
+    })
+}
+
+/// The repository `cwd` belongs to, or `None` outside of all of them. Fails if several share it.
+fn current_repo(state: &BayouState, cwd: &Path) -> Result<Option<String>> {
+    let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    match resolve_repo_name(state, None, cwd) {
+        Ok(repo) => Ok(Some(repo)),
+        Err(error) => {
+            let shared = state
+                .repos
+                .values()
+                .any(|repo| path_starts_with_canon(&canon_cwd, &repo.host_path));
+            if shared { Err(error) } else { Ok(None) }
+        }
+    }
 }
 
 fn path_starts_with_canon(path: &Path, prefix: &Path) -> bool {
@@ -4575,6 +4610,22 @@ mod tests {
         }
         burn("app/fix-z", None, ctx.tmp.path()).unwrap_err();
 
+        // A fork has its parent's branch, but not its name.
+        new("app", "parent");
+        let fork = ctx.engine.fork_workspace(ForkOptions {
+            source: Some("app/parent".into()),
+            repo: None,
+            cwd: dirs[0].clone(),
+            new_name: None,
+        });
+        let fork = fork.unwrap().workspace.key();
+        burn("parent", None, &dirs[0]).unwrap();
+        burn("parent", None, &dirs[0]).unwrap_err();
+        burn(&fork, None, &dirs[0]).unwrap();
+
+        // An explicit path is never read as a name.
+        burn("./login", None, ctx.tmp.path()).unwrap_err();
+
         // Both can still be named, and so can one in another repository.
         burn("app/app-fix-z", None, &dirs[0]).unwrap();
         burn("other/login", None, &dirs[0]).unwrap();
@@ -4585,6 +4636,14 @@ mod tests {
         new("other", "Feat/outside");
         burn("Feat/outside", None, ctx.tmp.path()).unwrap();
         assert!(ctx.engine.list_workspaces(None, true).unwrap().is_empty());
+
+        // Two repositories in one checkout: the shell goes from the workspace to that checkout.
+        ctx.init(&dirs[0], Some("app-2")).unwrap();
+        let in_app = new("app", "login");
+        new("app-2", "login");
+        burn("login", None, &in_app).unwrap();
+        burn("login", None, &dirs[0]).unwrap_err();
+        burn("login", Some("app-2"), &dirs[0]).unwrap();
     }
 
     #[test]
