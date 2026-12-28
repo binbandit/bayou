@@ -113,6 +113,8 @@ bayou fork [source] [-n <new-name>] [-r <repo>]
 - `-n, --name <new-name>` - Name / branch for the forked child workspace.
 - `-r, --repo <repo>` - Disambiguate repository when a workspace name exists in multiple repos.
 
+The source is unmounted for about a second, so this refuses with exit code `6` while a program is using it. Running it from inside the source needs [shell integration](/docs/shell-integration).
+
 ### `bayou resume [target]`
 
 Alias: `bayou mount`. Re-attach an unmounted workspace (for example after a macOS reboot) without losing its shadow delta.

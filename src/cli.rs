@@ -283,9 +283,10 @@ pub enum Commands {
         hook: HookCommand,
     },
 
-    /// Internal helper used by `bayou shell-init` to plan CWD exit before burning
-    #[command(name = "__burn-plan", hide = true)]
-    BurnPlan {
+    /// Internal helper used by `bayou shell-init` to leave a workspace before unmounting it
+    // Shells that loaded an older script still use the alias.
+    #[command(name = "__leave-plan", alias = "__burn-plan", hide = true)]
+    LeavePlan {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -1197,7 +1198,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             }
         },
 
-        Commands::BurnPlan { args } => run_burn_plan(&engine, &cwd, &args),
+        Commands::LeavePlan { args } => run_leave_plan(&engine, &cwd, &args),
 
         Commands::RefillSpares { repo } => {
             // Claiming a spare keeps macOS's disk service busy for about this long. Attaching
@@ -1269,7 +1270,7 @@ fn background_command() -> io::Result<Command> {
 }
 
 /// Compute `[host_dir, rewritten_argv...]` when `cwd` is inside a workspace targeted by `raw_args`.
-fn plan_burn(
+fn plan_leave(
     state: &crate::model::BayouState,
     cwd: &Path,
     raw_args: &[&str],
@@ -1278,33 +1279,55 @@ fn plan_burn(
     let cur_ws = state.workspaces.get(&cur_key)?;
     let parsed =
         Cli::try_parse_from(std::iter::once("bayou").chain(raw_args.iter().copied())).ok()?;
-    let Commands::Burn {
-        target,
-        repo,
-        force,
-        save,
-        all,
-        all_repos,
-        expected_instance_id: None,
-    } = parsed.command
-    else {
-        return None;
-    };
-    let burning_current = if all_repos {
-        true
-    } else if all {
-        resolve_repo_name(state, repo.as_deref(), cwd)
-            .ok()
-            .as_deref()
-            == Some(cur_ws.repo.as_str())
-    } else {
-        resolve_burn_key(state, target.as_deref(), repo.as_deref(), cwd)
-            .ok()
-            .as_deref()
-            == Some(cur_key.as_str())
-    };
-    if !burning_current {
-        return None;
+    let mut args: Vec<String> = Vec::new();
+    match parsed.command {
+        Commands::Burn {
+            target,
+            repo,
+            force,
+            save,
+            all,
+            all_repos,
+            expected_instance_id: None,
+        } => {
+            let burning_current = if all_repos {
+                true
+            } else if all {
+                resolve_repo_name(state, repo.as_deref(), cwd).ok()? == cur_ws.repo
+            } else {
+                resolve_burn_key(state, target.as_deref(), repo.as_deref(), cwd).ok()? == cur_key
+            };
+            if !burning_current {
+                return None;
+            }
+            args.push("burn".into());
+            args.push(format!("--expected-instance-id={}", cur_ws.instance_id));
+            if force {
+                args.push("--force".into());
+            }
+            if all_repos {
+                args.push("--all-repos".into());
+            } else if all {
+                args.extend(["--all".into(), "-r".into(), cur_ws.repo.clone()]);
+            } else {
+                if let Some(branch) = save {
+                    args.push(format!("--save={branch}"));
+                }
+                args.extend(["--".into(), cur_key]);
+            }
+        }
+        Commands::Fork { source, name, repo } => {
+            let source = resolve_workspace_key(state, source.as_deref(), repo.as_deref(), cwd);
+            if source.ok()? != cur_key {
+                return None;
+            }
+            args.push("fork".into());
+            if let Some(name) = name {
+                args.push(format!("--name={name}"));
+            }
+            args.extend(["--".into(), cur_key]);
+        }
+        _ => return None,
     }
 
     let host_dir = state
@@ -1319,35 +1342,21 @@ fn plan_burn(
     if parsed.quiet {
         out.push("--quiet".into());
     }
-    out.push("burn".into());
-    out.push(format!("--expected-instance-id={}", cur_ws.instance_id));
-    if force {
-        out.push("--force".into());
-    }
-    if all_repos {
-        out.push("--all-repos".into());
-    } else if all {
-        out.extend(["--all".into(), "-r".into(), cur_ws.repo.clone()]);
-    } else {
-        if let Some(branch) = save {
-            out.push(format!("--save={branch}"));
-        }
-        out.push("--".into());
-        out.push(cur_key);
-    }
+    out.extend(args);
     Some(out)
 }
 
-/// If `cwd` is inside a workspace targeted by a `bayou burn` invocation, write NUL-delimited
-/// `[host_dir, rewritten_argv...]` to stdout and exit 0 so shell integration can `cd` out first.
-fn run_burn_plan<B: StorageBackend>(
+/// If `cwd` is inside a workspace that a `bayou burn` or `bayou fork` invocation would unmount, write
+/// NUL-delimited `[host_dir, rewritten_argv...]` to stdout and exit 0 so shell integration can `cd` out
+/// first.
+fn run_leave_plan<B: StorageBackend>(
     engine: &BayouEngine<B>,
     cwd: &Path,
     raw_args: &[String],
 ) -> anyhow::Result<ExitCode> {
     let state = engine.store().load_readonly()?;
     let args: Vec<&str> = raw_args.iter().map(String::as_str).collect();
-    let Some(out) = plan_burn(&state, cwd, &args) else {
+    let Some(out) = plan_leave(&state, cwd, &args) else {
         return Ok(ExitCode::FAILURE);
     };
     let mut stdout = io::stdout().lock();
@@ -1592,19 +1601,20 @@ bayou() {
     return 0
   fi
 
-  if [ "$_bayou_sub" = "burn" ] || [ "$_bayou_sub" = "rm" ]; then
+  if [ "$_bayou_sub" = "burn" ] || [ "$_bayou_sub" = "rm" ] || [ "$_bayou_sub" = "fork" ]; then
     local _bayou_cur_pwd="$PWD" _bayou_host_dir="" _bayou_item
     local _bayou_plan=()
     {
       if IFS= read -r -d '' _bayou_host_dir; then
         while IFS= read -r -d '' _bayou_item; do _bayou_plan+=("$_bayou_item"); done
       fi
-    } < <(command @BAYOU@ __burn-plan -- "$@" 2>/dev/null)
+    } < <(command @BAYOU@ __leave-plan -- "$@" 2>/dev/null)
     if [ "${#_bayou_plan[@]}" -gt 0 ]; then
       cd "${_bayou_host_dir:-$HOME}" || return $?
       local _bayou_rc=0
       command @BAYOU@ "${_bayou_plan[@]}" || _bayou_rc=$?
-      if [ "$_bayou_rc" -eq 0 ] || [ "$_bayou_rc" -eq 4 ] || [ ! -d "$_bayou_cur_pwd" ]; then
+      # The workspace is gone after a burn, or if there was none. A fork leaves it where it was.
+      if [ ! -d "$_bayou_cur_pwd" ] || { [ "$_bayou_sub" != "fork" ] && { [ "$_bayou_rc" -eq 0 ] || [ "$_bayou_rc" -eq 4 ]; }; }; then
         _bayou_unset_env
       else
         cd "$_bayou_cur_pwd" || true
@@ -1662,15 +1672,16 @@ function bayou
     return 0
   end
 
-  if test "$sub" = "burn"; or test "$sub" = "rm"
+  if contains -- "$sub" burn rm fork
     set -l cur_pwd $PWD
-    set -l plan (command @BAYOU@ __burn-plan -- $argv 2>/dev/null | string split0)
+    set -l plan (command @BAYOU@ __leave-plan -- $argv 2>/dev/null | string split0)
     if test (count $plan) -ge 2
       set -l host_dir $plan[1]
       cd (test -n "$host_dir"; and echo $host_dir; or echo $HOME); or return $status
       command @BAYOU@ $plan[2..-1]
       set -l rc $status
-      if test $rc -eq 0; or test $rc -eq 4; or not test -d "$cur_pwd"
+      # The workspace is gone after a burn, or if there was none. A fork leaves it where it was.
+      if not test -d "$cur_pwd"; or begin; test "$sub" != fork; and contains $rc 0 4; end
         _bayou_unset_env
       else
         cd $cur_pwd
@@ -1774,12 +1785,12 @@ mod tests {
         let c = Cli::try_parse_from(["bayou", "path", "--host"]).unwrap();
         assert!(matches!(c.command, Commands::Path { host: true, .. }));
 
-        let c = Cli::try_parse_from(["bayou", "__burn-plan", "--", "--json", "burn", "--force"])
+        let c = Cli::try_parse_from(["bayou", "__leave-plan", "--", "--json", "burn", "--force"])
             .unwrap();
         assert!(!c.json);
         assert!(matches!(
             c.command,
-            Commands::BurnPlan { ref args } if args == &["--json", "burn", "--force"]
+            Commands::LeavePlan { ref args } if args == &["--json", "burn", "--force"]
         ));
     }
 
@@ -1805,7 +1816,7 @@ mod tests {
     }
 
     #[test]
-    fn burn_plan_rewrites_matching_invocations_and_skips_unrelated_ones() {
+    fn leave_plan_rewrites_matching_invocations_and_skips_unrelated_ones() {
         use crate::model::{BayouState, RepoRecord, WorkspaceRecord};
 
         let mut state = BayouState::default();
@@ -1856,7 +1867,7 @@ mod tests {
         state.workspaces.insert(sibling.key(), sibling);
 
         assert_eq!(
-            plan_burn(&state, &subdir, &["burn"]),
+            plan_leave(&state, &subdir, &["burn"]),
             Some(vec![
                 "/tmp/my repo".into(),
                 "burn".into(),
@@ -1866,7 +1877,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            plan_burn(
+            plan_leave(
                 &state,
                 &subdir,
                 &["--json", "-q", "rm", "-f", "--save", "saved/x", "feat/a"]
@@ -1884,7 +1895,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            plan_burn(&state, &subdir, &["burn", "--all"]),
+            plan_leave(&state, &subdir, &["burn", "--all"]),
             Some(vec![
                 "/tmp/my repo".into(),
                 "burn".into(),
@@ -1895,7 +1906,7 @@ mod tests {
             ])
         );
         assert_eq!(
-            plan_burn(&state, &subdir, &["burn", "--all-repos", "-f"]),
+            plan_leave(&state, &subdir, &["burn", "--all-repos", "-f"]),
             Some(vec![
                 "/tmp/my repo".into(),
                 "burn".into(),
@@ -1905,16 +1916,39 @@ mod tests {
             ])
         );
 
+        assert_eq!(
+            plan_leave(&state, &subdir, &["-q", "fork", "-n", "feat/c"]),
+            Some(vec![
+                "/tmp/my repo".into(),
+                "--quiet".into(),
+                "fork".into(),
+                "--name=feat/c".into(),
+                "--".into(),
+                "mono/feat-a".into(),
+            ])
+        );
+        assert_eq!(
+            plan_leave(&state, &subdir, &["fork", "feat/a"]),
+            Some(vec![
+                "/tmp/my repo".into(),
+                "fork".into(),
+                "--".into(),
+                "mono/feat-a".into(),
+            ])
+        );
+        assert!(plan_leave(&state, &subdir, &["fork", "feat-b"]).is_none());
+        assert!(plan_leave(&state, &subdir, &["new", "feat-a"]).is_none());
+
         // Must NOT trigger when burning another workspace, another repo, outside a workspace, or on --help/bad flags.
-        assert!(plan_burn(&state, &subdir, &["burn", "feat-b"]).is_none());
+        assert!(plan_leave(&state, &subdir, &["burn", "feat-b"]).is_none());
         // Or when the target is another workspace's full name, which may be gone by now.
         let similar = mk_ws("mono", "mono-feat-c", Some("mono/feat-c"));
         let inside = similar.mount_point.clone();
         state.workspaces.insert(similar.key(), similar);
-        assert!(plan_burn(&state, &inside, &["burn", "mono/feat-c"]).is_none());
-        assert!(plan_burn(&state, &subdir, &["burn", "--all", "-r", "other"]).is_none());
-        assert!(plan_burn(&state, &subdir, &["burn", "--help"]).is_none());
-        assert!(plan_burn(&state, &subdir, &["burn", "--no-such-flag"]).is_none());
-        assert!(plan_burn(&state, &host, &["burn"]).is_none());
+        assert!(plan_leave(&state, &inside, &["burn", "mono/feat-c"]).is_none());
+        assert!(plan_leave(&state, &subdir, &["burn", "--all", "-r", "other"]).is_none());
+        assert!(plan_leave(&state, &subdir, &["burn", "--help"]).is_none());
+        assert!(plan_leave(&state, &subdir, &["burn", "--no-such-flag"]).is_none());
+        assert!(plan_leave(&state, &host, &["burn"]).is_none());
     }
 }

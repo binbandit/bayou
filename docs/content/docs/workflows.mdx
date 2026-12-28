@@ -88,7 +88,10 @@ If you are already inside the source workspace, you can omit the source argument
 
 ```bash
 bayou fork --name feat/billing-alt
+bayou cd feat/billing-alt
 ```
+
+This needs [shell integration](/docs/shell-integration), because the parent is unmounted for about a second while it is copied. Your shell steps out for that long and comes straight back. Close anything else that is using the workspace first, such as an editor or a dev server. Otherwise `bayou fork` refuses and names it.
 
 ## Saving Work Locally Without Pushing
 
