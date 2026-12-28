@@ -22,7 +22,7 @@ A sync never copies files from the host by itself. When an ignored file such as 
 warm_cmd = "pnpm install --frozen-lockfile && install -m 600 '/path/to/app/.env' .env"
 ```
 
-First check that the base branch doesn't track the file and that its own `.gitignore` covers it, or it can end up in a commit. Don't copy one that is in `exclude_seed_paths`, because someone kept it out on purpose. Workspaces that already exist keep their old copy. Update it only in your own, after the same check there.
+First check that the base branch doesn't track the file and that its own `.gitignore` covers it, or it can end up in a commit. Don't copy one that is in `exclude_seed_paths`, because someone kept it out on purpose. If it is excluded later, take the copy step out too. Workspaces that already exist keep their old copy. Update it only in your own, after the same check there.
 
 Only a new `image_size`, `remote` or `exclude_seed_paths` needs the base rebuilt:
 
