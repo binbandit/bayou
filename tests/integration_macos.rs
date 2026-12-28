@@ -1494,13 +1494,12 @@ exit 0
 }
 
 #[test]
-fn spawned_shell_never_burns_a_replacement_during_cd_or_exit() {
+fn spawned_shell_never_burns_or_forks_a_replacement_during_cd_or_exit() {
     let h = E2eHarness::new();
     h.bayou_ok(&h.host_repo, &["init"]);
-    // Replace the workspace precisely between planning and execution.
-    let out = h.run_shell(
-        "/bin/zsh",
-        r#"
+    for command in ["bayou burn --force", "bayou fork --name copy"] {
+        // Replace the workspace precisely between planning and execution.
+        let script = r#"
 chpwd() {
   test "$PWD" = "$EXPECTED_HOST" || return
   unfunction chpwd
@@ -1508,16 +1507,19 @@ chpwd() {
   bayou new shell-burn || exit 22
   echo unsaved > "$BAYOU_MOUNT/note.txt" || exit 23
 }
-bayou burn --force
+COMMAND
 test "$?" = 4 || exit 24
 test "$PWD" = "$EXPECTED_HOST" || exit 25
 test -z "${BAYOU_SLOT:-}" || exit 26
 exit 17
-"#,
-    );
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(17), "{stderr}");
-    assert!(!stderr.contains("Kept"), "{stderr}");
-    let note = h.bayou_home.join("mnt/monorepo/shell-burn/note.txt");
-    assert_eq!(fs::read_to_string(note).unwrap(), "unsaved\n");
+"#;
+        let out = h.run_shell("/bin/zsh", &script.replace("COMMAND", command));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(17), "{command}: {stderr}");
+        assert!(!stderr.contains("Kept"), "{command}: {stderr}");
+        let note = h.bayou_home.join("mnt/monorepo/shell-burn/note.txt");
+        assert_eq!(fs::read_to_string(note).unwrap(), "unsaved\n");
+        assert_eq!(h.state()["workspaces"].as_object().unwrap().len(), 1);
+        h.bayou_ok(&h.host_repo, &["burn", "shell-burn", "--force"]);
+    }
 }

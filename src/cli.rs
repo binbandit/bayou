@@ -141,6 +141,9 @@ pub enum Commands {
         /// Disambiguate repository when workspace name exists in multiple repos
         #[arg(short, long)]
         repo: Option<String>,
+
+        #[arg(long, hide = true)]
+        expected_instance_id: Option<String>,
     },
 
     /// Push a workspace's HEAD to `<remote>/<branch>` so it is safely published before burning
@@ -624,12 +627,18 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             })
         }
 
-        Commands::Fork { source, name, repo } => {
+        Commands::Fork {
+            source,
+            name,
+            repo,
+            expected_instance_id,
+        } => {
             let res = engine.fork_workspace(ForkOptions {
                 source,
                 repo,
                 cwd,
                 new_name: name,
+                expected_instance_id,
             })?;
             emit_workspace_result(&res, json, quiet, || {
                 format!(
@@ -1316,12 +1325,18 @@ fn plan_leave(
                 args.extend(["--".into(), cur_key]);
             }
         }
-        Commands::Fork { source, name, repo } => {
+        Commands::Fork {
+            source,
+            name,
+            repo,
+            expected_instance_id: None,
+        } => {
             let source = resolve_workspace_key(state, source.as_deref(), repo.as_deref(), cwd);
             if source.ok()? != cur_key {
                 return None;
             }
             args.push("fork".into());
+            args.push(format!("--expected-instance-id={}", cur_ws.instance_id));
             if let Some(name) = name {
                 args.push(format!("--name={name}"));
             }
@@ -1613,8 +1628,8 @@ bayou() {
       cd "${_bayou_host_dir:-$HOME}" || return $?
       local _bayou_rc=0
       command @BAYOU@ "${_bayou_plan[@]}" || _bayou_rc=$?
-      # The workspace is gone after a burn, or if there was none. A fork leaves it where it was.
-      if [ ! -d "$_bayou_cur_pwd" ] || { [ "$_bayou_sub" != "fork" ] && { [ "$_bayou_rc" -eq 0 ] || [ "$_bayou_rc" -eq 4 ]; }; }; then
+      # The workspace is gone after a burn, or if it was not found. A fork leaves it where it was.
+      if [ ! -d "$_bayou_cur_pwd" ] || [ "$_bayou_rc" -eq 4 ] || { [ "$_bayou_rc" -eq 0 ] && [ "$_bayou_sub" != "fork" ]; }; then
         _bayou_unset_env
       else
         cd "$_bayou_cur_pwd" || true
@@ -1680,8 +1695,8 @@ function bayou
       cd (test -n "$host_dir"; and echo $host_dir; or echo $HOME); or return $status
       command @BAYOU@ $plan[2..-1]
       set -l rc $status
-      # The workspace is gone after a burn, or if there was none. A fork leaves it where it was.
-      if not test -d "$cur_pwd"; or begin; test "$sub" != fork; and contains $rc 0 4; end
+      # The workspace is gone after a burn, or if it was not found. A fork leaves it where it was.
+      if not test -d "$cur_pwd"; or test $rc -eq 4; or begin; test $rc -eq 0; and test "$sub" != fork; end
         _bayou_unset_env
       else
         cd $cur_pwd
@@ -1922,6 +1937,7 @@ mod tests {
                 "/tmp/my repo".into(),
                 "--quiet".into(),
                 "fork".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--name=feat/c".into(),
                 "--".into(),
                 "mono/feat-a".into(),
@@ -1932,6 +1948,7 @@ mod tests {
             Some(vec![
                 "/tmp/my repo".into(),
                 "fork".into(),
+                "--expected-instance-id=inst-feat-a".into(),
                 "--".into(),
                 "mono/feat-a".into(),
             ])
