@@ -120,7 +120,7 @@ impl StateStore {
             }
             Err(error) => return Err(error.into()),
         };
-        let state = read_state(&self.paths.state_file());
+        let state = read_state(&self.paths);
         drop(lock);
         state
     }
@@ -128,12 +128,10 @@ impl StateStore {
     pub fn lock(&self) -> Result<StateGuard> {
         fs::create_dir_all(&self.paths.root)?;
         let lock_file = open_lock(&self.paths.state_lock_file(), libc::LOCK_EX)?;
-        let state_path = self.paths.state_file();
-        let state = read_state(&state_path)?;
         Ok(StateGuard {
-            state,
+            state: read_state(&self.paths)?,
             _lock_file: lock_file,
-            state_path,
+            state_path: self.paths.state_file(),
         })
     }
 
@@ -196,8 +194,9 @@ fn open_lock(path: &Path, mode: libc::c_int) -> io::Result<LockFile> {
     }
 }
 
-fn read_state(path: &Path) -> Result<BayouState> {
-    let data = match fs::read(path) {
+fn read_state(paths: &BayouPaths) -> Result<BayouState> {
+    let path = paths.state_file();
+    let data = match fs::read(&path) {
         Ok(data) => data,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BayouState::default()),
         Err(error) => return Err(error.into()),
@@ -207,26 +206,49 @@ fn read_state(path: &Path) -> Result<BayouState> {
     state
         .workspaces
         .values_mut()
-        .for_each(finish_interrupted_fork);
+        .for_each(|ws| finish_interrupted_fork(paths, ws));
     Ok(state)
 }
 
 /// Only a `fork` that died leaves pending shadows behind: its checkpoint of the workspace, and the
 /// shadow it was moving the workspace to. Someone may have worked there since, so finish the move.
-fn finish_interrupted_fork(ws: &mut WorkspaceRecord) {
-    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+fn finish_interrupted_fork(paths: &BayouPaths, ws: &mut WorkspaceRecord) {
     let [checkpoint, shadow] = ws.pending_shadows.as_slice() else {
+        return;
+    };
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified());
+    let Ok(checkpointed) = modified(checkpoint) else {
         return;
     };
     // An older Bayou went back to the old shadow. It no longer matches the checkpoint if it was
     // used after that.
-    let checkpointed = modified(checkpoint);
-    if shadow.exists() && checkpointed.is_some() && modified(&ws.shadow_path) == checkpointed {
+    let old = modified(&ws.shadow_path);
+    let old_is_gone = old.is_err() && is_gone(paths, &ws.repo, &ws.shadow_path);
+    if !old_is_gone && !old.is_ok_and(|old| old == checkpointed) {
+        return;
+    }
+    if shadow.exists() {
         ws.readonly_shadows.push(checkpoint.clone());
         ws.shadow_path = shadow.clone();
-        ws.clean_vol_modtime = None;
-        ws.pending_shadows.clear();
+    } else if old_is_gone && is_gone(paths, &ws.repo, shadow) {
+        // The checkpoint is a full copy of the old shadow, and now the only one.
+        ws.shadow_path = checkpoint.clone();
+    } else {
+        return;
     }
+    ws.clean_vol_modtime = None;
+    ws.pending_shadows.clear();
+}
+
+/// Whether a shadow was deleted. A recorded path also stops resolving when its disk is offline, or
+/// when a symlink it went through is gone and the file is still in this home.
+fn is_gone(paths: &BayouPaths, repo: &str, shadow: &Path) -> bool {
+    let missing = |path: &Path| matches!(path.try_exists(), Ok(false));
+    let name = shadow.file_name().unwrap_or_default();
+    missing(shadow)
+        && shadow.parent().is_some_and(Path::is_dir)
+        && missing(&paths.repo_shadows_dir(repo).join(name))
+        && missing(&paths.repo_checkpoints_dir(repo).join(name))
 }
 
 #[cfg(test)]
@@ -382,5 +404,41 @@ mod tests {
 
         File::create(&old).unwrap();
         assert_eq!(load().unwrap(), ws);
+        fs::remove_file(&old).unwrap();
+        assert_eq!(load().unwrap().shadow_path, new);
+
+        // This home still has the old shadow, so only its recorded path is broken.
+        let shadows = store.paths().repo_shadows_dir(&ws.repo);
+        fs::create_dir_all(&shadows).unwrap();
+        File::create(shadows.join("old")).unwrap();
+        assert_eq!(load().unwrap(), ws);
+        fs::remove_file(shadows.join("old")).unwrap();
+
+        // The checkpoint is all that is left.
+        fs::remove_file(&new).unwrap();
+        let recovered = load().unwrap();
+        assert_eq!(recovered.shadow_path, tmp.path().join("ckpt"));
+        assert!(recovered.readonly_shadows.is_empty() && recovered.pending_shadows.is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_fork_is_left_alone_while_the_old_shadow_is_offline() {
+        let tmp = TempDir::new().unwrap();
+        let store = StateStore::new(BayouPaths::with_root(
+            tmp.path(),
+            tmp.path().join("config.toml"),
+        ));
+        let mut ws = sample_ws("monorepo", "work", 0);
+        ws.shadow_path = tmp.path().join("offline/old");
+        ws.pending_shadows = ["ckpt", "new"].map(|name| tmp.path().join(name)).to_vec();
+        for path in &ws.pending_shadows {
+            File::create(path).unwrap();
+        }
+        let mut guard = store.lock().unwrap();
+        guard.state.workspaces.insert(ws.key(), ws.clone());
+        guard.commit().unwrap();
+
+        let loaded = store.load_readonly().unwrap();
+        assert_eq!(loaded.workspaces[&ws.key()], ws);
     }
 }
