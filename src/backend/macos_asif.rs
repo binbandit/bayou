@@ -1167,17 +1167,24 @@ fn list_non_ancestor_lsof_pids(mount_point: &Path) -> Vec<libc::pid_t> {
     pids
 }
 
-fn terminate_open_processes(mount_point: &Path, dev: u32) {
+/// The processes using the volume `dev`, or none once it is no longer mounted at `mount_point`. The
+/// folder left there is on the main disk, which nearly every process uses.
+fn processes_using_volume(mount_point: &Path, dev: u32) -> Vec<libc::pid_t> {
     let mut pids = list_non_ancestor_open_pids(dev);
     // Also query `lsof` on the rare busy-detach path so processes holding executing binaries or
     // mmap regions without open FDs still receive SIGTERM before a forced detach.
     pids.extend(list_non_ancestor_lsof_pids(mount_point));
     pids.sort_unstable();
     pids.dedup();
-    // If the volume went away meanwhile, these can be processes using something else.
+    // Look last, because the volume can go away while its processes are being listed.
     if mounted_dev(mount_point) != Some(dev) {
-        return;
+        pids.clear();
     }
+    pids
+}
+
+fn terminate_open_processes(mount_point: &Path, dev: u32) {
+    let mut pids = processes_using_volume(mount_point, dev);
     for &pid in &pids {
         signal(pid, libc::SIGTERM);
     }
@@ -1547,6 +1554,26 @@ mod tests {
         assert!(still_mounted(&device, preboot).unwrap());
         assert!(still_mounted("/dev/disk9999s1", preboot).is_err());
         assert!(!still_mounted(&device, dir.path()).unwrap());
+    }
+
+    /// Only lists processes. Never signal them here: if this check broke, that would stop every
+    /// program on the machine running the test.
+    #[test]
+    fn no_process_is_blamed_for_a_volume_that_is_gone() {
+        let left_behind = TempDir::new().unwrap();
+        let main_disk = fs::metadata(left_behind.path()).unwrap().dev() as u32;
+        let mut unrelated = Command::new("/bin/sleep")
+            .arg("60")
+            .current_dir(left_behind.path())
+            .spawn()
+            .unwrap();
+        let on_main_disk = list_non_ancestor_open_pids(main_disk);
+        let blamed = processes_using_volume(left_behind.path(), main_disk);
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
+
+        assert!(on_main_disk.contains(&(unrelated.id() as libc::pid_t)));
+        assert!(blamed.is_empty(), "{blamed:?}");
     }
 
     #[test]
