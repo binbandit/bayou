@@ -95,8 +95,11 @@ impl BayouPaths {
         self.repo_bases_dir(repo).join(format!("{gen_id}.asif"))
     }
 
-    pub fn sync_shadow_path(&self, repo: &str, layer_id: &str) -> PathBuf {
-        self.repo_bases_dir(repo).join(format!("{layer_id}.shadow"))
+    /// Never reused, for the same reason as `workspace_shadow_path`: layer IDs start again when a
+    /// repository is removed and added back.
+    pub fn sync_shadow_path(&self, repo: &str, layer_id: &str, instance_id: &str) -> PathBuf {
+        self.repo_bases_dir(repo)
+            .join(format!("{layer_id}-{instance_id}.shadow"))
     }
 
     pub fn index_path(&self, repo: &str, id: &str) -> PathBuf {
