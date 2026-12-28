@@ -538,8 +538,19 @@ pub fn warm_file_cache(mount_point: &Path, host_objects_dir: &Path, base_index_p
 /// Stop the file system monitor Git runs in a workspace with `core.fsmonitor` on, and return whether
 /// there was one. It only makes `git status` faster, and Git starts it again when it needs to.
 pub fn stop_file_monitor(mount_point: &Path) -> bool {
-    mount_point.join(".git/fsmonitor--daemon.ipc").exists()
-        && run(git(mount_point).args(["fsmonitor--daemon", "stop"]), &[0]).is_ok()
+    // Through a link, or found from a parent folder, it would be another repository's.
+    let git_dir = mount_point.join(".git");
+    let is_own = fs::symlink_metadata(&git_dir).is_ok_and(|metadata| metadata.is_dir());
+    is_own
+        && git_dir.join("fsmonitor--daemon.ipc").exists()
+        && run(
+            git(mount_point)
+                .env("GIT_DIR", &git_dir)
+                .env("GIT_WORK_TREE", mount_point)
+                .args(["fsmonitor--daemon", "stop"]),
+            &[0],
+        )
+        .is_ok()
 }
 
 /// Inspect a workspace's Git state. Pass `strict = true` before destructive burn checks so

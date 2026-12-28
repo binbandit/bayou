@@ -1,4 +1,8 @@
 #![cfg(target_os = "macos")]
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests stop the programs they start"
+)]
 
 use std::fs;
 use std::io::Write;
@@ -127,7 +131,11 @@ APP_DB = "bayou_slot_{{slot}}"
         let mut full = vec!["--json"];
         full.extend_from_slice(args);
         let out = self.bayou(cwd, &full);
-        assert_eq!(out.status.code(), Some(expected_code));
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "bayou {args:?}: {out:?}"
+        );
         serde_json::from_slice(&out.stdout).expect("valid JSON error on stdout")
     }
 
@@ -501,24 +509,186 @@ fn gits_file_monitor_and_open_files_do_not_leave_a_volume_behind() {
     let ws = h.new_ws("monitored");
     let shadow = shadow_of("monitored");
     git(&ws, &["-c", "core.fsmonitor=true", "status"]);
+    let program = Program::in_folder(&ws);
+    h.bayou_err_json(&h.host_repo, &["burn", "monitored", "--force"], 6);
+    // Fails if the refused burn stopped it.
     git(&ws, &["fsmonitor--daemon", "status"]);
+    drop(program);
     assert!(attached(&shadow));
     h.bayou_ok(&h.host_repo, &["burn", "monitored"]);
     assert_ejected(&shadow);
 
-    // A program using the workspace blocks burn, and `--force` stops it.
-    let ws = h.new_ws("in-use");
-    let shadow = shadow_of("in-use");
-    let mut program = Command::new("/bin/sleep")
-        .arg("60")
-        .current_dir(&ws)
-        .spawn()
-        .unwrap();
-    h.bayou_err_json(&h.host_repo, &["burn", "in-use"], 6);
-    assert!(attached(&shadow));
-    h.bayou_ok(&h.host_repo, &["burn", "in-use", "--force"]);
-    assert!(!program.wait().unwrap().success() && !ws.exists());
+    // The volume of a workspace burned by force is ejected as well.
+    let ws = h.new_ws("unsaved");
+    let shadow = shadow_of("unsaved");
+    fs::write(ws.join("note.txt"), "unsaved").unwrap();
+    h.bayou_ok(&h.host_repo, &["burn", "unsaved", "--force"]);
+    assert!(!ws.exists());
     assert_ejected(&shadow);
+}
+
+/// A program that keeps `folder` in use until it is dropped.
+struct Program(std::process::Child);
+
+impl Program {
+    fn in_folder(folder: &Path) -> Self {
+        let mut sleep = Command::new("/bin/sleep");
+        Self(sleep.arg("120").current_dir(folder).spawn().unwrap())
+    }
+
+    fn assert_untouched(&mut self, after: &str) {
+        let exited = self.0.try_wait().unwrap();
+        assert!(exited.is_none(), "stopped by `bayou {after}`: {exited:?}");
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn no_command_stops_a_program_that_uses_a_workspace() {
+    let h = E2eHarness::new();
+    h.bayou_ok(&h.host_repo, &["init"]);
+    let ws = h.new_ws("used");
+    fs::write(ws.join("note.txt"), "unsaved").unwrap();
+    let mut program = Program::in_folder(&ws);
+    let using = format!("in use by sleep (pid {})", program.0.id());
+
+    for args in [
+        &["burn", "used", "--force"][..],
+        &["burn", "used"],
+        &["burn", "used", "--save", "saved", "--force"],
+        &["fork", "used", "--name", "copy"],
+        &["repos", "remove", "monorepo", "--force"],
+    ] {
+        let error = h.bayou_err_json(&h.host_repo, args, 6);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&using), "{args:?}: {message}");
+        assert!(message.contains("monorepo/used"), "{args:?}: {message}");
+        program.assert_untouched(&args.join(" "));
+    }
+    h.bayou_ok(&h.host_repo, &["gc", "--prune-unmounted"]);
+    let all = h.bayou(&h.host_repo, &["burn", "--all", "--force"]);
+    assert_eq!(all.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&all.stderr).contains(&using));
+    program.assert_untouched("burn --all --force");
+    assert_eq!(fs::read(ws.join("note.txt")).unwrap(), b"unsaved");
+
+    // A part of macOS doesn't count, because it lets go when macOS asks. This one won't, so macOS is
+    // what refuses here, after Bayou has tried.
+    drop(program);
+    let idle = h.new_ws("idle");
+    let mut system_tool = Command::new("/usr/libexec/PlistBuddy");
+    system_tool.arg(h._tmp.path().join("none.plist"));
+    system_tool.stdin(Stdio::piped()).stdout(Stdio::null());
+    let mut program = Program(system_tool.current_dir(&ws).spawn().unwrap());
+    let using = format!("in use by PID {} (/usr/libexec/PlistBuddy)", program.0.id());
+    for args in [
+        &["burn", "used", "--force"][..],
+        &["burn", "used", "--save", "saved", "--force"],
+        &["fork", "used", "--name", "copy"],
+        &["repos", "remove", "monorepo", "--force"],
+    ] {
+        let error = h.bayou_err_json(&h.host_repo, args, 6);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&using), "{args:?}: {message}");
+        assert!(message.contains("monorepo/used"), "{args:?}: {message}");
+        program.assert_untouched(&args.join(" "));
+        assert_eq!(fs::read(ws.join("note.txt")).unwrap(), b"unsaved");
+        assert!(idle.join("packages/billing/index.ts").exists(), "{args:?}");
+    }
+
+    // `run` keeps a workspace that its command left something running in.
+    let run = h.bayou(
+        &h.host_repo,
+        &["run", "left", "--force", "--", "/bin/sh", "-c", "sleep 3 &"],
+    );
+    let kept = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success() && kept.contains("in use by sleep"),
+        "{kept}"
+    );
+
+    // Bayou's own tools don't count, even if it was started inside the workspace.
+    drop(program);
+    let from_inside = h.bayou_err_json(&ws, &["burn"], 3);
+    assert_eq!(from_inside["error"]["kind"], "dirty_workspace");
+    fs::remove_file(ws.join("note.txt")).unwrap();
+    h.bayou_ok(&ws, &["burn"]);
+    assert!(!ws.exists());
+}
+
+/// The volume can disappear at any time, and macOS then gives its disk number to the next one.
+#[test]
+fn burning_a_workspace_whose_volume_is_gone_touches_nothing_else() {
+    let h = E2eHarness::new();
+    h.bayou_ok(&h.host_repo, &["init"]);
+    let device_of = |name: &str| {
+        let ws = &h.state()["workspaces"][format!("monorepo/{name}")];
+        ws["device"].as_str().unwrap().to_owned()
+    };
+    let gone = h.new_ws("gone");
+    let device = device_of("gone");
+    // Uses the main disk, like everything else on this Mac.
+    let mut bystander = Program::in_folder(&h.bayou_home);
+
+    let eject = Command::new("/usr/sbin/diskutil")
+        .arg("eject")
+        .arg(&gone)
+        .output();
+    assert!(eject.unwrap().status.success());
+    fs::create_dir_all(&gone).unwrap();
+    let mut others = Vec::new();
+    for name in ["other-1", "other-2", "other-3"] {
+        let ws = h.new_ws(name);
+        // Nothing uses the one that took over the number, so nothing would stop a wrong eject.
+        let reused = device_of(name) == device;
+        let program = (!reused).then(|| Program::in_folder(&ws));
+        others.push((name, ws, program));
+        if reused {
+            break;
+        }
+    }
+
+    h.bayou_ok(&h.host_repo, &["burn", "gone", "--force"]);
+    bystander.assert_untouched("burn gone --force");
+    for (name, ws, mut program) in others {
+        if let Some(program) = &mut program {
+            program.assert_untouched("burn gone --force");
+        }
+        assert!(ws.join("packages/billing/index.ts").exists(), "{name}");
+        drop(program);
+        h.bayou_ok(&h.host_repo, &["burn", name]);
+    }
+}
+
+#[test]
+fn a_program_left_by_a_warm_command_stops_init_until_it_is_gone() {
+    let h = E2eHarness::new();
+    // It also keeps the command's output open, which must not keep `init` waiting.
+    let warm = "sleep 120 & echo $! > \"$PID_FILE\"";
+    let pid_file = h._tmp.path().join("pid");
+    let mut init = h.bayou_cmd(&h.host_repo, &["--json", "init", "--warm-cmd", warm]);
+    let out = init.env("PID_FILE", &pid_file).output().unwrap();
+    let pid = fs::read_to_string(&pid_file).unwrap();
+    let pid = pid.trim();
+    let error = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(2), "{error}");
+    assert!(
+        error.contains(&format!("in use by sleep (pid {pid})")),
+        "{error}"
+    );
+
+    // Still running, so it was left alone.
+    let stopped = Command::new("/bin/kill").arg(pid).status().unwrap();
+    assert!(stopped.success());
+    h.bayou_ok(&h.host_repo, &["init", "--warm-cmd", "true"]);
+    h.new_ws("works");
+    h.bayou_ok(&h.host_repo, &["burn", "works"]);
 }
 
 /// Change a file only through a memory map, which updates no timestamp until it is flushed.
@@ -824,7 +994,7 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
         expected_reboot_sha
     );
 
-    // 6. Fork with stacked ASIF shadows + busy mount refusal vs forced termination with bounded exit!
+    // 6. Fork with stacked ASIF shadows
     let ws_parent = h.new_ws("parent-ws");
     fs::write(ws_parent.join("checkpoint.txt"), "shared-state\n").unwrap();
     let ws_child =
@@ -844,27 +1014,10 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
         "child"
     );
 
-    // Clean up parent first; spawn a sleeper in child to verify busy refusal (exit 6) & forced kill!
+    // Clean up parent first. The child must work without it.
     h.bayou_ok(&h.host_repo, &["burn", "parent-ws", "--force"]);
-    let mut sleeper = Command::new("/bin/sleep")
-        .arg("60")
-        .current_dir(&ws_child)
-        .spawn()
-        .unwrap();
-    std::thread::sleep(Duration::from_millis(150));
-
-    let busy_json = h.bayou_err_json(&h.host_repo, &["burn", "child-ws"], 6);
-    assert_eq!(busy_json["error"]["kind"], "busy_workspace");
-
-    let t0 = Instant::now();
+    assert!(ws_child.join("checkpoint.txt").exists());
     h.bayou_ok(&h.host_repo, &["burn", "child-ws", "--force"]);
-    let wait_status = sleeper.wait().unwrap();
-    assert!(
-        t0.elapsed() < Duration::from_secs(5),
-        "sleeper should have been terminated promptly, took {:?}",
-        t0.elapsed()
-    );
-    assert!(!wait_status.success(), "sleeper should exit via signal");
     assert!(!ws_child.exists());
 
     // 7. Stacked sync + persisted warm_cmd (with overlapping `bayou gc` invoked live during sync

@@ -116,7 +116,7 @@ pub enum Commands {
         #[command(flatten)]
         spawn: SpawnArgs,
 
-        /// Burn the workspace even if uncommitted changes, unpushed commits, or stray processes remain
+        /// Burn the workspace even if uncommitted changes or unpushed commits remain
         #[arg(short, long)]
         force: bool,
 
@@ -171,7 +171,7 @@ pub enum Commands {
         #[arg(short, long)]
         repo: Option<String>,
 
-        /// Discard uncommitted changes, unpushed commits, and terminate open processes
+        /// Discard uncommitted changes and unpushed commits (never stops programs using the workspace)
         #[arg(short, long)]
         force: bool,
 
@@ -294,9 +294,12 @@ pub enum Commands {
     #[command(name = "__refill-spares", hide = true)]
     RefillSpares { repo: String },
 
-    /// Internal helper started in the background to eject a burned workspace
+    /// Internal helper started in the background to eject a volume nothing refers to any more
     #[command(name = "__eject", hide = true)]
-    Eject { image: PathBuf, shadow: PathBuf },
+    Eject {
+        base_image: PathBuf,
+        top_shadow: PathBuf,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -438,11 +441,10 @@ fn print_error(err: &anyhow::Error, ui: &Palette) {
             eprintln!("  {} {}", ui.branch(), ui.hint(hint));
         }
         Some(BayouError::BusyWorkspace { name, detail }) => {
-            eprintln!("{} {} is busy ({detail})", ui.err(), ui.ws_key(name));
+            eprintln!("{} {} is {detail}", ui.err(), ui.ws_key(name));
             eprintln!(
-                "  {} close open shells/editors or pass {}",
-                ui.branch(),
-                ui.cyan("--force")
+                "  {} close what is using it, or leave its folder, then try again",
+                ui.branch()
             );
         }
         Some(BayouError::UnmountedWorkspace { name }) => {
@@ -585,12 +587,22 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     err_ui.ws_key(&res.workspace_key),
                     err_ui.path(&res.mount_point)
                 );
+                let hint = if res.in_use {
+                    format!(
+                        "close that, then run {}",
+                        err_ui.cyan(&format!("bayou burn {}", res.workspace_key))
+                    )
+                } else {
+                    format!(
+                        "run {} or {}",
+                        err_ui.cyan(&format!("bayou push {}", res.workspace_key)),
+                        err_ui.cyan(&format!("bayou burn {} --force", res.workspace_key))
+                    )
+                };
                 eprintln!(
-                    "  {} {} - run {} or {}",
+                    "  {} {} - {hint}",
                     err_ui.branch(),
-                    err_ui.yellow(reason),
-                    err_ui.cyan(&format!("bayou push {}", res.workspace_key)),
-                    err_ui.cyan(&format!("bayou burn {} --force", res.workspace_key))
+                    err_ui.yellow(reason)
                 );
             }
             Ok(ExitCode::from(
@@ -1158,13 +1170,7 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                         eprintln!("{} {err}", err_ui.warn());
                         Ok(ExitCode::SUCCESS)
                     }
-                    Err(
-                        BayouError::DirtyWorkspace { name, reason, .. }
-                        | BayouError::BusyWorkspace {
-                            name,
-                            detail: reason,
-                        },
-                    ) => {
+                    Err(BayouError::DirtyWorkspace { name, reason, .. }) => {
                         eprintln!(
                             "{} Kept {}{}{} - run {} to discard",
                             err_ui.warn(),
@@ -1172,6 +1178,17 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                             err_ui.sep(),
                             err_ui.yellow(&reason),
                             err_ui.cyan(&format!("bayou burn {name} --force"))
+                        );
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(BayouError::BusyWorkspace { name, detail }) => {
+                        eprintln!(
+                            "{} Kept {}{}{} - close that, then run {}",
+                            err_ui.warn(),
+                            err_ui.ws_key(&name),
+                            err_ui.sep(),
+                            err_ui.yellow(&detail),
+                            err_ui.cyan(&format!("bayou burn {name}"))
                         );
                         Ok(ExitCode::SUCCESS)
                     }
@@ -1190,16 +1207,20 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
 
-        Commands::Eject { image, shadow } => {
-            let backing = ExpectedBacking::workspace(image, shadow);
-            // The workspace's record is gone, so nothing else will eject this later.
-            let mut retries = 0..2;
-            while let Err(error) = engine.backend.eject(&backing, true) {
-                if retries.next().is_none() {
-                    return Err(error.into());
+        Commands::Eject {
+            base_image,
+            top_shadow,
+        } => {
+            let backing = ExpectedBacking::workspace(base_image, top_shadow);
+            // Its record is gone, so nothing else will eject it. Wait up to a day for what uses it.
+            let waits = std::iter::repeat_n(1, 60).chain(std::iter::repeat_n(30, 2880));
+            for seconds in waits {
+                if engine.backend.eject(&backing).is_ok() {
+                    return Ok(ExitCode::SUCCESS);
                 }
-                std::thread::sleep(Duration::from_secs(1));
+                std::thread::sleep(Duration::from_secs(seconds));
             }
+            engine.backend.eject(&backing)?;
             Ok(ExitCode::SUCCESS)
         }
     }
@@ -1220,11 +1241,15 @@ fn start_refill(paths: &BayouPaths, repo: &str) {
 }
 
 fn start_eject(backing: &ExpectedBacking) -> io::Result<()> {
-    let shadow = backing.top_shadow.as_deref().map(std::path::absolute);
+    // A path that is used again could be another volume's by the time this runs.
+    let shadow = backing
+        .top_shadow
+        .as_deref()
+        .ok_or_else(|| io::Error::other("only a volume with its own shadow is ejected later"))?;
     background_command()?
         .arg("__eject")
         .arg(std::path::absolute(&backing.base_image)?)
-        .args(shadow.transpose()?)
+        .arg(std::path::absolute(shadow)?)
         .spawn()
         .map(drop)
 }

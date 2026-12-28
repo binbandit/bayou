@@ -12,7 +12,8 @@ use std::time::Duration;
 use plist::{Dictionary, Value};
 
 use crate::backend::{
-    AttachSpec, AttachedVolume, ExpectedBacking, FrozenMountHandle, MountStatus, StorageBackend,
+    AttachSpec, AttachedVolume, ExpectedBacking, FrozenMountHandle, MountStatus, OpenProcess,
+    StorageBackend, in_use_by,
 };
 use crate::error::{BayouError, Result};
 use crate::fast_git::{self, ne_i32, ne_i64, ne_u32};
@@ -133,8 +134,8 @@ impl StorageBackend for AsifShadowBackend {
             mount_apfs_device(volume, &spec.mount_point, spec.read_only)
         };
         mount().inspect_err(|_| {
-            let backing = ExpectedBacking::from_attach_spec(spec);
-            let _ = detach_target(OsStr::new(&disk.whole), &backing, None, true);
+            // Looks the disk up again, because its number may be another disk's by now.
+            let _ = self.eject(&ExpectedBacking::from_attach_spec(spec));
             let _ = fs::remove_dir(&spec.mount_point);
         })?;
         Ok(AttachedVolume {
@@ -157,9 +158,11 @@ impl StorageBackend for AsifShadowBackend {
         Ok(())
     }
 
-    fn eject(&self, expected: &ExpectedBacking, force: bool) -> Result<()> {
+    fn eject(&self, expected: &ExpectedBacking) -> Result<()> {
         match attached_disk(expected)? {
-            Some(disk) => detach_target(OsStr::new(&disk), expected, None, force),
+            Some(disk) => {
+                detach_image(OsStr::new(&disk), expected).map_err(in_use_according_to_macos)
+            }
             None => Ok(()),
         }
     }
@@ -168,45 +171,32 @@ impl StorageBackend for AsifShadowBackend {
         statfs_mount_device(mount_point)
     }
 
-    fn force_unmount(&self, device: &str, mount_point: &Path) -> Result<()> {
-        // Read before checking the device, so nothing mounted here later is mistaken for it.
-        let dev = mounted_dev(mount_point);
-        if still_mounted(device, mount_point)? && unmount_path(mount_point, false).is_err() {
-            if let Some(dev) = dev {
-                terminate_open_processes(mount_point, dev);
-            }
-            if still_mounted(device, mount_point)? && unmount_path(mount_point, false).is_err() {
-                unmount_path(mount_point, true)?;
-            }
-        }
+    fn unmount(&self, device: &str, mount_point: &Path) -> Result<()> {
+        unmount_if_idle(device, mount_point)?;
         let _ = fs::remove_dir(mount_point);
         Ok(())
     }
 
-    fn detach(
-        &self,
-        expected: &ExpectedBacking,
-        mount_point: &Path,
-        kill_open_processes: bool,
-        force: bool,
-    ) -> Result<()> {
+    fn detach(&self, expected: &ExpectedBacking, mount_point: &Path) -> Result<()> {
         // Never trust a persisted `/dev/diskN` identifier: macOS reassigns disk numbers across
         // ejects and reboots. Verify the exact backing image and shadow layer currently mounted at
-        // `mount_point` via `hdiutil info -plist` before signaling processes or ejecting.
-        if !check_mount_boundary(mount_point)? {
-            let _ = fs::remove_dir(mount_point);
-            return Ok(());
+        // `mount_point` via `hdiutil info -plist` before ejecting.
+        if check_mount_boundary(mount_point)? {
+            let target = verify_expected_mounted_disk(mount_point, expected)?;
+            detach_image(&target, expected).map_err(|error| {
+                in_use_error(mount_point).unwrap_or_else(|| in_use_according_to_macos(error))
+            })?;
+            // `hdiutil` can leave an image out of its list, which looks like one that is gone.
+            if check_mount_boundary(mount_point)? {
+                return Err(BayouError::Backend(format!(
+                    "could not detach {}: it is still mounted",
+                    mount_point.display()
+                )));
+            }
+        } else {
+            // It may have been moved to another path, where something can still write to it.
+            self.eject(expected)?;
         }
-
-        // Read the device before verifying it, so nothing mounted here later is mistaken for it.
-        let kill_users_of = mounted_dev(mount_point).filter(|_| kill_open_processes);
-        let target = verify_expected_mounted_disk(mount_point, expected)?;
-        detach_target(
-            &target,
-            expected,
-            kill_users_of.map(|dev| (mount_point, dev)),
-            force,
-        )?;
         let _ = fs::remove_dir(mount_point);
         Ok(())
     }
@@ -279,13 +269,9 @@ impl StorageBackend for AsifShadowBackend {
         }
     }
 
-    fn open_processes(&self, mount_point: &Path) -> Vec<u32> {
-        mounted_dev(mount_point)
-            .map(list_non_ancestor_open_pids)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|p| u32::try_from(p).ok())
-            .collect()
+    fn open_processes(&self, mount_point: &Path) -> Vec<OpenProcess> {
+        let pids = mounted_dev(mount_point).map(pids_with_open_files);
+        user_programs(pids.unwrap_or_default())
     }
 
     fn mount_statuses(&self, mounts: &[(&Path, ExpectedBacking)]) -> Vec<Result<MountStatus>> {
@@ -390,57 +376,14 @@ impl StorageBackend for AsifShadowBackend {
         mount_point: &Path,
         inspect_mount: &Path,
     ) -> Result<Option<FrozenMountHandle>> {
-        if !still_mounted(device, mount_point)? {
+        if !unmount_if_idle(device, mount_point)? {
             return Ok(None);
-        }
-
-        // Cleanly unmount the live APFS volume WITHOUT detaching the underlying ASIF disk device.
-        // Never use MNT_FORCE here so any process holding an open FD causes a clean EBUSY failure.
-        // If raw `unmount(2)` reports transient EBUSY right after attach (e.g. macOS `fseventsd`
-        // probing `.metadata_never_index`), check user PIDs first and then coordinate cleanly via
-        // `diskutil unmount` (which asks system daemons to release without detaching `/dev/diskN`).
-        if let Err(err) = unmount_path(mount_point, false) {
-            if err.raw_os_error() == Some(libc::EBUSY) {
-                // Check both fast libproc (cwd/open FDs) and lsof (which also detects mmap'd
-                // regions and executing binaries with closed FDs) on the EBUSY path.
-                let mut busy = mounted_dev(mount_point)
-                    .map(list_non_ancestor_open_pids)
-                    .unwrap_or_default();
-                if busy.is_empty() {
-                    busy = list_non_ancestor_lsof_pids(mount_point);
-                }
-                if !busy.is_empty() {
-                    return Err(BayouError::BusyWorkspace {
-                        name: mount_point.display().to_string(),
-                        detail: format!(
-                            "active process(es) {:?} still have open files in {}",
-                            busy,
-                            mount_point.display()
-                        ),
-                    });
-                }
-                // Finding the processes can take a while.
-                if !still_mounted(device, mount_point)? {
-                    return Ok(None);
-                }
-                run(Command::new(DISKUTIL).arg("unmount").arg(mount_point)).map_err(|e| {
-                    BayouError::Backend(format!(
-                        "could not cleanly unmount {} for frozen verification: {e}",
-                        mount_point.display()
-                    ))
-                })?;
-            } else {
-                return Err(BayouError::Backend(format!(
-                    "could not cleanly unmount {} for frozen verification: {err}",
-                    mount_point.display()
-                )));
-            }
         }
 
         if let Err(err) = mount_apfs_device(device, inspect_mount, true) {
             let _ = fs::remove_dir(inspect_mount);
             if mount_apfs_device(device, mount_point, false).is_err() {
-                let _ = self.eject(expected, true);
+                let _ = self.eject(expected);
                 let _ = fs::remove_dir(mount_point);
             }
             return Err(err);
@@ -455,8 +398,9 @@ impl StorageBackend for AsifShadowBackend {
     }
 
     fn release_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
-        unmount_path(&handle.inspect_mount, false)
-            .or_else(|_| unmount_path(&handle.inspect_mount, true))?;
+        // It has been checked and nothing can write to it. If a system service is still looking at
+        // it, `eject` unmounts it.
+        let _ = unmount_if_idle(&handle.slice_dev, &handle.inspect_mount);
         let _ = fs::remove_dir(&handle.inspect_mount);
         let _ = fs::remove_dir(&handle.original_mount);
         Ok(())
@@ -467,11 +411,12 @@ impl StorageBackend for AsifShadowBackend {
         handle: FrozenMountHandle,
         restore_spec: &AttachSpec,
     ) -> Result<Option<String>> {
-        unmount_and_remove(&handle.inspect_mount);
+        let _ = unmount_if_idle(&handle.slice_dev, &handle.inspect_mount);
+        let _ = fs::remove_dir(&handle.inspect_mount);
         if mount_apfs_device(&handle.slice_dev, &handle.original_mount, false).is_ok() {
             return Ok(None);
         }
-        let _ = self.eject(&handle.backing, true);
+        let _ = self.eject(&handle.backing);
         let restored = self.attach(restore_spec)?;
         Ok(Some(restored.device))
     }
@@ -482,21 +427,53 @@ fn c_path(path: &Path) -> io::Result<CString> {
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "NUL byte in path"))
 }
 
-fn unmount_path(mount_point: &Path, force: bool) -> io::Result<()> {
+/// Unmount a volume without forcing it, so this fails with `EBUSY` while anything uses it.
+fn unmount_path(mount_point: &Path) -> io::Result<()> {
     let path = c_path(mount_point)?;
-    let flags = if force { libc::MNT_FORCE } else { 0 };
     // SAFETY: `path` is a valid NUL-terminated path.
-    if unsafe { libc::unmount(path.as_ptr(), flags) } != 0 {
+    if unsafe { libc::unmount(path.as_ptr(), 0) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-fn unmount_and_remove(mount_point: &Path) {
-    if unmount_path(mount_point, false).is_err() {
-        let _ = unmount_path(mount_point, true);
+/// How often to ask macOS to unmount a volume when it refuses without naming a program. Its disk
+/// service takes a moment to hear of a new volume, and can't ask anything to let go of it until then.
+const UNMOUNT_ATTEMPTS: usize = 3;
+
+/// Unmount `device`, or say what is using it. Returns whether it was still mounted.
+fn unmount_if_idle(device: &str, mount_point: &Path) -> Result<bool> {
+    let mut attempt = 1;
+    loop {
+        if !still_mounted(device, mount_point)? {
+            return Ok(false);
+        }
+        let Err(error) = unmount_path(mount_point) else {
+            return Ok(true);
+        };
+        if error.raw_os_error() != Some(libc::EBUSY) {
+            return Err(BayouError::Backend(format!(
+                "could not unmount {}: {error}",
+                mount_point.display()
+            )));
+        }
+        if let Some(error) = in_use_error(mount_point) {
+            return Err(error);
+        }
+        // A system service such as `fseventsd` may be looking at it. `diskutil` asks those to let go.
+        // Finding the processes can take a while, so check the volume again first.
+        if !still_mounted(device, mount_point)? {
+            return Ok(false);
+        }
+        let Err(error) = run(Command::new(DISKUTIL).arg("unmount").arg(mount_point)) else {
+            return Ok(true);
+        };
+        if attempt == UNMOUNT_ATTEMPTS || dissenter(&error).is_some() {
+            return Err(in_use_according_to_macos(error));
+        }
+        attempt += 1;
+        thread::sleep(Duration::from_millis(100));
     }
-    let _ = fs::remove_dir(mount_point);
 }
 
 fn mount_apfs_device(slice_dev: &str, mount_point: &Path, read_only: bool) -> Result<()> {
@@ -518,36 +495,80 @@ fn mount_apfs_device(slice_dev: &str, mount_point: &Path, read_only: bool) -> Re
     Ok(())
 }
 
-/// Try fast `hdiutil detach` first (~100ms vs ~400ms for `diskutil eject`). Only signal processes
-/// using the volume (`kill_users_of`) or escalate to `-force` if the initial detach fails.
+/// Detach an image without forcing it: macOS refuses while anything uses its volume.
+fn detach_image(disk: &OsStr, expected: &ExpectedBacking) -> Result<()> {
+    detach_with(
+        disk,
+        |program, action, disk| run(Command::new(program).arg(action).arg(disk)).map(drop),
+        || attached_disk(expected),
+    )
+}
+
+/// `hdiutil` is quicker (~100ms vs ~400ms), but only `diskutil` asks system services to let go.
 ///
-/// macOS reuses disk numbers, so every retry looks the image up again: `target` may have been
+/// macOS reuses disk numbers, so look the image up again before every other try: `disk` may have been
 /// ejected by someone else and its number given to another disk.
-fn detach_target(
-    target: &OsStr,
-    expected: &ExpectedBacking,
-    kill_users_of: Option<(&Path, u32)>,
-    force: bool,
+fn detach_with(
+    disk: &OsStr,
+    detach: impl Fn(&str, &str, &OsStr) -> Result<()>,
+    look_up: impl Fn() -> Result<Option<String>>,
 ) -> Result<()> {
-    if run(Command::new(HDIUTIL).arg("detach").arg(target)).is_ok() {
-        return Ok(());
-    }
-    let retry = |program: &str, args: &[&str]| match attached_disk(expected)? {
-        Some(disk) => run(Command::new(program).args(args).arg(disk)).map(drop),
-        None => Ok(()),
-    };
-    if let Some((mount_point, dev)) = kill_users_of {
-        terminate_open_processes(mount_point, dev);
-        if retry(HDIUTIL, &["detach"]).is_ok() {
-            return Ok(());
+    let mut result = detach(HDIUTIL, "detach", disk);
+    for _ in 1..UNMOUNT_ATTEMPTS {
+        match &result {
+            Err(error) if dissenter(error).is_none() => {}
+            _ => break,
+        }
+        let mut found = look_up()?;
+        if found.is_none() {
+            // It can be missing from the list while other images come and go, so don't call one that
+            // just refused gone too soon.
+            thread::sleep(Duration::from_millis(200));
+            found = look_up()?;
+        }
+        match found {
+            Some(disk) => result = detach(DISKUTIL, "eject", OsStr::new(&disk)),
+            None => return Ok(()),
         }
     }
-    if force && retry(HDIUTIL, &["detach", "-force"]).is_ok() {
-        return Ok(());
-    }
-    match retry(DISKUTIL, &["eject"]) {
-        Err(_) if force => retry(DISKUTIL, &["eject", "force"]),
-        result => result,
+    result
+}
+
+/// Name what is using the volume at `mount_point`, if anything of the user's is.
+fn in_use_error(mount_point: &Path) -> Option<BayouError> {
+    let processes = user_programs(processes_using_volume(
+        mount_point,
+        mounted_dev(mount_point)?,
+    ));
+    (!processes.is_empty()).then(|| BayouError::BusyWorkspace {
+        name: mount_point.display().to_string(),
+        detail: in_use_by(&processes),
+    })
+}
+
+/// The process that kept `diskutil` from unmounting a volume, which can be one we can't see.
+fn dissenter(error: &BayouError) -> Option<&str> {
+    let BayouError::CommandFailed { stderr, .. } = error else {
+        return None;
+    };
+    stderr.split_once("dissented by ")?.1.lines().next()
+}
+
+/// Turn a refusal to unmount or eject a volume into one that says what is using it, if macOS does.
+fn in_use_according_to_macos(error: BayouError) -> BayouError {
+    let detail = match (dissenter(&error), &error) {
+        (Some(process), _) => format!("in use by {process}"),
+        (None, BayouError::CommandFailed { stderr, .. }) => {
+            format!(
+                "still in use ({})",
+                stderr.lines().last().unwrap_or_default()
+            )
+        }
+        _ => return error,
+    };
+    BayouError::BusyWorkspace {
+        name: "volume".to_owned(),
+        detail,
     }
 }
 
@@ -732,16 +753,14 @@ impl AttachedImageInfo {
     }
 }
 
+/// Resolve the links in as much of a path as still exists. An attached image's file, and the folders
+/// it was in, may have been deleted.
 fn normalize_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(canon_parent) = fs::canonicalize(parent)
-    {
-        return canon_parent.join(name);
-    }
-    path.to_path_buf()
+    let resolved = path.ancestors().find_map(|existing| {
+        let rest = path.strip_prefix(existing).ok()?;
+        Some(fs::canonicalize(existing).ok()?.join(rest))
+    });
+    resolved.unwrap_or_else(|| path.to_path_buf())
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {
@@ -985,7 +1004,6 @@ const PROC_PIDVNODEPATHINFO: libc::c_int = 9;
 const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
 const PROX_FDTYPE_VNODE: u32 = 1;
 const SIZEOF_PROC_BSDINFO: usize = 136;
-const OFF_BSD_PPID: usize = 16;
 const OFF_BSD_UID: usize = 20;
 const SIZEOF_PROC_VNODEPATHINFO: usize = 2352;
 const OFF_VPI_CDIR_DEV: usize = 0;
@@ -993,7 +1011,7 @@ const OFF_VPI_RDIR_DEV: usize = 1176;
 const SIZEOF_VNODE_FDINFOWITHPATH: usize = 1200;
 const OFF_FDVPI_DEV: usize = 24;
 
-fn read_pid_bsd_info(pid: libc::pid_t) -> Option<(libc::pid_t, u32)> {
+fn read_pid_uid(pid: libc::pid_t) -> Option<u32> {
     let mut buf = [0u8; SIZEOF_PROC_BSDINFO];
     // SAFETY: `buf` matches `sizeof(struct proc_bsdinfo)`.
     let n = unsafe {
@@ -1005,32 +1023,44 @@ fn read_pid_bsd_info(pid: libc::pid_t) -> Option<(libc::pid_t, u32)> {
             buf.len() as libc::c_int,
         )
     };
-    if n < SIZEOF_PROC_BSDINFO as libc::c_int {
-        return None;
-    }
-    Some((
-        ne_u32(&buf, OFF_BSD_PPID) as libc::pid_t,
-        ne_u32(&buf, OFF_BSD_UID),
-    ))
+    (n >= SIZEOF_PROC_BSDINFO as libc::c_int).then(|| ne_u32(&buf, OFF_BSD_UID))
 }
 
-fn ancestor_pids() -> Vec<libc::pid_t> {
-    let mut ancestors = Vec::new();
-    let mut cur = std::process::id() as libc::pid_t;
-    for _ in 0..64 {
-        if cur <= 1 || ancestors.contains(&cur) {
-            break;
-        }
-        ancestors.push(cur);
-        let Some((ppid, _)) = read_pid_bsd_info(cur) else {
-            break;
-        };
-        if ppid == cur {
-            break;
-        }
-        cur = ppid;
+/// Leave out parts of macOS, such as Finder or Spotlight. Those let go of a volume when `diskutil`
+/// asks, and if one doesn't, `diskutil` names it.
+fn user_programs(pids: Vec<libc::pid_t>) -> Vec<OpenProcess> {
+    let is_system_service = |pid: &libc::pid_t| {
+        pid_path(*pid).is_some_and(|path| {
+            path.starts_with("/System/Library") || path.starts_with("/usr/libexec")
+        })
+    };
+    pids.into_iter()
+        .filter(|pid| !is_system_service(pid))
+        .map(open_process)
+        .collect()
+}
+
+fn pid_path(pid: libc::pid_t) -> Option<PathBuf> {
+    let mut buf = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: `buf` is writable for the length passed.
+    let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let len = usize::try_from(len).ok().filter(|len| *len > 0)?;
+    Some(PathBuf::from(OsStr::from_bytes(&buf[..len])))
+}
+
+fn open_process(pid: libc::pid_t) -> OpenProcess {
+    let mut buf = [0u8; 64];
+    // SAFETY: `buf` is writable for the length passed.
+    let len = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    let name = String::from_utf8_lossy(&buf[..usize::try_from(len).unwrap_or(0)]).into_owned();
+    OpenProcess {
+        pid: pid.unsigned_abs(),
+        name: if name.is_empty() {
+            "another program".to_owned()
+        } else {
+            name
+        },
     }
-    ancestors
 }
 
 fn pid_uses_mount_dev(pid: libc::pid_t, target_dev: u32, fd_buf: &mut Vec<u8>) -> bool {
@@ -1100,7 +1130,7 @@ fn pid_uses_mount_dev(pid: libc::pid_t, target_dev: u32, fd_buf: &mut Vec<u8>) -
     false
 }
 
-fn list_non_ancestor_open_pids(target_dev: u32) -> Vec<libc::pid_t> {
+fn pids_with_open_files(target_dev: u32) -> Vec<libc::pid_t> {
     // SAFETY: Querying process count with null buffer is documented libproc usage.
     let est = unsafe { proc_listallpids(std::ptr::null_mut(), 0) };
     if est <= 0 {
@@ -1119,23 +1149,14 @@ fn list_non_ancestor_open_pids(target_dev: u32) -> Vec<libc::pid_t> {
     }
     pids_raw.truncate(count as usize);
 
-    let ancestors = ancestor_pids();
     // SAFETY: `geteuid` is always safe.
     let my_euid = unsafe { libc::geteuid() };
     let mut fd_buf = vec![0u8; 4096];
     let mut matched = Vec::new();
 
     for pid in pids_raw {
-        if pid <= 1 || ancestors.contains(&pid) {
+        if pid <= 1 || (my_euid != 0 && read_pid_uid(pid) != Some(my_euid)) {
             continue;
-        }
-        if my_euid != 0 {
-            let Some((_, uid)) = read_pid_bsd_info(pid) else {
-                continue;
-            };
-            if uid != my_euid {
-                continue;
-            }
         }
         if pid_uses_mount_dev(pid, target_dev, &mut fd_buf) {
             matched.push(pid);
@@ -1147,7 +1168,7 @@ fn list_non_ancestor_open_pids(target_dev: u32) -> Vec<libc::pid_t> {
     matched
 }
 
-fn list_non_ancestor_lsof_pids(mount_point: &Path) -> Vec<libc::pid_t> {
+fn pids_from_lsof(mount_point: &Path) -> Vec<libc::pid_t> {
     let Ok(output) = Command::new("/usr/sbin/lsof")
         .args(["-t", "+f", "--"])
         .arg(mount_point)
@@ -1155,12 +1176,11 @@ fn list_non_ancestor_lsof_pids(mount_point: &Path) -> Vec<libc::pid_t> {
     else {
         return Vec::new();
     };
-    let ancestors = ancestor_pids();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let mut pids: Vec<libc::pid_t> = stdout
         .lines()
         .filter_map(|line| line.trim().parse().ok())
-        .filter(|&pid| pid > 1 && !ancestors.contains(&pid))
+        .filter(|&pid| pid > 1)
         .collect();
     pids.sort_unstable();
     pids.dedup();
@@ -1170,10 +1190,9 @@ fn list_non_ancestor_lsof_pids(mount_point: &Path) -> Vec<libc::pid_t> {
 /// The processes using the volume `dev`, or none once it is no longer mounted at `mount_point`. The
 /// folder left there is on the main disk, which nearly every process uses.
 fn processes_using_volume(mount_point: &Path, dev: u32) -> Vec<libc::pid_t> {
-    let mut pids = list_non_ancestor_open_pids(dev);
-    // Also query `lsof` on the rare busy-detach path so processes holding executing binaries or
-    // mmap regions without open FDs still receive SIGTERM before a forced detach.
-    pids.extend(list_non_ancestor_lsof_pids(mount_point));
+    let mut pids = pids_with_open_files(dev);
+    // `lsof` also finds programs that only run from the volume or map a file on it.
+    pids.extend(pids_from_lsof(mount_point));
     pids.sort_unstable();
     pids.dedup();
     // Look last, because the volume can go away while its processes are being listed.
@@ -1181,30 +1200,6 @@ fn processes_using_volume(mount_point: &Path, dev: u32) -> Vec<libc::pid_t> {
         pids.clear();
     }
     pids
-}
-
-fn terminate_open_processes(mount_point: &Path, dev: u32) {
-    let mut pids = processes_using_volume(mount_point, dev);
-    for &pid in &pids {
-        signal(pid, libc::SIGTERM);
-    }
-    for _ in 0..6 {
-        pids.retain(|&pid| signal(pid, 0));
-        if pids.is_empty() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-    for pid in pids {
-        if signal(pid, 0) {
-            signal(pid, libc::SIGKILL);
-        }
-    }
-}
-
-fn signal(pid: libc::pid_t, sig: libc::c_int) -> bool {
-    // SAFETY: Only individual, positive PIDs from lsof reach this function.
-    unsafe { libc::kill(pid, sig) == 0 }
 }
 
 fn timespecs(meta: &fs::Metadata) -> [libc::timespec; 2] {
@@ -1378,6 +1373,7 @@ fn set_path_times_nofollow(path: &Path, times: [libc::timespec; 2]) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use tempfile::TempDir;
 
     #[test]
@@ -1556,9 +1552,8 @@ mod tests {
         assert!(!still_mounted(&device, dir.path()).unwrap());
     }
 
-    /// Only lists processes. Never signal them here: if this check broke, that would stop every
-    /// program on the machine running the test.
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "stops the program it started")]
     fn no_process_is_blamed_for_a_volume_that_is_gone() {
         let left_behind = TempDir::new().unwrap();
         let main_disk = fs::metadata(left_behind.path()).unwrap().dev() as u32;
@@ -1567,13 +1562,118 @@ mod tests {
             .current_dir(left_behind.path())
             .spawn()
             .unwrap();
-        let on_main_disk = list_non_ancestor_open_pids(main_disk);
+        let on_main_disk = pids_with_open_files(main_disk);
         let blamed = processes_using_volume(left_behind.path(), main_disk);
         unrelated.kill().unwrap();
         unrelated.wait().unwrap();
 
         assert!(on_main_disk.contains(&(unrelated.id() as libc::pid_t)));
         assert!(blamed.is_empty(), "{blamed:?}");
+    }
+
+    #[test]
+    fn a_failed_eject_never_reaches_a_disk_that_took_over_the_number() {
+        let disk4 = OsStr::new("/dev/disk4");
+        let calls = RefCell::new(Vec::new());
+        let refuse = |_: &str, action: &str, disk: &OsStr| {
+            calls
+                .borrow_mut()
+                .push(format!("{action} {}", disk.display()));
+            Err(refusal(
+                "hdiutil: couldn't unmount \"disk4\" - Resource busy",
+            ))
+        };
+
+        // The image was ejected by someone else, so /dev/disk4 can be anything by now.
+        detach_with(disk4, refuse, || Ok(None)).unwrap();
+        assert_eq!(calls.take(), ["detach /dev/disk4"]);
+
+        // It is attached under another number.
+        detach_with(disk4, refuse, || Ok(Some("/dev/disk7".into()))).unwrap_err();
+        assert_eq!(
+            calls.take(),
+            ["detach /dev/disk4", "eject /dev/disk7", "eject /dev/disk7"]
+        );
+
+        // Not knowing where it is means leaving everything alone.
+        detach_with(disk4, refuse, || Err(BayouError::Backend("no list".into()))).unwrap_err();
+        assert_eq!(calls.take(), ["detach /dev/disk4"]);
+    }
+
+    #[test]
+    fn detaching_follows_a_volume_that_was_moved_away() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let backend = AsifShadowBackend;
+        let base_image = tmp.path().join("base.asif");
+        backend
+            .create_blank_image(&base_image, "1g", "bayou-moved")
+            .unwrap();
+        let spec = AttachSpec {
+            base_image,
+            readonly_shadows: Vec::new(),
+            writable_shadow: None,
+            mount_point: tmp.path().join("mount"),
+            read_only: false,
+        };
+        let backing = ExpectedBacking::from_attach_spec(&spec);
+        backend.attach(&spec).unwrap();
+        let moved = tmp.path().join("moved");
+        fs::rename(&spec.mount_point, &moved).unwrap();
+
+        backend.detach(&backing, &spec.mount_point).unwrap();
+        assert!(!backend.is_mounted(&moved));
+        assert_eq!(attached_disk(&backing).unwrap(), None);
+    }
+
+    #[test]
+    fn an_image_is_recognised_after_its_folder_was_deleted() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let real = fs::canonicalize(tmp.path()).unwrap().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("link");
+        symlink(&real, &link).unwrap();
+        for gone in ["base.asif", "bases/repo/base.asif"] {
+            assert!(same_path(&link.join(gone), &real.join(gone)), "{gone}");
+            assert!(!same_path(&link.join(gone), &real.join("other/base.asif")));
+        }
+    }
+
+    fn refusal(stderr: &str) -> BayouError {
+        BayouError::CommandFailed {
+            cmd: "diskutil unmount".into(),
+            code: Some(1),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn a_refused_unmount_names_the_program_in_the_way() {
+        // What macOS 27.4 says for `diskutil eject`, for `diskutil unmount`, and for `diskutil unmount`
+        // on a volume that was mounted a moment ago.
+        for (stderr, expected) in [
+            (
+                "Unmount of disk4 failed: at least one volume could not be unmounted\n\
+                 Unmount was dissented by PID 87 (/bin/zsh)\nDissenter parent PPID 1 (/sbin/launchd)",
+                "in use by PID 87 (/bin/zsh)",
+            ),
+            (
+                "Volume bayou-app on disk4s1 failed to unmount: dissented by PID 87 (/bin/zsh)\n\
+                 Dissenter parent PPID 1 (/sbin/launchd)",
+                "in use by PID 87 (/bin/zsh)",
+            ),
+            (
+                "Unmount failed for /tmp/a",
+                "still in use (Unmount failed for /tmp/a)",
+            ),
+        ] {
+            let error = in_use_according_to_macos(refusal(stderr));
+            let BayouError::BusyWorkspace { detail, .. } = error else {
+                panic!("not reported as busy: {error}");
+            };
+            assert_eq!(detail, expected);
+        }
+        let other = in_use_according_to_macos(BayouError::Backend("no such disk".into()));
+        assert!(matches!(other, BayouError::Backend(_)));
     }
 
     #[test]

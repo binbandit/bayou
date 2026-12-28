@@ -56,7 +56,7 @@ bayou repos ls
 bayou repos remove <name> [--force]   # alias: rm
 ```
 
-- `-f, --force` - Also burn any active workspaces belonging to this repository before removing its base image and shadow store.
+- `-f, --force` - Also burn any active workspaces belonging to this repository before removing its base image and shadow store. If a program is using one of them, nothing is removed.
 
 ---
 
@@ -98,7 +98,7 @@ Spawn a workspace, inject its slot environment, run `<cmd...>` inside the mount,
 bayou run [name] [-r <repo>] [--ref <git-ref>] [--force] -- <cmd...>
 ```
 
-- `-f, --force` - Burn the workspace on exit even if uncommitted changes, unpushed commits, or stray processes remain.
+- `-f, --force` - Burn the workspace on exit even if uncommitted changes or unpushed commits remain.
 - When `--json` is set, child `stdout` is redirected to `stderr` so `stdout` stays valid JSON.
 
 ### `bayou fork [source]`
@@ -143,7 +143,7 @@ bayou burn --all-repos [--force]
 ```
 
 - `target` - Workspace name, full name (`repo/name`) or path (absolute, or starting with `./`). Omit it when inside the workspace. Inside a repository, a name only means that repository's workspace. A target always means the same workspace, so repeating a burn never burns a different one.
-- `-f, --force` - Discard uncommitted changes, unpushed commits, and terminate open processes.
+- `-f, --force` - Discard uncommitted changes and unpushed commits. Never stops [programs using the workspace](/docs/safety#programs-using-a-workspace).
 - `--save <branch>` - Fetch workspace `HEAD` into a local branch in the host repo before burning.
 - `--all` - Burn all active workspaces in the current (or `-r`) repository. Returns exit `3` if any dirty workspaces were skipped.
 - `--all-repos` - Burn all active workspaces across every registered repository.
@@ -242,4 +242,4 @@ When `--json` is enabled, any failure prints a structured object to `stdout`:
 | `3` | `dirty_workspace`, `unmounted_workspace` | Refused burn due to unsaved work or unmounted shadow (or `--all` skipped dirty workspaces) |
 | `4` | `repo_not_found`, `workspace_not_found` | Target repository or workspace does not exist |
 | `5` | `unsupported_platform` | macOS 26+ `diskutil image` ASIF support unavailable |
-| `6` | `busy_workspace` | Open processes still hold handles on the workspace mount |
+| `6` | `busy_workspace` | A program is still using the workspace. `--force` doesn't change this |

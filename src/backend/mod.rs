@@ -22,6 +22,27 @@ pub struct AttachedVolume {
     pub mount_point: PathBuf,
 }
 
+/// A program that is using a volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenProcess {
+    pub pid: u32,
+    pub name: String,
+}
+
+/// Name the programs using a volume, as in `in use by node (pid 412), zsh (pid 87)`.
+pub fn in_use_by(processes: &[OpenProcess]) -> String {
+    const SHOWN: usize = 5;
+    let mut names: Vec<String> = processes
+        .iter()
+        .take(SHOWN)
+        .map(|process| format!("{} (pid {})", process.name, process.pid))
+        .collect();
+    if processes.len() > SHOWN {
+        names.push(format!("{} more", processes.len() - SHOWN));
+    }
+    format!("in use by {}", names.join(", "))
+}
+
 /// Handle representing a live workspace mount that has been unmounted from its original path and
 /// remounted strictly read-only at a private `inspect_mount` without detaching the underlying
 /// block device. Callers must conclude with `release_frozen_mount` or `restore_frozen_mount`.
@@ -84,6 +105,9 @@ pub enum MountStatus {
 /// Platform storage backend abstraction.
 /// macOS 26+ uses `AsifShadowBackend` (`diskutil image` ASIF + stacked `--shadow`);
 /// Linux (`BtrfsBackend` / `OverlayFsBackend`) plugs into this same trait later.
+///
+/// A backend must never stop another program or take a volume away from one, whatever the user asked
+/// for. Unmounting a volume that is in use fails with `BusyWorkspace`, which names what is using it.
 pub trait StorageBackend: Send + Sync {
     /// Verify the current OS/tools support this backend.
     fn check_support(&self) -> Result<()>;
@@ -112,8 +136,8 @@ pub trait StorageBackend: Send + Sync {
     fn rename_mount(&self, from: &Path, to: &Path) -> Result<()>;
 
     /// Eject the image with this backing wherever it is mounted, or even if it is not. Succeeds if
-    /// it is not attached. Without `force`, fails if anything is using it.
-    fn eject(&self, expected: &ExpectedBacking, force: bool) -> Result<()>;
+    /// it is not attached.
+    fn eject(&self, expected: &ExpectedBacking) -> Result<()>;
 
     /// The device mounted at `mount_point`. Read it before checking `mount_status`: if that is still
     /// the device later on, it is the volume that was checked. `None` if the backend can't unmount a
@@ -122,9 +146,9 @@ pub trait StorageBackend: Send + Sync {
         None
     }
 
-    /// Unmount `device`, stopping whatever uses it, but leave its image attached for `eject`. Fails
-    /// if something else is mounted at `mount_point`, and succeeds if nothing is.
-    fn force_unmount(&self, _device: &str, mount_point: &Path) -> Result<()> {
+    /// Unmount `device` but leave its image attached for `eject`. Fails if something else is mounted at
+    /// `mount_point`, and succeeds if nothing is.
+    fn unmount(&self, _device: &str, mount_point: &Path) -> Result<()> {
         Err(BayouError::Backend(format!(
             "cannot unmount {} without detaching it",
             mount_point.display()
@@ -132,15 +156,7 @@ pub trait StorageBackend: Send + Sync {
     }
 
     /// Detach a mounted volume after verifying it is backed by `expected`.
-    /// When `kill_open_processes` is true, terminates processes holding open file handles under
-    /// `mount_point` first. Falls back to forced eject when `force` is true.
-    fn detach(
-        &self,
-        expected: &ExpectedBacking,
-        mount_point: &Path,
-        kill_open_processes: bool,
-        force: bool,
-    ) -> Result<()>;
+    fn detach(&self, expected: &ExpectedBacking, mount_point: &Path) -> Result<()>;
 
     /// Compact `base_image` plus an ordered chain of `shadows` into a single flattened image at
     /// `dest_image`, leaving `base_image` and all `shadows` untouched for active mounts.
@@ -166,8 +182,9 @@ pub trait StorageBackend: Send + Sync {
             .collect()
     }
 
-    /// Return non-ancestor PIDs currently holding open file handles on `mount_point`.
-    fn open_processes(&self, mount_point: &Path) -> Vec<u32>;
+    /// Programs with a file open or their working directory on the volume at `mount_point`, including
+    /// the shell Bayou was run from.
+    fn open_processes(&self, mount_point: &Path) -> Vec<OpenProcess>;
 
     /// Physical allocated bytes on disk (`st_blocks * 512`), or 0 if the file does not exist.
     fn physical_bytes(&self, path: &Path) -> u64;

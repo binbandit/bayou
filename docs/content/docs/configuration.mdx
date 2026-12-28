@@ -63,7 +63,7 @@ NEXT_PUBLIC_API_URL = "http://localhost:{{port}}/api"
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `warm_cmd` | `string` | `none` | Shell command run inside the base image during `bayou init` and `bayou sync` to warm dependencies or build caches. |
+| `warm_cmd` | `string` | `none` | Shell command run inside the base image during `bayou init` and `bayou sync` to warm dependencies or build caches. If it starts a background process, it has to stop it too: Bayou waits 10 seconds, then gives up and names the process. |
 | `base_branch` | `string` | Repo default branch | Remote branch tracked by `bayou sync`. |
 | `remote` | `string` | `"origin"` | Git remote tracked by `bayou init`, `bayou sync`, and `bayou push`. |
 | `image_size` | `string` | `"100g"` | Sparse ASIF logical max capacity (consumes 0 physical bytes until written). |

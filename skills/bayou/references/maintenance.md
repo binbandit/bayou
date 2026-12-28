@@ -58,7 +58,7 @@ Workspaces read Git objects from the host repository. While any exist, don't mov
 | Burn refuses over commits that were already published | Bayou only trusts what Git recorded. Run `git fetch <remote>` in the workspace, or fetch the branch in the host, then burn again. |
 | Burn refuses over a local tag | Ask whether it should be published. If so, push it, then run `git fetch --tags <remote>` in the host. Don't delete a tag you didn't create. |
 | `a fork of workspace ... was interrupted` | The file it names may hold the only copy of some work. The `--force` it suggests deletes that, and `gc --prune-unmounted` can too. Keep the workspace and show the user the message. |
-| Busy, but the listed processes are gone | Your shell is probably inside the workspace. Leave it and burn by key. |
+| Busy because of your own shell | It is inside the workspace. Leave it and burn by key. |
 | `mount point ... is occupied by a different volume` | Stop and show the user. Don't unmount it for them. |
 
 ## Remove Bayou

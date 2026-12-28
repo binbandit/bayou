@@ -5,10 +5,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use crate::backend::{AttachSpec, AttachedVolume, ExpectedBacking, MountStatus, StorageBackend};
+use crate::backend::{
+    AttachSpec, AttachedVolume, ExpectedBacking, MountStatus, OpenProcess, StorageBackend,
+    in_use_by,
+};
 use crate::config;
 use crate::error::{BayouError, Result};
 use crate::git;
@@ -25,12 +29,15 @@ pub struct BayouEngine<B: StorageBackend> {
     background: Option<Background>,
 }
 
+/// How long programs started by a warm command get to finish after it.
+const WARM_COMMAND_GRACE: Duration = Duration::from_secs(if cfg!(test) { 0 } else { 10 });
+
 /// Starts slow work without waiting for it.
 #[derive(Clone, Copy)]
 pub struct Background {
     /// Run `refill_spares` for a repository.
     pub refill: fn(&BayouPaths, &str),
-    /// Eject the image with this backing, by force if needed. Fails if it could not be started.
+    /// Eject the image with this backing once nothing uses it. Fails if it could not be started.
     pub eject: fn(&ExpectedBacking) -> std::io::Result<()>,
 }
 
@@ -167,6 +174,9 @@ pub struct RunResult {
     pub exit_code: i32,
     pub burned: bool,
     pub kept_reason: Option<String>,
+    /// Kept because a program is still using it, which `--force` does not change.
+    #[serde(skip)]
+    pub in_use: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -307,6 +317,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         }
 
         let seed_backing = ExpectedBacking::base_only(base_image.clone());
+        // Still here if an earlier warm command left a program running in it.
+        if self.backend.is_mounted(&seed_mount) {
+            self.detach_warmed(&seed_backing, &seed_mount)?;
+        }
         let mut attached_seed = false;
         let mut created_base = false;
         let mut created_index = false;
@@ -359,8 +373,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             )?;
             created_index = true;
 
-            self.backend
-                .detach(&seed_backing, &vol.mount_point, true, true)?;
+            self.detach_warmed(&seed_backing, &vol.mount_point)?;
             attached_seed = false;
             Ok((ran_warm, base_meta))
         })();
@@ -369,7 +382,9 @@ impl<B: StorageBackend> BayouEngine<B> {
             Ok(res) => res,
             Err(err) => {
                 if attached_seed {
-                    let _ = self.backend.detach(&seed_backing, &seed_mount, true, true);
+                    // If it is in use, the next `init` detaches it. A background eject could reach
+                    // that one's volume instead, because it uses the same path.
+                    let _ = self.backend.detach(&seed_backing, &seed_mount);
                 }
                 if created_base {
                     let _ = fs::remove_file(&base_image);
@@ -554,12 +569,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                 self.request_refill(&repo_snapshot, &effective);
                 return;
             }
-            let detached = self
-                .backend
-                .detach(&ws_backing, &vol.mount_point, true, true);
-            if detached.is_ok() {
-                let _ = fs::remove_file(&shadow_path);
-            }
+            self.discard_volume(&ws_backing, &vol.mount_point);
+            let _ = fs::remove_file(&shadow_path);
         };
         let (target_commit, pinned, git_config) = setup_res.inspect_err(|_| discard_volume())?;
 
@@ -878,7 +889,7 @@ impl<B: StorageBackend> BayouEngine<B> {
     /// Eject a spare wherever it is mounted, then delete it. Nothing using it is stopped: the error
     /// leaves it alone instead.
     fn discard_spare(&self, spare: &SpareRecord) -> Result<()> {
-        self.backend.eject(&spare.backing(), false)?;
+        self.backend.eject(&spare.backing())?;
         let _ = fs::remove_dir(&spare.mount_point);
         if file_exists_strict(&spare.shadow_path)? {
             fs::remove_file(&spare.shadow_path)?;
@@ -927,7 +938,9 @@ impl<B: StorageBackend> BayouEngine<B> {
                     )));
                 }
                 // Unmounting a volume leaves its image attached, and it can't be attached twice.
-                self.backend.eject(&updated.backing(), false)?;
+                self.backend
+                    .eject(&updated.backing())
+                    .map_err(|error| error.for_workspace(&key))?;
                 let vol = self.backend.attach(&updated.attach_spec())?;
                 updated.device = vol.device.clone();
                 if let Some(ws_mut) = guard.state.workspaces.get_mut(&key) {
@@ -1074,17 +1087,14 @@ impl<B: StorageBackend> BayouEngine<B> {
             if let Some(ref cmd) = warm_cmd {
                 run_shell_command(cmd, &vol.mount_point)?;
             }
-            self.backend
-                .detach(&sync_backing, &vol.mount_point, true, true)?;
+            self.detach_warmed(&sync_backing, &vol.mount_point)?;
             Ok(sync_meta)
         })();
 
         let sync_meta = match sync_res {
             Ok(meta) => meta,
             Err(err) => {
-                let _ = self
-                    .backend
-                    .detach(&sync_backing, &vol.mount_point, true, true);
+                self.discard_volume(&sync_backing, &vol.mount_point);
                 let _ = fs::remove_file(&layer_shadow);
                 let _ = fs::remove_file(&new_index);
                 return Err(err);
@@ -1262,12 +1272,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             .paths
             .workspace_shadow_path(&repo_name, &child_id, &instance_id);
 
-        // If bayou itself was launched from inside the source workspace, move our own CWD away so
-        // we don't block our own eject.
-        if path_starts_with_canon(&opts.cwd, &src_ws.mount_point) {
-            let _ = std::env::set_current_dir("/");
-        }
-
+        leave(&src_ws.mount_point);
         let src_backing = src_ws.backing();
         self.check_no_unfinished_fork(&src_ws)?;
         let shadow_exists = self.shadow_exists(&src_ws)?;
@@ -1283,36 +1288,20 @@ impl<B: StorageBackend> BayouEngine<B> {
                 )));
             }
             MountStatus::MountedExpected => {
-                // Refuse cleanly if any processes/editors/shells are holding open FDs on the source mount.
                 let open = self.backend.open_processes(&src_ws.mount_point);
-                let busy_pids = self.without_file_monitor(&src_ws.mount_point, open);
-                if !busy_pids.is_empty() {
-                    return Err(BayouError::BusyWorkspace {
-                        name: src_ws.key(),
-                        detail: format!(
-                            "open process(es) {:?} inside {} prevent checkpointing for fork",
-                            busy_pids,
-                            src_ws.mount_point.display()
-                        ),
-                    });
-                }
-
+                self.check_not_in_use(&src_ws, open)?;
                 self.backend
-                    .detach(&src_backing, &src_ws.mount_point, false, false)
-                    .map_err(|e| BayouError::BusyWorkspace {
-                        name: src_ws.key(),
-                        detail: format!(
-                            "could not unmount {} for checkpointing (close shells whose cwd is inside it): {e}",
-                            src_ws.mount_point.display()
-                        ),
-                    })?;
+                    .detach(&src_backing, &src_ws.mount_point)
+                    .map_err(|error| error.for_workspace(&src_key))?;
             }
             MountStatus::NotMounted => {
                 if !shadow_exists {
                     return Err(BayouError::UnmountedWorkspace { name: src_ws.key() });
                 }
                 // Never copy a shadow that is still in use at another path.
-                self.backend.eject(&src_backing, false)?;
+                self.backend
+                    .eject(&src_backing)
+                    .map_err(|error| error.for_workspace(&src_key))?;
             }
         }
 
@@ -1401,9 +1390,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             &format!("{repo_name}/ws-{child_id}"),
             &src_ws.base_commit,
         ) {
-            let _ = self
-                .backend
-                .detach(&child_backing, &child_vol.mount_point, true, true);
+            self.discard_volume(&child_backing, &child_vol.mount_point);
             let _ = fs::remove_file(&child_shadow);
             return Err(err);
         }
@@ -1418,9 +1405,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 &repo_snapshot.host_path,
                 &format!("{repo_name}/ws-{child_id}"),
             );
-            let _ = self
-                .backend
-                .detach(&child_backing, &child_vol.mount_point, true, true);
+            self.discard_volume(&child_backing, &child_vol.mount_point);
             let _ = fs::remove_file(&child_shadow);
             return Err(err);
         }
@@ -1558,7 +1543,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 if new_device != prev_device {
                     let _ = guard.save();
                 }
-                return Err(err);
+                return Err(err.for_workspace(&key));
             }
         };
 
@@ -1573,7 +1558,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 .background
                 .is_some_and(|background| (background.eject)(backing).is_ok())
         {
-            let _ = self.backend.eject(backing, true);
+            let _ = self.backend.eject(backing);
         }
         let shadow_deleted_bytes = res.reclaimed_bytes;
         let _ = fs::remove_file(&res.shadow_to_delete);
@@ -1611,21 +1596,61 @@ impl<B: StorageBackend> BayouEngine<B> {
         })
     }
 
-    /// Leave out Git's own file system monitor, by stopping it, from the processes keeping a
-    /// workspace in use. Only for a mount that is known to be the workspace's.
-    fn without_file_monitor(&self, mount_point: &Path, mut busy: Vec<u32>) -> Vec<u32> {
-        if busy.is_empty() || !git::stop_file_monitor(mount_point) {
-            return busy;
-        }
-        // It stops answering a little before it exits.
-        for _ in 0..20 {
-            busy = self.backend.open_processes(mount_point);
-            if busy.is_empty() {
-                break;
+    /// Detach a base volume once whatever its warm command left running in it has finished.
+    fn detach_warmed(&self, backing: &ExpectedBacking, mount_point: &Path) -> Result<()> {
+        let deadline = Instant::now() + WARM_COMMAND_GRACE;
+        loop {
+            let open = self.backend.open_processes(mount_point);
+            let users = if open.is_empty() {
+                match self.backend.detach(backing, mount_point) {
+                    Err(BayouError::BusyWorkspace { detail, .. }) => detail,
+                    result => return result,
+                }
+            } else {
+                in_use_by(&open)
+            };
+            if Instant::now() >= deadline {
+                return Err(BayouError::Config(format!(
+                    "the base image is still {users}; make sure the warm command stops everything it starts, then try again"
+                )));
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(50));
         }
-        busy
+    }
+
+    /// Detach a volume that nothing will refer to. If it is in use, that is left to the background,
+    /// so nothing else may ever be attached with the same backing.
+    fn discard_volume(&self, backing: &ExpectedBacking, mount_point: &Path) {
+        if self.backend.detach(backing, mount_point).is_err()
+            && let Some(background) = self.background
+        {
+            let _ = (background.eject)(backing);
+        }
+    }
+
+    /// Refuse to go on while a program is using a workspace, whatever the user asked for. Only for a
+    /// mount that is known to be the workspace's.
+    fn check_not_in_use(&self, ws: &WorkspaceRecord, mut open: Vec<OpenProcess>) -> Result<()> {
+        // Git starts a file system monitor by itself, which is nobody's work and stops when Git asks
+        // it to. Leave even that alone while something else is in the way.
+        let only_git = !open.is_empty() && open.iter().all(|process| process.name == "git");
+        if only_git && git::stop_file_monitor(&ws.mount_point) {
+            // It stops answering a little before it exits.
+            for _ in 0..20 {
+                open = self.backend.open_processes(&ws.mount_point);
+                if open.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if open.is_empty() {
+            return Ok(());
+        }
+        Err(BayouError::BusyWorkspace {
+            name: ws.key(),
+            detail: in_use_by(&open),
+        })
     }
 
     fn burn_workspace_locked(
@@ -1652,14 +1677,12 @@ impl<B: StorageBackend> BayouEngine<B> {
             self.check_no_unfinished_fork(&ws)?;
         }
         let shadow_exists = self.shadow_exists(&ws)?;
+        leave(&ws.mount_point);
         let device = self.backend.mounted_device(&ws.mount_point);
-        let (mount_status, busy) = std::thread::scope(|scope| {
-            let busy = scope.spawn(|| match force {
-                true => Vec::new(),
-                false => self.backend.open_processes(&ws.mount_point),
-            });
+        let (mount_status, open) = std::thread::scope(|scope| {
+            let open = scope.spawn(|| self.backend.open_processes(&ws.mount_point));
             let status = self.backend.mount_status(&ws.mount_point, &ws_backing);
-            (status, busy.join().unwrap())
+            (status, open.join().unwrap())
         });
 
         match mount_status? {
@@ -1670,19 +1693,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 )));
             }
             MountStatus::MountedExpected => {
-                // Check busy processes BEFORE inspection unless `--force` so we never SIGKILL an
-                // active editor/agent holding unsaved buffers on a clean mount.
-                let busy = self.without_file_monitor(&ws.mount_point, busy);
-                if !busy.is_empty() {
-                    return Err(BayouError::BusyWorkspace {
-                        name: key.to_string(),
-                        detail: format!(
-                            "active process(es) {:?} still have open files in {}",
-                            busy,
-                            ws.mount_point.display()
-                        ),
-                    });
-                }
+                self.check_not_in_use(&ws, open)?;
 
                 // Capture APFS volume_modtime BEFORE running live Git inspection so any write that
                 // lands during or after inspection strictly advances `frozen_vol_modtime` and
@@ -1730,7 +1741,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 let mut fallback_vol_modtime = live_vol_modtime;
                 let device = device.filter(|_| save_branch.is_none());
                 if let Some(device) = device.as_deref().filter(|_| force) {
-                    self.backend.force_unmount(device, &ws.mount_point)?;
+                    self.backend.unmount(device, &ws.mount_point)?;
                     still_attached = Some(ws_backing.clone());
                 } else if let Some(device) = &device {
                     self.paths.ensure_repo_dirs(&ws.repo)?;
@@ -1768,7 +1779,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                                 // filter hitting EROFS): finalize detach and force full scratch
                                 // verification below.
                                 self.backend.release_frozen_mount(frozen)?;
-                                self.backend.eject(&ws_backing, true)?;
+                                self.backend.eject(&ws_backing)?;
                                 fallback_vol_modtime = None;
                             }
                         }
@@ -1778,8 +1789,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 if still_attached.is_none() {
                     // Detach mount first to freeze all writes to `ws.shadow_path` permanently
                     // (no-op if already detached by the read-only fallback path above).
-                    self.backend
-                        .detach(&ws_backing, &ws.mount_point, force, force)?;
+                    self.backend.detach(&ws_backing, &ws.mount_point)?;
 
                     // Re-verify (and perform `--save`) against the frozen read-only shadow so a
                     // late edit arriving between the mounted check and eject can never be lost!
@@ -1805,7 +1815,7 @@ impl<B: StorageBackend> BayouEngine<B> {
             }
             MountStatus::NotMounted => {
                 // A `bayou new` that died on its last step leaves the volume at its hidden path.
-                self.backend.eject(&ws_backing, force)?;
+                self.backend.eject(&ws_backing)?;
                 if shadow_exists {
                     // Unmounted workspace (e.g. after reboot) whose shadow file STILL holds potential work!
                     let check = BurnCheck {
@@ -1909,9 +1919,10 @@ impl<B: StorageBackend> BayouEngine<B> {
             });
         }
         self.paths.ensure_repo_dirs(&ws.repo)?;
-        let inspect_mount = self
-            .paths
-            .seed_mount_point(&ws.repo, &format!("inspect-{}", ws.id));
+        let inspect_mount = self.paths.seed_mount_point(
+            &ws.repo,
+            &format!("inspect-{}-{}", ws.id, std::process::id()),
+        );
         let mut ro_chain = ws.readonly_shadows.clone();
         ro_chain.push(ws.shadow_path.clone());
         let map_attach_err = |err| {
@@ -1940,7 +1951,13 @@ impl<B: StorageBackend> BayouEngine<B> {
                 } else {
                     self.inspect_and_save_frozen_mount(&vol.mount_point, check)
                 };
-                let _ = self.backend.detach(&backing, &vol.mount_point, false, true);
+                if res.is_err() && spec.read_only {
+                    // The workspace stays, and this was its own shadow. If something still uses the
+                    // volume, `resume` and the next burn eject it first.
+                    let _ = self.backend.detach(&backing, &vol.mount_point);
+                } else {
+                    self.discard_volume(&backing, &vol.mount_point);
+                }
                 res
             };
 
@@ -2156,18 +2173,24 @@ impl<B: StorageBackend> BayouEngine<B> {
                 exit_code,
                 burned: true,
                 kept_reason: None,
+                in_use: false,
             }),
-            Err(
-                BayouError::DirtyWorkspace { reason, .. }
-                | BayouError::BusyWorkspace { detail: reason, .. },
-            ) => Ok(RunResult {
-                workspace_key: key,
-                mount_point,
-                exit_code,
-                burned: false,
-                kept_reason: Some(reason),
-            }),
-            Err(err) => Err(err),
+            Err(err) => {
+                let in_use = matches!(err, BayouError::BusyWorkspace { .. });
+                let (BayouError::DirtyWorkspace { reason, .. }
+                | BayouError::BusyWorkspace { detail: reason, .. }) = err
+                else {
+                    return Err(err);
+                };
+                Ok(RunResult {
+                    workspace_key: key,
+                    mount_point,
+                    exit_code,
+                    burned: false,
+                    kept_reason: Some(reason),
+                    in_use,
+                })
+            }
         }
     }
 
@@ -2386,35 +2409,63 @@ impl<B: StorageBackend> BayouEngine<B> {
             )));
         }
 
-        // Spares first: one that is in use stops the removal, so stop before burning anything.
-        for spare in &repo_record.spares {
-            self.discard_spare(spare)?;
-        }
-        let mut reclaimed_bytes = 0u64;
+        // One that is in use stops the removal, so find out before unmounting anything.
         for key in &ws_keys {
-            let pending = self.burn_workspace_locked(&mut guard.state, key, true, None, None)?;
-            if let Some(backing) = &pending.still_attached {
-                self.backend.eject(backing, true)?;
+            let ws = &guard.state.workspaces[key];
+            leave(&ws.mount_point);
+            if self.backend.mount_status(&ws.mount_point, &ws.backing())?
+                == MountStatus::MountedExpected
+            {
+                self.check_not_in_use(ws, self.backend.open_processes(&ws.mount_point))?;
             }
-            reclaimed_bytes += pending.reclaimed_bytes;
         }
-
         let repo_dirs = [
             self.paths.repo_bases_dir(&repo_name),
             self.paths.repo_shadows_dir(&repo_name),
             self.paths.repo_checkpoints_dir(&repo_name),
             self.paths.repo_mounts_dir(&repo_name),
         ];
-        // Verify NO foreign volume is mounted anywhere under this repo's directories BEFORE
-        // removing state or touching the filesystem so `repos remove` can never wipe an external mount!
-        for dir in &repo_dirs {
-            if let Some(mounted_path) = find_mounted_descendant(&self.backend, dir)? {
-                return Err(BayouError::Backend(format!(
-                    "refusing to remove repository '{repo_name}': active mount still present at '{}'",
-                    mounted_path.display()
-                )));
+        let mut unmounted = 0;
+        let ejected = (|| -> Result<u64> {
+            let mut reclaimed_bytes = 0;
+            for key in &ws_keys {
+                unmounted += 1;
+                let pending = self
+                    .burn_workspace_locked(&mut guard.state, key, true, None, None)
+                    .map_err(|error| error.for_workspace(key))?;
+                if let Some(backing) = &pending.still_attached {
+                    self.backend
+                        .eject(backing)
+                        .map_err(|error| error.for_workspace(key))?;
+                }
+                reclaimed_bytes += pending.reclaimed_bytes;
             }
-        }
+            for spare in &repo_record.spares {
+                self.discard_spare(spare)?;
+            }
+            // Verify NO foreign volume is mounted anywhere under this repo's directories BEFORE
+            // removing state or touching the filesystem so `repos remove` can never wipe an external mount!
+            for dir in &repo_dirs {
+                if let Some(mounted_path) = find_mounted_descendant(&self.backend, dir)? {
+                    return Err(BayouError::Backend(format!(
+                        "refusing to remove repository '{repo_name}': active mount still present at '{}'",
+                        mounted_path.display()
+                    )));
+                }
+            }
+            Ok(reclaimed_bytes)
+        })();
+        let mut reclaimed_bytes = match ejected {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // Nothing was deleted or saved, so every workspace is still there. Mount them again.
+                drop(guard);
+                for key in &ws_keys[..unmounted] {
+                    let _ = self.resume_workspace(Some(key), None, &repo_record.host_path);
+                }
+                return Err(error);
+            }
+        };
 
         guard.state.repos.remove(&repo_name);
         guard.save()?;
@@ -2514,7 +2565,7 @@ impl<B: StorageBackend> BayouEngine<B> {
                 continue;
             }
             // The volume can still be attached somewhere else. Its record is what finds it again.
-            if !dry_run && self.backend.eject(&ws.backing(), false).is_err() {
+            if !dry_run && self.backend.eject(&ws.backing()).is_err() {
                 unmounted_workspaces_preserved.push(key);
                 continue;
             }
@@ -2947,16 +2998,25 @@ fn delete_files<B: StorageBackend>(backend: &B, files: &[PathBuf]) -> (usize, u6
     (count, bytes)
 }
 
+/// Run a command to its end. A pipe would also wait for anything it left running, so its errors go to
+/// a file.
 fn run_shell_command(cmd: &str, cwd: &Path) -> Result<()> {
-    let output = Command::new("/bin/sh")
+    let scratch = PrivateTempDir::new(&std::env::temp_dir(), "warm")?;
+    let errors = scratch.path().join("stderr");
+    let status = Command::new("/bin/sh")
         .args(["-c", cmd])
         .current_dir(cwd)
-        .output()?;
-    if !output.status.success() {
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&errors)?)
+        .status()?;
+    if !status.success() {
         return Err(BayouError::CommandFailed {
             cmd: cmd.to_string(),
-            code: output.status.code(),
-            stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            code: status.code(),
+            stderr: String::from_utf8_lossy(&fs::read(&errors)?)
+                .trim()
+                .to_string(),
         });
     }
     Ok(())
@@ -3303,6 +3363,16 @@ fn current_repo(state: &BayouState, cwd: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Move Bayou itself out of a workspace, so that it and the tools it starts don't keep it in use.
+fn leave(mount_point: &Path) {
+    // A folder that has been deleted has no path, but still counts as being in there.
+    let elsewhere =
+        std::env::current_dir().is_ok_and(|cwd| !path_starts_with_canon(&cwd, mount_point));
+    if !elsewhere {
+        let _ = std::env::set_current_dir("/");
+    }
+}
+
 fn path_starts_with_canon(path: &Path, prefix: &Path) -> bool {
     let canon_prefix = fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf());
     path.starts_with(&canon_prefix) || path.starts_with(prefix)
@@ -3330,7 +3400,7 @@ mod tests {
     struct MockBackend {
         mounts: Mutex<HashMap<PathBuf, MockMount>>,
         layers: Mutex<HashMap<PathBuf, HashMap<PathBuf, Vec<u8>>>>,
-        busy_pids: Mutex<HashMap<PathBuf, Vec<u32>>>,
+        open_processes: Mutex<HashMap<PathBuf, Vec<OpenProcess>>>,
         next_disk: Mutex<u32>,
         fail_mount_status: Mutex<bool>,
         fail_attach: Mutex<bool>,
@@ -3483,7 +3553,7 @@ mod tests {
             Ok(())
         }
 
-        fn eject(&self, expected: &ExpectedBacking, force: bool) -> Result<()> {
+        fn eject(&self, expected: &ExpectedBacking) -> Result<()> {
             let mounts = self.mounts.lock().unwrap();
             let mount_point = mounts
                 .iter()
@@ -3492,19 +3562,17 @@ mod tests {
             let Some(mount_point) = mount_point else {
                 return Ok(());
             };
-            if !force && self.busy_pids.lock().unwrap().contains_key(&mount_point) {
-                return Err(BayouError::Backend("resource busy".into()));
-            }
-            self.detach(expected, &mount_point, false, false)
+            self.detach(expected, &mount_point)
         }
 
-        fn detach(
-            &self,
-            expected: &ExpectedBacking,
-            mount_point: &Path,
-            _kill_open_processes: bool,
-            _force: bool,
-        ) -> Result<()> {
+        fn detach(&self, expected: &ExpectedBacking, mount_point: &Path) -> Result<()> {
+            let open = self.open_processes(mount_point);
+            if !open.is_empty() {
+                return Err(BayouError::BusyWorkspace {
+                    name: mount_point.display().to_string(),
+                    detail: in_use_by(&open),
+                });
+            }
             let mut mounts = self.mounts.lock().unwrap();
             if let Some(current) = mounts.get(mount_point)
                 && &current.backing != expected
@@ -3578,8 +3646,8 @@ mod tests {
             }
         }
 
-        fn open_processes(&self, mount_point: &Path) -> Vec<u32> {
-            self.busy_pids
+        fn open_processes(&self, mount_point: &Path) -> Vec<OpenProcess> {
+            self.open_processes
                 .lock()
                 .unwrap()
                 .get(mount_point)
@@ -3799,8 +3867,12 @@ mod tests {
         }
 
         fn set_busy(&self, mount_point: &Path) {
-            let mut busy = self.engine.backend.busy_pids.lock().unwrap();
-            busy.insert(mount_point.to_path_buf(), vec![4242]);
+            let mut busy = self.engine.backend.open_processes.lock().unwrap();
+            let node = OpenProcess {
+                pid: 4242,
+                name: "node".into(),
+            };
+            busy.insert(mount_point.to_path_buf(), vec![node]);
         }
     }
 
@@ -3927,7 +3999,7 @@ mod tests {
         let forked = die_before_the_move("forked");
         ctx.set_busy(&forked.1);
         assert!(ctx.fork("forked", "child").is_err());
-        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.engine.backend.open_processes.lock().unwrap().clear();
         ctx.fork("forked", "child").unwrap();
         assert!(!ctx.engine.backend.is_mounted(&forked.1));
 
@@ -3941,7 +4013,7 @@ mod tests {
         let kept = ctx.engine.gc(false, true).unwrap();
         assert_eq!(kept.unmounted_workspaces_preserved, ["monorepo/pruned"]);
         assert!(pruned.0.shadow_path.exists());
-        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.engine.backend.open_processes.lock().unwrap().clear();
         ctx.engine.gc(false, true).unwrap();
         assert!(is_gone(&pruned));
 
@@ -4041,7 +4113,7 @@ mod tests {
         compact("two\n");
         ctx.refill();
         assert!(old[0].base_image.exists());
-        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.engine.backend.open_processes.lock().unwrap().clear();
         ctx.refill();
         assert!(!old[0].base_image.exists());
 
@@ -4072,7 +4144,7 @@ mod tests {
         }
         assert_ne!(ctx.new_ws("a").workspace.shadow_path, spares[0].shadow_path);
 
-        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.engine.backend.open_processes.lock().unwrap().clear();
         ctx.engine.gc(false, false).unwrap();
         assert!(ctx.spares("monorepo").is_empty() && !spares[0].shadow_path.exists());
     }
@@ -4103,7 +4175,7 @@ mod tests {
         ctx.engine.refill_spares("third").unwrap();
         assert_eq!(counts(), [2, 1, 0]);
         drop(busy);
-        ctx.engine.backend.busy_pids.lock().unwrap().clear();
+        ctx.engine.backend.open_processes.lock().unwrap().clear();
         ctx.engine.refill_spares("third").unwrap();
         assert_eq!(counts(), [1, 1, 1]);
 
@@ -4214,20 +4286,35 @@ mod tests {
     }
 
     #[test]
-    fn busy_mount_refuses_ordinary_burn_until_forced() {
+    fn a_workspace_in_use_is_never_burned_even_by_force() {
         let ctx = TestCtx::new();
-        let ws = ctx.new_ws("active");
-        ctx.engine
-            .backend
-            .busy_pids
-            .lock()
-            .unwrap()
-            .insert(ws.workspace.mount_point.clone(), vec![4242]);
+        let ws = ctx.new_ws("active").workspace;
+        let idle = ctx.new_ws("able").workspace;
+        ctx.set_busy(&ws.mount_point);
 
-        assert!(matches!(
-            ctx.burn("active"),
-            Err(BayouError::BusyWorkspace { .. })
-        ));
+        for error in [
+            ctx.burn("active").unwrap_err(),
+            ctx.burn_force("active").unwrap_err(),
+            ctx.burn_save("active", "saved", true).unwrap_err(),
+            ctx.engine.remove_repo("monorepo", true).unwrap_err(),
+        ] {
+            let BayouError::BusyWorkspace { name, detail } = error else {
+                panic!("not reported as busy: {error}");
+            };
+            assert_eq!(name, "monorepo/active");
+            assert_eq!(detail, "in use by node (pid 4242)");
+        }
+        // Removing the repository found out before burning the other workspace.
+        assert_eq!(ctx.engine.list_workspaces(None, true).unwrap().len(), 2);
+        for ws in [&ws, &idle] {
+            assert!(ws.shadow_path.exists() && ws.mount_point.join("app.ts").exists());
+        }
+
+        let all = ctx.engine.burn_all(None, true).unwrap();
+        assert_eq!(all.burned.len(), 1);
+        assert_eq!(all.skipped[0].reason, "in use by node (pid 4242)");
+
+        ctx.engine.backend.open_processes.lock().unwrap().clear();
         ctx.burn_force("active").unwrap();
     }
 
