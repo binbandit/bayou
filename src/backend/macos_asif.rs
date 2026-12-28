@@ -12,8 +12,8 @@ use std::time::Duration;
 use plist::{Dictionary, Value};
 
 use crate::backend::{
-    AttachSpec, AttachedVolume, ExpectedBacking, FrozenMountHandle, MountStatus, OpenProcess,
-    StorageBackend, in_use_by,
+    AttachSpec, AttachedVolume, ExpectedBacking, FrozenMountHandle, HeldDevice, MountStatus,
+    OpenProcess, StorageBackend, in_use_by,
 };
 use crate::error::{BayouError, Result};
 use crate::fast_git::{self, ne_i32, ne_i64, ne_u32};
@@ -165,12 +165,15 @@ impl StorageBackend for AsifShadowBackend {
         }
     }
 
-    fn mounted_device(&self, mount_point: &Path) -> Option<String> {
-        statfs_mount_device(mount_point)
+    fn hold_device(&self, mount_point: &Path) -> Option<HeldDevice> {
+        let path = statfs_mount_device(mount_point)?;
+        // macOS refuses to open `/dev/diskN` while its volume is mounted, but not the raw twin.
+        let file = fs::File::open(path.replace("/dev/disk", "/dev/rdisk")).ok()?;
+        Some(HeldDevice { path, file })
     }
 
-    fn unmount(&self, device: &str, mount_point: &Path) -> Result<bool> {
-        let was_mounted = unmount_if_idle(device, mount_point)?;
+    fn unmount(&self, device: HeldDevice, mount_point: &Path) -> Result<bool> {
+        let was_mounted = unmount_if_idle(&device.path, mount_point)?;
         let _ = fs::remove_dir(mount_point);
         Ok(was_mounted)
     }
@@ -369,32 +372,19 @@ impl StorageBackend for AsifShadowBackend {
 
     fn freeze_mount_readonly(
         &self,
-        device: &str,
+        device: HeldDevice,
         expected: &ExpectedBacking,
         mount_point: &Path,
         inspect_mount: &Path,
     ) -> Result<Option<FrozenMountHandle>> {
-        // `unmount_if_idle` checks that this is still what is mounted.
-        let Ok(held) = hold_device(device) else {
-            return Ok(None);
-        };
-        if !unmount_if_idle(device, mount_point)? {
+        if !unmount_if_idle(&device.path, mount_point)? {
             return Ok(None);
         }
-
-        if let Err(err) = mount_apfs_device(device, inspect_mount, true) {
+        mount_apfs_device(&device.path, inspect_mount, true).inspect_err(|_| {
             let _ = fs::remove_dir(inspect_mount);
-            if mount_apfs_device(device, mount_point, false).is_err() {
-                drop(held);
-                let _ = self.eject(expected);
-                let _ = fs::remove_dir(mount_point);
-            }
-            return Err(err);
-        }
-
+        })?;
         Ok(Some(FrozenMountHandle {
-            slice_dev: device.to_owned(),
-            device: held,
+            device,
             original_mount: mount_point.to_path_buf(),
             inspect_mount: inspect_mount.to_path_buf(),
             backing: expected.clone(),
@@ -404,7 +394,7 @@ impl StorageBackend for AsifShadowBackend {
     fn release_frozen_mount(&self, handle: FrozenMountHandle) -> Result<()> {
         // It has been checked and nothing can write to it. If a system service is still looking at
         // it, `eject` unmounts it.
-        let _ = unmount_if_idle(&handle.slice_dev, &handle.inspect_mount);
+        let _ = unmount_if_idle(&handle.device.path, &handle.inspect_mount);
         let _ = fs::remove_dir(&handle.inspect_mount);
         let _ = fs::remove_dir(&handle.original_mount);
         Ok(())
@@ -415,9 +405,9 @@ impl StorageBackend for AsifShadowBackend {
         handle: FrozenMountHandle,
         restore_spec: &AttachSpec,
     ) -> Result<Option<String>> {
-        let _ = unmount_if_idle(&handle.slice_dev, &handle.inspect_mount);
+        let _ = unmount_if_idle(&handle.device.path, &handle.inspect_mount);
         let _ = fs::remove_dir(&handle.inspect_mount);
-        if mount_apfs_device(&handle.slice_dev, &handle.original_mount, false).is_ok() {
+        if mount_apfs_device(&handle.device.path, &handle.original_mount, false).is_ok() {
             return Ok(None);
         }
         drop(handle.device);
@@ -479,12 +469,6 @@ fn unmount_if_idle(device: &str, mount_point: &Path) -> Result<bool> {
         attempt += 1;
         thread::sleep(Duration::from_millis(100));
     }
-}
-
-/// Keep the disk behind `/dev/diskNsM` from being ejected, even by force, for as long as the file is
-/// open. macOS refuses to open that path while the volume is mounted, but not its raw twin.
-fn hold_device(slice_dev: &str) -> io::Result<fs::File> {
-    fs::File::open(slice_dev.replace("/dev/disk", "/dev/rdisk"))
 }
 
 fn mount_apfs_device(slice_dev: &str, mount_point: &Path, read_only: bool) -> Result<()> {
@@ -1631,34 +1615,34 @@ mod tests {
         };
         let backing = ExpectedBacking::from_attach_spec(&spec);
         backend.attach(&spec).unwrap();
-        let device = backend.mounted_device(&spec.mount_point).unwrap();
+        let held = || backend.hold_device(&spec.mount_point).unwrap();
+        let device = held().path;
         let inspect = tmp.path().join("inspect");
-        let freeze = || {
+        let freeze = |device| {
             backend
-                .freeze_mount_readonly(&device, &backing, &spec.mount_point, &inspect)
+                .freeze_mount_readonly(device, &backing, &spec.mount_point, &inspect)
                 .unwrap()
         };
 
         // Nothing is reading it, but its number must not go to another disk now.
-        let frozen = freeze().unwrap();
+        let frozen = freeze(held()).unwrap();
         backend.eject(&backing).unwrap_err();
         assert!(attached_disk(&backing).unwrap().is_some());
 
         assert_eq!(backend.restore_frozen_mount(frozen, &spec).unwrap(), None);
-        assert_eq!(
-            backend.mounted_device(&spec.mount_point).as_ref(),
-            Some(&device)
-        );
+        assert_eq!(held().path, device);
         fs::write(spec.mount_point.join("file"), "writable again").unwrap();
 
         // One that was moved away is neither frozen nor taken for unmounted.
         let moved = tmp.path().join("moved");
+        let (first, second) = (held(), held());
         fs::rename(&spec.mount_point, &moved).unwrap();
-        assert!(freeze().is_none());
-        assert!(!backend.unmount(&device, &spec.mount_point).unwrap());
+        assert!(freeze(first).is_none());
+        assert!(!backend.unmount(second, &spec.mount_point).unwrap());
         fs::rename(&moved, &spec.mount_point).unwrap();
 
-        backend.release_frozen_mount(freeze().unwrap()).unwrap();
+        let frozen = freeze(held()).unwrap();
+        backend.release_frozen_mount(frozen).unwrap();
         backend.eject(&backing).unwrap();
         assert_eq!(attached_disk(&backing).unwrap(), None);
     }

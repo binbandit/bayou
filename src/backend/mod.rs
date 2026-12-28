@@ -44,15 +44,20 @@ pub fn in_use_by(processes: &[OpenProcess]) -> String {
     format!("in use by {}", names.join(", "))
 }
 
+/// The device of a mounted volume, held open. Its disk can't be ejected before this is dropped, so
+/// `path` can't come to mean another disk.
+#[derive(Debug)]
+pub struct HeldDevice {
+    pub path: String,
+    pub file: File,
+}
+
 /// Handle representing a live workspace mount that has been unmounted from its original path and
 /// remounted strictly read-only at a private `inspect_mount` without detaching the underlying
 /// block device. Callers must conclude with `release_frozen_mount` or `restore_frozen_mount`.
 #[derive(Debug)]
 pub struct FrozenMountHandle {
-    pub slice_dev: String,
-    /// `slice_dev`, held open. Its disk can't be ejected until this is closed, so the name can't come
-    /// to mean another disk while the volume is unmounted.
-    pub device: File,
+    pub device: HeldDevice,
     pub original_mount: PathBuf,
     pub inspect_mount: PathBuf,
     pub backing: ExpectedBacking,
@@ -143,16 +148,16 @@ pub trait StorageBackend: Send + Sync {
     /// it is not attached.
     fn eject(&self, expected: &ExpectedBacking) -> Result<()>;
 
-    /// The device mounted at `mount_point`. Read it before checking `mount_status`: if that is still
-    /// the device later on, it is the volume that was checked. `None` if the backend can't unmount a
-    /// volume without detaching its image.
-    fn mounted_device(&self, _mount_point: &Path) -> Option<String> {
+    /// Hold the device mounted at `mount_point`. Do this before checking `mount_status`: if that is
+    /// still the device later on, it is the volume that was checked. `None` if the backend can't
+    /// unmount a volume without detaching its image.
+    fn hold_device(&self, _mount_point: &Path) -> Option<HeldDevice> {
         None
     }
 
     /// Unmount `device` but leave its image attached for `eject`. Fails if something else is mounted at
     /// `mount_point`, and returns `false` if nothing is: the volume may have been moved, and be in use.
-    fn unmount(&self, _device: &str, mount_point: &Path) -> Result<bool> {
+    fn unmount(&self, _device: HeldDevice, mount_point: &Path) -> Result<bool> {
         Err(BayouError::Backend(format!(
             "cannot unmount {} without detaching it",
             mount_point.display()
@@ -207,10 +212,11 @@ pub trait StorageBackend: Send + Sync {
     /// detaching the underlying block device, then remount the same volume strictly read-only at
     /// `inspect_mount`. Returns `Ok(None)` if unsupported or if nothing is mounted at `mount_point`
     /// (caller falls back to detach + attach).
-    /// Fails if something other than `device` is mounted at `mount_point`.
+    /// Fails if something other than `device` is mounted at `mount_point`. A failure can leave the
+    /// volume unmounted.
     fn freeze_mount_readonly(
         &self,
-        _device: &str,
+        _device: HeldDevice,
         _expected: &ExpectedBacking,
         _mount_point: &Path,
         _inspect_mount: &Path,
