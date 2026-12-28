@@ -13,7 +13,7 @@ bayou doctor   # exit 0 if this Mac supports Bayou, 5 if not
 
 Run the same install command again to upgrade. If `bayou` is not found afterwards, add `~/.cargo/bin` to `PATH`.
 
-Never use `--force` with a copy built from source older than 27 December 2026 (commit `d0f2689`). It could kill programs that had nothing to do with the workspace. `bayou --version` does not tell builds apart, so if you don't know where a copy came from, ask to upgrade it first.
+Never use `--force` with a copy built before 29 December 2026. It kills the programs using a workspace, and one built before 27 December (commit `d0f2689`) could also kill programs that had nothing to do with it. `bayou --version` does not tell builds apart. `bayou burn --help` does: a safe build says that `--force` never stops programs. If yours doesn't, ask to upgrade it first.
 
 ## Register a repository
 
@@ -101,8 +101,8 @@ These hooks make Claude Code's own worktrees Bayou workspaces. Merge them into t
 
 - The global file affects every repository. Creating a worktree then fails in any that is not registered with Bayou, or uses the registered repository around it.
 - Claude Code gets only the path. The agent still has to load `bayou env` for its port and other variables.
-- `claude-remove` keeps a workspace that has unsaved work, prints a warning and still exits `0`. Look for leftovers with `bayou ls`.
-- Don't add `--force` to `claude-remove`. It would throw away unsaved work and kill programs without anyone being asked.
+- `claude-remove` keeps a workspace that has unsaved work or is in use, prints a warning and still exits `0`. Look for leftovers with `bayou ls`.
+- Don't add `--force` to `claude-remove`. It would throw away unsaved work without anyone being asked.
 
 For any other agent, start it with `bayou run <name> -- <agent command>`, or create the workspace first and start the agent in that folder.
 

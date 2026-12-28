@@ -17,9 +17,24 @@ Before `bayou burn` (or automatic teardown in `bayou run` and `bayou hook claude
 - **Initialized Git submodules** inside the workspace that may contain unpublished commits
 - **In-progress Git operations** (rebase including `--autostash`, merge, cherry-pick, revert, or bisect)
 - **Linked Git worktrees** created inside the workspace (`.git/worktrees/*`)
-- **Open processes** holding file handles or working directories inside the mount point. Git's own file system monitor (`core.fsmonitor=true`) doesn't count: `bayou` stops it, and Git starts it again when it needs to
+- **Open processes** holding file handles or working directories inside the mount point. See [Programs using a workspace](#programs-using-a-workspace)
 
 When a check blocks a burn, `bayou` names the commits or tags it found (`1 unpushed commit: d9c2b53b1 Fix rounding`) and prints a hint telling you how to resolve it (`bayou push`, `bayou burn --save <branch>`, finishing an in-progress rebase, or passing `--force` to discard intentionally).
+
+## Programs using a workspace
+
+Bayou never stops your programs. If one has a file open in a workspace, or its working directory there, `bayou burn` refuses with exit code `6` and names it:
+
+```text
+✗ monorepo/feat-billing is in use by node (pid 41275), zsh (pid 40918)
+  └─ close what is using it, or leave its folder, then try again
+```
+
+`--force` doesn't change this. It only discards unsaved work. Volumes are never unmounted by force either, so macOS itself refuses while anything is using one.
+
+The list includes the shell you ran Bayou from. With [shell integration](/docs/shell-integration), `bayou burn` leaves the workspace for you first. Parts of macOS, such as Finder and Spotlight, only count if they don't let go when macOS asks them to.
+
+Git's own file system monitor (`core.fsmonitor=true`) is the one exception. Bayou asks Git to stop the one in that workspace, and Git starts it again when it needs to.
 
 ## How Bayou counts commits and tags
 

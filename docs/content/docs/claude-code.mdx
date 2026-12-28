@@ -54,10 +54,10 @@ Make sure you have initialized the repository once with `bayou init` before star
 - Runs `bayou`'s full burn safety checks before tearing down the workspace:
   - **Clean and pushed:** Ejects the shadow mount, unlinks the delta file, and returns exit `0`.
   - **Already removed:** Succeeds cleanly (exit `0`, idempotent).
-  - **Unsaved work or busy processes:** Preserves the workspace on disk, prints a warning on `stderr` with the exact recovery command (`bayou burn <name> --force`), and exits `0` so Claude Code never crashes on shutdown while your work stays safe.
+  - **Unsaved work, or a program still using it:** Preserves the workspace on disk, prints a warning on `stderr` with the exact recovery command, and exits `0` so Claude Code never crashes on shutdown while your work stays safe.
 
 <Callout type="warn">
-  If you want Claude Code to discard uncommitted or unpushed changes automatically when tearing down throwaway agent sessions, pass `--force` (`bayou hook claude-remove --force`).
+  If you want Claude Code to discard uncommitted or unpushed changes automatically when tearing down throwaway agent sessions, pass `--force` (`bayou hook claude-remove --force`). A workspace that a program is still using is kept either way.
 </Callout>
 
 ## Pairing With `bayou run`

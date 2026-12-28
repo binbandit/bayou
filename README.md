@@ -61,6 +61,8 @@ Before `bayou burn` (or automatic cleanup after `bayou run` / `bayou hook claude
 - Tags you created or changed, including edited annotations
 - Open processes holding file handles on the mount
 
+Bayou never stops your programs or unmounts a volume by force. If something is using a workspace, `bayou burn` refuses and names it, even with `--force`. See [programs using a workspace](docs/content/docs/safety.mdx#programs-using-a-workspace).
+
 New workspaces inherit named remotes from the host, so you can run `git pull --rebase upstream main` if the host has an `upstream` remote. Branch fetches skip tags by default. Use `git fetch --tags upstream` when you need them.
 
 Commits and tags that other people published never block a burn, whether they arrived through a pull, a fetched tag, a pull request head, or the host checkout. The same goes for your own work once it is pushed, even if the branch is later rebased, squash-merged or deleted on the remote. When a burn is refused, Bayou names the commits or tags it found. Everything is checked offline; see [how Bayou decides](docs/content/docs/safety.mdx#how-bayou-counts-commits-and-tags).

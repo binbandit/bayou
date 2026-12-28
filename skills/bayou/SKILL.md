@@ -88,11 +88,11 @@ Exit `3` means the workspace is unmounted, or holds work Bayou can't find anywhe
 | Stash, tag, unfinished rebase, submodule or linked worktree | Resolve it if it is yours. If you can't tell, keep the workspace. |
 | Unmounted | `bayou resume <key>`, then look again. |
 
-Exit `6`, or a message with `dissented by PID`, means something is using the workspace, and that includes your own shell if it is inside. Move out, stop the servers you started, and try again. If your agent was started inside the workspace, leave the burn to whoever started it.
+Exit `6` means something is using the workspace, and the message names it. That includes your own shell if it is inside. Move out, stop the servers you started, and try again. `--force` doesn't change this, because Bayou never stops programs. If something you didn't start is in the way, tell the user. If your agent was started inside the workspace, leave the burn to whoever started it.
 
 Exit `4` means the workspace is already gone. Don't repeat a burn that worked, because someone's new workspace can have the same key by then.
 
-`--force` deletes unsaved work for good and kills whole programs that are using the workspace, such as an editor with other files open. Before using it, show the user what would be lost and which programs are using it, and get their agreement to both. Also rule out an [old build](references/setup.md#install), which can kill unrelated programs.
+`--force` deletes unsaved work for good. Before using it, show the user what would be lost and get their agreement. Also rule out an [old build](references/setup.md#install), which can kill programs.
 
 Never clean up by hand with `rm -rf`, `diskutil`, `hdiutil` or edits to `state.json`.
 

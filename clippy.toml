@@ -1,0 +1,6 @@
+# Bayou must never stop another program. If one is using a workspace, refuse and name it instead.
+disallowed-methods = [
+    { path = "libc::kill", reason = "Bayou never stops programs" },
+    { path = "libc::killpg", reason = "Bayou never stops programs" },
+    { path = "std::process::Child::kill", reason = "Bayou never stops programs" },
+]

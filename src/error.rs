@@ -31,7 +31,9 @@ pub enum BayouError {
         hint: String,
     },
 
-    #[error("workspace '{name}' is busy ({detail}); close open shells/editors or pass `--force`")]
+    #[error(
+        "workspace '{name}' is busy ({detail}); close what is using it, or leave its folder, then try again"
+    )]
     BusyWorkspace { name: String, detail: String },
 
     #[error(
@@ -66,6 +68,17 @@ pub enum BayouError {
 }
 
 impl BayouError {
+    /// Backends only know a busy volume by its path.
+    pub(crate) fn for_workspace(self, key: &str) -> Self {
+        match self {
+            Self::BusyWorkspace { detail, .. } => Self::BusyWorkspace {
+                name: key.to_owned(),
+                detail,
+            },
+            other => other,
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::UnsupportedPlatform(_) => "unsupported_platform",
