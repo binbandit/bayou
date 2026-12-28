@@ -14,7 +14,17 @@ Pick the one you need:
 
 Sync after dependencies change on the base branch, after its history is rewritten, or when `bayou new` gets slower. It leaves running workspaces alone, and they keep their old base.
 
-A sync never copies files from the host again. To pick up a changed `.env` or other ignored files, a new `image_size` or new `exclude_seed_paths`, rebuild the base:
+A sync never copies files from the host by itself. When an ignored file such as `.env` changes there, let the warm command copy it, then run `bayou sync -r app --force-warm`. Nothing has to be burned:
+
+```toml
+# the config file that `bayou doctor` prints
+[repos.app]
+warm_cmd = "pnpm install --frozen-lockfile && install -m 600 '/path/to/app/.env' .env"
+```
+
+First check that the base branch doesn't track the file and that its own `.gitignore` covers it, or it can end up in a commit. Don't copy one that is in `exclude_seed_paths`, because someone kept it out on purpose. Workspaces that already exist keep their old copy. Update it only in your own, after the same check there.
+
+Only a new `image_size`, `remote` or `exclude_seed_paths` needs the base rebuilt:
 
 1. Note the current settings, because removal erases them. Look in the config, and under `repos.<repo>` in `state.json` in the Home folder that `bayou doctor` prints: `host_path`, `remote_name`, `base_branch`, `warm_cmd`, and `logical_size` inside `generations`. Read that file, never edit it.
 2. List the workspaces with `bayou ls -r <repo>`. Burn them one by one, with the agreement of whoever owns each.
