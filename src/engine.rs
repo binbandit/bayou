@@ -1376,24 +1376,25 @@ impl<B: StorageBackend> BayouEngine<B> {
             }
         };
 
-        // Durably commit the parent's promoted checkpoint + new writable shadow and clear the
-        // write-ahead markers.
-        let old_src_shadow = src_ws.shadow_path.clone();
-        if let Some(ws_mut) = guard.state.workspaces.get_mut(&src_key) {
-            ws_mut.device = src_vol.device;
-            ws_mut.readonly_shadows = new_readonly_chain.clone();
-            ws_mut.shadow_path = new_src_shadow.clone();
-            ws_mut.clean_vol_modtime = None;
-            ws_mut.pending_shadows.clear();
-        }
-        guard.save()?;
-        let src_backing = ExpectedBacking::workspace(src_ws.base_image.clone(), new_src_shadow);
-        let _ = fs::remove_file(&old_src_shadow);
-
+        let src_backing =
+            ExpectedBacking::workspace(src_ws.base_image.clone(), new_src_shadow.clone());
         let child_backing =
             ExpectedBacking::workspace(src_ws.base_image.clone(), child_shadow.clone());
         let child_pin = format!("{repo_name}/ws-{child_id}");
+        let mut pinned = false;
         let forked = (|| {
+            // Durably commit the parent's promoted checkpoint + new writable shadow and clear the
+            // write-ahead markers.
+            if let Some(ws_mut) = guard.state.workspaces.get_mut(&src_key) {
+                ws_mut.device = src_vol.device;
+                ws_mut.readonly_shadows = new_readonly_chain.clone();
+                ws_mut.shadow_path = new_src_shadow;
+                ws_mut.clean_vol_modtime = None;
+                ws_mut.pending_shadows.clear();
+            }
+            guard.save()?;
+            let _ = fs::remove_file(&src_ws.shadow_path);
+
             // Attach child workspace stacked on the exact same checkpoint.
             let child_vol = self.backend.attach(&AttachSpec {
                 base_image: src_ws.base_image.clone(),
@@ -1405,6 +1406,7 @@ impl<B: StorageBackend> BayouEngine<B> {
 
             // Give the forked child its own host object pin independent of the parent's lifetime.
             git::pin_host_commit(&repo_snapshot.host_path, &child_pin, &src_ws.base_commit)?;
+            pinned = true;
 
             // If caller requested a new branch name for the fork, create/switch it inside the child
             // and fail cleanly if Git rejects it (e.g. ref D/F conflict with parent branch).
@@ -1443,7 +1445,9 @@ impl<B: StorageBackend> BayouEngine<B> {
             })
         })();
         if forked.is_err() {
-            git::unpin_host_ref(&repo_snapshot.host_path, &child_pin);
+            if pinned {
+                git::unpin_host_ref(&repo_snapshot.host_path, &child_pin);
+            }
             self.discard_volume(&child_backing, &child_mount);
             let _ = fs::remove_file(&child_shadow);
             if !was_mounted {
@@ -1534,7 +1538,8 @@ impl<B: StorageBackend> BayouEngine<B> {
             opts.repo.as_deref(),
             &opts.cwd,
         )?;
-        let ws = guard.state.workspaces[&key].clone();
+        let before = guard.state.clone();
+        let ws = &before.workspaces[&key];
         let res = match self.burn_workspace_locked(
             &mut guard.state,
             &key,
@@ -1557,7 +1562,10 @@ impl<B: StorageBackend> BayouEngine<B> {
         if let Err(mut err) = guard.save() {
             // It is still on record, so nothing has been burned.
             if res.was_mounted {
-                apply_restore_result(&mut guard.state, &key, self.remount(&ws), &mut err);
+                let restored = self.remount(ws);
+                guard.state = before;
+                apply_restore_result(&mut guard.state, &key, restored, &mut err);
+                let _ = guard.save();
             }
             return Err(err);
         }
@@ -2489,14 +2497,13 @@ impl<B: StorageBackend> BayouEngine<B> {
         })();
         let mut reclaimed_bytes = match removed {
             Ok(bytes) => bytes,
-            Err(error) => {
+            Err(mut error) => {
                 // No workspace was deleted or saved as gone. Mount them again before letting go of the
                 // lock, or `gc --prune-unmounted` could take them for abandoned.
                 guard.state = before;
                 for key in mounted {
-                    if let Ok(Some(device)) = self.remount(&guard.state.workspaces[key]) {
-                        guard.state.workspaces.get_mut(key).unwrap().device = device;
-                    }
+                    let restored = self.remount(&guard.state.workspaces[key]);
+                    apply_restore_result(&mut guard.state, key, restored, &mut error);
                 }
                 // Some spares may be gone. The next refill replaces them all.
                 for spare in &mut guard.state.repos.get_mut(&repo_name).unwrap().spares {
@@ -3466,6 +3473,8 @@ mod tests {
         pre_detach_write: Mutex<Option<(PathBuf, PathBuf, Vec<u8>)>>,
         /// Another program moves this mount to the second path right before it is unmounted.
         moved_before_unmount: Mutex<Option<(PathBuf, PathBuf)>>,
+        /// Runs once, when a volume is next attached.
+        on_attach: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// Unmount a volume that is to be checked, but fail to mount it for that.
         fail_freeze: Mutex<bool>,
     }
@@ -3568,6 +3577,9 @@ mod tests {
         fn attach(&self, spec: &AttachSpec) -> Result<AttachedVolume> {
             if *self.fail_attach.lock().unwrap() {
                 return Err(BayouError::Backend("simulated attach failure".into()));
+            }
+            if let Some(on_attach) = self.on_attach.lock().unwrap().take() {
+                on_attach();
             }
             fs::create_dir_all(&spec.mount_point)?;
             let layers = self.layers.lock().unwrap();
@@ -4493,6 +4505,14 @@ mod tests {
         unsaved.unwrap_err();
         assert_put_back();
 
+        fs::set_permissions(&home, Permissions::from_mode(0o500)).unwrap();
+        *backend.fail_attach.lock().unwrap() = true;
+        let unsaved = ctx.engine.remove_repo("monorepo", true);
+        *backend.fail_attach.lock().unwrap() = false;
+        fs::set_permissions(&home, Permissions::from_mode(0o700)).unwrap();
+        let error = unsaved.unwrap_err().to_string();
+        assert!(error.contains("`bayou resume monorepo/a-idle`"), "{error}");
+
         assert!(ctx.refill().iter().all(|spare| spare.ready));
         ctx.engine.remove_repo("monorepo", true).unwrap();
         assert!(backend.mounts.lock().unwrap().is_empty());
@@ -4506,10 +4526,13 @@ mod tests {
         fs::write(&draft, "unsaved").unwrap();
         let home = ctx.tmp.path().join("bayou");
         fs::set_permissions(&home, Permissions::from_mode(0o500)).unwrap();
-        let unsaved = ctx.burn_force("kept");
-        fs::set_permissions(&home, Permissions::from_mode(0o700)).unwrap();
-        unsaved.unwrap_err();
+        *ctx.engine.backend.on_attach.lock().unwrap() = Some(Box::new(move || {
+            fs::set_permissions(home, Permissions::from_mode(0o700)).unwrap();
+        }));
+        ctx.burn_force("kept").unwrap_err();
         assert_eq!(fs::read_to_string(&draft).unwrap(), "unsaved");
+        let state = ctx.engine.store().load_readonly().unwrap();
+        assert_ne!(state.workspaces["monorepo/kept"].device, ws.device);
         ctx.burn("kept").unwrap_err();
         ctx.burn_force("kept").unwrap();
     }
@@ -5232,10 +5255,24 @@ mod tests {
         }
 
         // One that wasn't mounted stays that way, however far the fork got.
+        let home = ctx.tmp.path().join("bayou");
         ctx.engine.backend.eject(&source.backing()).unwrap();
         *ctx.engine.backend.fail_attach.lock().unwrap() = true;
         ctx.fork("source", "copy").unwrap_err();
         *ctx.engine.backend.fail_attach.lock().unwrap() = false;
+        // The state can't be saved any more once the source is attached again. Another home that
+        // shares the repository can have a pin of the same name.
+        let pin = "refs/bayou/monorepo/ws-copy";
+        run_git(&ctx.host, &["update-ref", pin, "HEAD"]);
+        let lock_home = home.clone();
+        *ctx.engine.backend.on_attach.lock().unwrap() = Some(Box::new(move || {
+            fs::set_permissions(lock_home, Permissions::from_mode(0o500)).unwrap();
+        }));
+        let failed = ctx.fork("source", "copy");
+        fs::set_permissions(&home, Permissions::from_mode(0o700)).unwrap();
+        failed.unwrap_err();
+        assert!(ctx.engine.backend.mounts.lock().unwrap().is_empty());
+        run_git(&ctx.host, &["rev-parse", "--verify", pin]);
         // Git can't have this branch next to `source`.
         ctx.fork("source", "source/copy").unwrap_err();
         assert!(ctx.engine.backend.mounts.lock().unwrap().is_empty());
