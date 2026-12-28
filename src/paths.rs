@@ -226,27 +226,39 @@ pub fn default_repo_name(repo_path: &Path) -> Result<String> {
     sanitize_slug(name)
 }
 
+pub(crate) fn home_dir() -> Option<PathBuf> {
+    // An empty home from the password database would make state paths relative.
+    std::env::home_dir().filter(|home| !home.as_os_str().is_empty())
+}
+
 fn default_root_dir() -> Result<PathBuf> {
-    // Use Application Support (~/Library/Application Support/bayou on macOS) instead of Caches
-    // so macOS never auto-purges active workspace shadow files under storage pressure.
-    // Time Machine snapshots are disabled via `tmutil addexclusion`.
-    dirs::data_local_dir()
-        .map(|d| d.join("bayou"))
+    // macOS can purge files in Caches under storage pressure, including active shadows.
+    home_dir()
+        .map(|home| home.join("Library/Application Support/bayou"))
         .ok_or_else(|| BayouError::Config("cannot determine user data directory".to_string()))
 }
 
 fn default_config_path() -> Result<PathBuf> {
-    if let Some(home) = dirs::home_dir() {
-        return Ok(home.join(".config").join("bayou").join("config.toml"));
-    }
-    dirs::config_dir()
-        .map(|d| d.join("bayou").join("config.toml"))
+    home_dir()
+        .map(|home| home.join(".config/bayou/config.toml"))
         .ok_or_else(|| BayouError::Config("cannot determine user config directory".to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_paths_keep_existing_macos_state_and_config_locations() {
+        assert_eq!(
+            crate::ui::short_home(&default_root_dir().unwrap()),
+            "~/Library/Application Support/bayou"
+        );
+        assert_eq!(
+            crate::ui::short_home(&default_config_path().unwrap()),
+            "~/.config/bayou/config.toml"
+        );
+    }
 
     #[test]
     fn sanitize_slug_normalizes_and_lowercases_names() {

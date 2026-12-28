@@ -149,7 +149,7 @@ pub fn plural(count: usize, singular: &str, plural: &str) -> String {
 
 /// Shorten a leading `$HOME` prefix to `~` for human-facing output.
 pub fn short_home(path: &Path) -> String {
-    if let Some(home) = dirs::home_dir()
+    if let Some(home) = crate::paths::home_dir()
         && let Ok(rel) = path.strip_prefix(&home)
     {
         return if rel.as_os_str().is_empty() {

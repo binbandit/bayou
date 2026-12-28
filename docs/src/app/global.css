@@ -67,6 +67,12 @@
   letter-spacing: -0.02em;
 }
 
+/* The code theme sets keys and arguments in italics, which makes commands hard to read. */
+.shiki code span {
+  /* biome-ignore lint/complexity/noImportantStyles: overrides a more specific Fumadocs rule */
+  font-style: normal !important;
+}
+
 html {
   scrollbar-gutter: stable;
   scroll-behavior: smooth;
