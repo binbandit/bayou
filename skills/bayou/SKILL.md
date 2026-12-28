@@ -16,7 +16,7 @@ bayou --json ls --fast   # every workspace, including other people's and other a
 
 - Stay in the checkout you were given unless the task calls for a separate one.
 - If `bayou` is missing or the repository isn't registered, say so. Follow [references/setup.md](references/setup.md) only if the user asked for setup.
-- `Operation not permitted` usually means your sandbox blocked Bayou, which attaches disk images and writes outside the project. Request permission for that `bayou` command.
+- If you run in a sandbox, request permission for `bayou` commands from the first one. Once a repository is registered, even `repos` and `ls` open a lock file for writing in Bayou's Home folder, and others attach disk images. A sandbox can block both with `Operation not permitted`.
 
 ## Do a task in a workspace
 
