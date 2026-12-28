@@ -91,6 +91,16 @@ exclude_seed_paths = [".DS_Store"]
 DATABASE_URL = "postgres://localhost/app_slot_{{slot}}"
 ```
 
+## Agent Skill
+
+This repo includes a skill that teaches coding agents to work in Bayou workspaces, set Bayou up, look after it, and clean up safely. Install it with the `skills` CLI:
+
+```bash
+npx skills add binbandit/bayou --skill bayou
+```
+
+Add `-g` to use it in every project, or `-a codex` to pick an agent. The files are in [`skills/bayou`](skills/bayou).
+
 ## Claude Code Integration
 
 Add to `.claude/settings.json` (or `~/.claude/settings.json`):

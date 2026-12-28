@@ -1,0 +1,4 @@
+interface:
+  display_name: "Bayou"
+  short_description: "Work in fast, isolated Git workspaces with Bayou"
+  default_prompt: "Use $bayou to do this task in its own workspace, then tell me where to find the result."

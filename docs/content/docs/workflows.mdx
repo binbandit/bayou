@@ -63,6 +63,16 @@ bayou ls --fast
 
 By default, `bayou run` burns the workspace on exit **only if it is clean and has no unpushed work**. Pass `--force` (`bayou run --force -- <cmd>`) for truly throwaway runs like one-off benchmarks or fuzzing.
 
+### Teach your agents Bayou
+
+The Bayou skill shows coding agents how to work in a workspace, set Bayou up, look after it, and clean up safely. Install it with the `skills` CLI:
+
+```bash
+npx skills add binbandit/bayou --skill bayou
+```
+
+Add `-g` to use it in every project, or `-a codex` to pick an agent.
+
 ## Checkpoint and Fork Parallel Attempts
 
 Already halfway through an investigation or refactoring and want to try two different approaches from the exact same dirty tree and build state? Use `bayou fork`:
