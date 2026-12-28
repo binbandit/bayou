@@ -27,6 +27,8 @@ git -C "/path/to/app" fetch origin &&   # host path from `bayou repos`
 bayou new -r app fix/login              # creates branch fix/login and prints the path
 ```
 
+Use the repository's own remote where that isn't `origin`, here and in `--ref`.
+
 If `new` fails, stop. A name that is already taken belongs to another task, so choose a different one.
 
 From then on, use its **key**, `<repo>/<id>`, as `bayou ls` shows it. A plain `fix/login` can match a workspace called `login` in a repository called `fix`.

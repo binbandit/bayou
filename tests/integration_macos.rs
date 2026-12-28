@@ -1443,6 +1443,56 @@ exit 19
     assert!(!stderr.contains("Kept"), "{stderr}");
 }
 
+/// `bayou fork` unmounts its source for a moment, so the shell has to step out of it and back in.
+#[test]
+fn fork_from_inside_its_source_leaves_the_shell_where_it_was() {
+    let h = E2eHarness::new();
+    h.bayou_ok(&h.host_repo, &["init"]);
+    h.new_ws("taken");
+    let mounts = fs::canonicalize(&h.bayou_home)
+        .unwrap()
+        .join("mnt/monorepo");
+    let inside = mounts.join("shell-burn/packages/billing");
+    let inside = inside.display();
+    let fish = Command::new("/usr/bin/which").arg("fish").output().unwrap();
+    let fish = String::from_utf8(fish.stdout).unwrap();
+    let shells = ["/bin/zsh", "/bin/bash", fish.trim()];
+    for shell in shells.into_iter().filter(|shell| !shell.is_empty()) {
+        // Written so that all of these shells understand it.
+        let out = h.run_shell(
+            shell,
+            r#"
+cd packages/billing
+echo unsaved > note.txt
+bayou fork --name taken
+echo "refused $PWD $BAYOU_SLOT"
+bayou --json fork shell-burn --name copy > "$HOME/fork.json"
+echo "forked $PWD $BAYOU_SLOT"
+cat note.txt
+echo more >> note.txt
+bayou --quiet burn --force
+exit 0
+"#,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        for expected in [
+            format!("refused {inside} 1\n"),
+            format!("forked {inside} 1\nunsaved\n"),
+        ] {
+            assert!(stdout.contains(&expected), "{shell}:\n{stdout}\n{stderr}");
+        }
+        assert!(stderr.contains("already exists"), "{shell}:\n{stderr}");
+
+        // The copy has what was there at the time, and outlives its source.
+        let copy = PathBuf::from(h.bayou_ok(&h.host_repo, &["path", "copy"]));
+        let note = fs::read_to_string(copy.join("packages/billing/note.txt"));
+        assert_eq!(note.unwrap(), "unsaved\n", "{shell}");
+        h.bayou_ok(&h.host_repo, &["burn", "copy", "--force"]);
+        assert_eq!(h.state()["workspaces"].as_object().unwrap().len(), 1);
+    }
+}
+
 #[test]
 fn spawned_shell_never_burns_a_replacement_during_cd_or_exit() {
     let h = E2eHarness::new();

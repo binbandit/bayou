@@ -1277,14 +1277,29 @@ impl<B: StorageBackend> BayouEngine<B> {
             .paths
             .workspace_shadow_path(&repo_name, &child_id, &instance_id);
 
+        self.paths.ensure_repo_dirs(&repo_name)?;
+        let repo_mut = guard.state.repos.get_mut(&repo_name).unwrap();
+        let ckpt_path = self
+            .paths
+            .checkpoint_shadow_path(&repo_name, &repo_mut.next_id("ckpt"));
+        let new_src_shadow = self
+            .paths
+            .fork_live_shadow_path(&repo_name, &generate_instance_id());
+        if ckpt_path.exists() || new_src_shadow.exists() {
+            return Err(BayouError::State(format!(
+                "refusing to overwrite existing fork shadow artifact for '{src_key}'"
+            )));
+        }
+
         leave(&src_ws.mount_point);
         let src_backing = src_ws.backing();
         self.check_no_unfinished_fork(&src_ws)?;
         let shadow_exists = self.shadow_exists(&src_ws)?;
-        match self
+        let status = self
             .backend
-            .mount_status(&src_ws.mount_point, &src_backing)?
-        {
+            .mount_status(&src_ws.mount_point, &src_backing)?;
+        let was_mounted = status == MountStatus::MountedExpected;
+        match status {
             MountStatus::MountedForeign => {
                 return Err(BayouError::Backend(format!(
                     "refusing to fork workspace '{}': mount point '{}' is occupied by a different volume",
@@ -1310,55 +1325,43 @@ impl<B: StorageBackend> BayouEngine<B> {
             }
         }
 
-        self.paths.ensure_repo_dirs(&repo_name)?;
-        let repo_mut = guard.state.repos.get_mut(&repo_name).unwrap();
-        let ckpt_path = self
-            .paths
-            .checkpoint_shadow_path(&repo_name, &repo_mut.next_id("ckpt"));
-        let new_src_shadow = self
-            .paths
-            .fork_live_shadow_path(&repo_name, &generate_instance_id());
-        if ckpt_path.exists() || new_src_shadow.exists() {
-            return Err(BayouError::State(format!(
-                "refusing to overwrite existing fork shadow artifact for '{src_key}'"
-            )));
-        }
-
-        // CoW-clone source's shadow to checkpoint while keeping original `src_ws.shadow_path`
-        // intact until AFTER durable state commit so an interruption never loses the parent's data.
-        self.backend
-            .clone_backing_file(&src_ws.shadow_path, &ckpt_path)?;
-
         let mut new_readonly_chain = src_ws.readonly_shadows.clone();
         new_readonly_chain.push(ckpt_path.clone());
+        let promoted = (|| {
+            // CoW-clone source's shadow to checkpoint while keeping original `src_ws.shadow_path`
+            // intact until AFTER durable state commit so an interruption never loses the parent's data.
+            self.backend
+                .clone_backing_file(&src_ws.shadow_path, &ckpt_path)?;
 
-        // Write-ahead pin `ckpt_path` and `new_src_shadow` BEFORE remounting the parent onto
-        // `new_src_shadow` so even a crash between remount and final commit can NEVER allow GC to
-        // classify the parent's active replacement shadow or checkpoint as orphans!
-        if let Some(ws_mut) = guard.state.workspaces.get_mut(&src_key) {
-            ws_mut.pending_shadows = vec![ckpt_path.clone(), new_src_shadow.clone()];
-        }
-        guard.save()?;
+            // Write-ahead pin `ckpt_path` and `new_src_shadow` BEFORE remounting the parent onto
+            // `new_src_shadow` so even a crash between remount and final commit can NEVER allow GC to
+            // classify the parent's active replacement shadow or checkpoint as orphans!
+            if let Some(ws_mut) = guard.state.workspaces.get_mut(&src_key) {
+                ws_mut.pending_shadows = vec![ckpt_path.clone(), new_src_shadow.clone()];
+            }
+            guard.save()?;
 
-        // Re-attach source on top of checkpoint with a fresh writable shadow.
-        let src_vol = match self.backend.attach(&AttachSpec {
-            base_image: src_ws.base_image.clone(),
-            readonly_shadows: new_readonly_chain.clone(),
-            writable_shadow: Some(new_src_shadow.clone()),
-            mount_point: src_ws.mount_point.clone(),
-            read_only: false,
-        }) {
+            // Re-attach source on top of checkpoint with a fresh writable shadow.
+            self.backend.attach(&AttachSpec {
+                base_image: src_ws.base_image.clone(),
+                readonly_shadows: new_readonly_chain.clone(),
+                writable_shadow: Some(new_src_shadow.clone()),
+                mount_point: src_ws.mount_point.clone(),
+                read_only: false,
+            })
+        })();
+        let src_vol = match promoted {
             Ok(vol) => vol,
-            Err(err) => {
+            Err(mut err) => {
+                // Its own shadow is as it was, so mount that again.
                 let _ = fs::remove_file(&new_src_shadow);
                 let _ = fs::remove_file(&ckpt_path);
                 if let Some(ws_mut) = guard.state.workspaces.get_mut(&src_key) {
                     ws_mut.pending_shadows.clear();
                 }
-                if let Ok(restored) = self.backend.attach(&src_ws.attach_spec())
-                    && let Some(ws_mut) = guard.state.workspaces.get_mut(&src_key)
-                {
-                    ws_mut.device = restored.device;
+                if was_mounted {
+                    let restored = self.remount(&src_ws);
+                    apply_restore_result(&mut guard.state, &src_key, restored, &mut err);
                 }
                 let _ = guard.save();
                 return Err(err);
@@ -5124,6 +5127,42 @@ mod tests {
         *ctx.engine.backend.fail_mount_status.lock().unwrap() = false;
 
         ctx.burn("hardened").unwrap();
+    }
+
+    #[test]
+    fn a_fork_that_fails_leaves_its_source_as_it_was() {
+        let ctx = TestCtx::new();
+        let source = ctx.new_ws("source").workspace;
+        let draft = source.mount_point.join("draft");
+        fs::write(&draft, "unsaved").unwrap();
+        let home = ctx.tmp.path().join("bayou");
+        // Neither copying its changes nor saving the state can work without a place to write to.
+        for dir in [ctx.engine.paths.repo_checkpoints_dir("monorepo"), home] {
+            fs::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+            let failed = ctx.fork("source", "copy");
+            fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+            failed.unwrap_err();
+            assert_eq!(fs::read_to_string(&draft).unwrap(), "unsaved");
+            assert!(ctx.engine.backend.is_mounted(&source.mount_point));
+            let state = ctx.engine.store().load_readonly().unwrap();
+            assert_eq!(state.workspaces.len(), 1);
+            assert!(
+                state.workspaces["monorepo/source"]
+                    .pending_shadows
+                    .is_empty()
+            );
+        }
+
+        // One that wasn't mounted stays that way.
+        ctx.engine.backend.eject(&source.backing()).unwrap();
+        *ctx.engine.backend.fail_attach.lock().unwrap() = true;
+        ctx.fork("source", "copy").unwrap_err();
+        *ctx.engine.backend.fail_attach.lock().unwrap() = false;
+        assert!(!ctx.engine.backend.is_mounted(&source.mount_point));
+
+        let copy = ctx.fork("source", "copy").unwrap().workspace;
+        let copied = fs::read_to_string(copy.mount_point.join("draft"));
+        assert_eq!(copied.unwrap(), "unsaved");
     }
 
     #[test]
