@@ -90,7 +90,7 @@ Exit `3` means the workspace is unmounted, or holds work Bayou can't find anywhe
 
 Exit `6`, or a message with `dissented by PID`, means something is using the workspace, and that includes your own shell if it is inside. Move out, stop the servers you started, and try again. If your agent was started inside the workspace, leave the burn to whoever started it.
 
-Before repeating any burn, check that the key is still in `bayou ls`. Once it is gone, the same command can match a different workspace.
+Exit `4` means the workspace is already gone. Don't repeat a burn that worked, because someone's new workspace can have the same key by then.
 
 `--force` deletes unsaved work for good and kills whole programs that are using the workspace, such as an editor with other files open. Before using it, show the user what would be lost and which programs are using it, and get their agreement to both. Also rule out an [old build](references/setup.md#install), which can kill unrelated programs.
 

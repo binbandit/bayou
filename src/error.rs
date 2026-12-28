@@ -18,6 +18,9 @@ pub enum BayouError {
     #[error("workspace '{0}' not found")]
     WorkspaceNotFound(String),
 
+    #[error("workspace '{target}' not found; to burn '{found}', use its full name")]
+    OtherWorkspace { target: String, found: String },
+
     #[error("workspace '{0}' already exists")]
     WorkspaceAlreadyExists(String),
 
@@ -68,7 +71,7 @@ impl BayouError {
             Self::UnsupportedPlatform(_) => "unsupported_platform",
             Self::RepoNotFound(_) => "repo_not_found",
             Self::RepoAlreadyExists(_) => "repo_already_exists",
-            Self::WorkspaceNotFound(_) => "workspace_not_found",
+            Self::WorkspaceNotFound(_) | Self::OtherWorkspace { .. } => "workspace_not_found",
             Self::WorkspaceAlreadyExists(_) => "workspace_already_exists",
             Self::DirtyWorkspace { .. } => "dirty_workspace",
             Self::BusyWorkspace { .. } => "busy_workspace",
@@ -87,7 +90,9 @@ impl BayouError {
         match self {
             Self::InvalidInput(_) | Self::Config(_) => ExitCode::from(2),
             Self::DirtyWorkspace { .. } | Self::UnmountedWorkspace { .. } => ExitCode::from(3),
-            Self::RepoNotFound(_) | Self::WorkspaceNotFound(_) => ExitCode::from(4),
+            Self::RepoNotFound(_) | Self::WorkspaceNotFound(_) | Self::OtherWorkspace { .. } => {
+                ExitCode::from(4)
+            }
             Self::UnsupportedPlatform(_) => ExitCode::from(5),
             Self::BusyWorkspace { .. } => ExitCode::from(6),
             _ => ExitCode::FAILURE,
