@@ -214,14 +214,18 @@ fn read_state(path: &Path) -> Result<BayouState> {
 /// Only a `fork` that died leaves pending shadows behind: its checkpoint of the workspace, and the
 /// shadow it was moving the workspace to. Someone may have worked there since, so finish the move.
 fn finish_interrupted_fork(ws: &mut WorkspaceRecord) {
-    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified());
     let [checkpoint, shadow] = ws.pending_shadows.as_slice() else {
         return;
     };
     // An older Bayou went back to the old shadow. It no longer matches the checkpoint if it was
     // used after that.
-    let checkpointed = modified(checkpoint);
-    if shadow.exists() && checkpointed.is_some() && modified(&ws.shadow_path) == checkpointed {
+    let unused_since = match (modified(&ws.shadow_path), modified(checkpoint)) {
+        (Ok(old), Ok(checkpointed)) => old == checkpointed,
+        (Err(error), Ok(_)) => error.kind() == io::ErrorKind::NotFound,
+        (_, Err(_)) => false,
+    };
+    if shadow.exists() && unused_since {
         ws.readonly_shadows.push(checkpoint.clone());
         ws.shadow_path = shadow.clone();
         ws.clean_vol_modtime = None;
@@ -382,5 +386,7 @@ mod tests {
 
         File::create(&old).unwrap();
         assert_eq!(load().unwrap(), ws);
+        fs::remove_file(&old).unwrap();
+        assert_eq!(load().unwrap().shadow_path, new);
     }
 }

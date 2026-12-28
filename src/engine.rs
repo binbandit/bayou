@@ -1269,6 +1269,7 @@ impl<B: StorageBackend> BayouEngine<B> {
         }
 
         let src_backing = src_ws.backing();
+        self.check_no_unfinished_fork(&src_ws)?;
         let shadow_exists = self.shadow_exists(&src_ws)?;
         match self
             .backend
@@ -1647,6 +1648,9 @@ impl<B: StorageBackend> BayouEngine<B> {
         let mut saved_commit = None;
         let mut still_attached = None;
         let ws_backing = ws.backing();
+        if !force {
+            self.check_no_unfinished_fork(&ws)?;
+        }
         let shadow_exists = self.shadow_exists(&ws)?;
         let device = self.backend.mounted_device(&ws.mount_point);
         let (mount_status, busy) = std::thread::scope(|scope| {
@@ -1870,6 +1874,27 @@ impl<B: StorageBackend> BayouEngine<B> {
             }
         }
         Ok(exists)
+    }
+
+    /// Loading the state finishes a `fork` that died. If its shadow is still pending, both that and
+    /// the workspace's own can hold work, but only the workspace's own is ever checked.
+    fn check_no_unfinished_fork(&self, ws: &WorkspaceRecord) -> Result<()> {
+        let Some(shadow) = ws.pending_shadows.last() else {
+            return Ok(());
+        };
+        let name = shadow.file_name().unwrap_or_default();
+        let here = self.paths.repo_checkpoints_dir(&ws.repo).join(name);
+        for path in [shadow, &here] {
+            if file_exists_strict(path)? {
+                return Err(BayouError::State(format!(
+                    "a fork of workspace '{}' was interrupted and left more of its changes at '{}'; `bayou burn {} --force` discards both",
+                    ws.key(),
+                    path.display(),
+                    ws.key()
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn verify_frozen_shadow(
@@ -2483,7 +2508,8 @@ impl<B: StorageBackend> BayouEngine<B> {
                     continue;
                 }
             };
-            if shadow_exists && !prune_unmounted {
+            let has_changes = shadow_exists || self.check_no_unfinished_fork(&ws).is_err();
+            if has_changes && !prune_unmounted {
                 unmounted_workspaces_preserved.push(key);
                 continue;
             }
@@ -3850,6 +3876,40 @@ mod tests {
 
         ctx.engine.remove_repo("monorepo", true).unwrap();
         assert!(ctx.engine.backend.mounts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn work_left_by_an_interrupted_fork_is_only_discarded_by_force() {
+        let ctx = TestCtx::new();
+        let checkpoints = ctx.engine.paths.repo_checkpoints_dir("monorepo");
+        fs::create_dir_all(&checkpoints).unwrap();
+        let left_behind = checkpoints.join("fork-live-x.shadow");
+        // Once where it was recorded, and once where a symlink on the way there is gone.
+        for recorded in [checkpoints.clone(), ctx.tmp.path().join("gone")] {
+            let shadow = ctx.new_ws("work").workspace.shadow_path;
+            fs::write(&left_behind, b"mock-shadow").unwrap();
+            let mut guard = ctx.engine.store().lock().unwrap();
+            let ws = guard.state.workspaces.get_mut("monorepo/work").unwrap();
+            ws.pending_shadows = ["ckpt-x.shadow", "fork-live-x.shadow"]
+                .map(|name| recorded.join(name))
+                .to_vec();
+            guard.commit().unwrap();
+
+            for refused in [
+                ctx.burn("work").unwrap_err(),
+                ctx.fork("work", "copy").unwrap_err(),
+            ] {
+                assert!(refused.to_string().contains("interrupted"), "{refused}");
+            }
+            ctx.engine.backend.simulate_reboot();
+            fs::remove_file(&shadow).unwrap();
+            let kept = ctx.engine.gc(false, false).unwrap();
+            assert_eq!(kept.unmounted_workspaces_preserved, ["monorepo/work"]);
+            assert!(left_behind.exists());
+
+            ctx.burn_force("work").unwrap();
+            assert!(!left_behind.exists());
+        }
     }
 
     #[test]
