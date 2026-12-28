@@ -339,7 +339,8 @@ impl StorageBackend for AsifShadowBackend {
     fn exclude_from_backups(&self, root: &Path) {
         // Set the native Time Machine exclusion xattr directly (~0.1ms vs ~11s for `tmutil`).
         let mut plist_bytes = Vec::new();
-        if plist::to_writer_binary(&mut plist_bytes, &Value::String("com.apple.backupd".into()))
+        if Value::String("com.apple.backupd".into())
+            .to_writer_binary(&mut plist_bytes)
             .is_ok()
             && let Ok(path) = c_path(root)
         {
