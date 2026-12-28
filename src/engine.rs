@@ -1537,7 +1537,7 @@ impl<B: StorageBackend> BayouEngine<B> {
         {
             return Err(BayouError::WorkspaceNotFound(target.clone()));
         }
-        let key = resolve_workspace_key(
+        let key = resolve_burn_key(
             &guard.state,
             opts.target.as_deref(),
             opts.repo.as_deref(),
@@ -3232,6 +3232,42 @@ pub fn resolve_workspace_key(
     }
 }
 
+/// Like `resolve_workspace_key`, but never settles for a near match in place of the workspace that
+/// `target` names. Otherwise repeating a burn could burn a different workspace the second time.
+pub fn resolve_burn_key(
+    state: &BayouState,
+    target: Option<&str>,
+    repo_filter: Option<&str>,
+    cwd: &Path,
+) -> Result<String> {
+    let key = resolve_workspace_key(state, target, repo_filter, cwd)?;
+    let Some(target) = target.filter(|target| *target != key) else {
+        return Ok(key);
+    };
+    let ws = &state.workspaces[&key];
+    let path = Path::new(target);
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if path_equals_canon(&path, &ws.mount_point) {
+        return Ok(key);
+    }
+    let is_full_key = target
+        .split_once('/')
+        .is_some_and(|(repo, _)| match repo_filter {
+            // `-r app feat/login` is a name in `app`, even if there is a repository called `feat`.
+            Some(_) => repo == ws.repo,
+            None => state.repos.contains_key(repo),
+        });
+    let in_another_repo = repo_filter.is_none()
+        && resolve_repo_name(state, None, cwd).is_ok_and(|current| current != ws.repo);
+    if is_full_key || in_another_repo {
+        return Err(BayouError::OtherWorkspace {
+            target: target.to_owned(),
+            found: key,
+        });
+    }
+    Ok(key)
+}
+
 fn path_starts_with_canon(path: &Path, prefix: &Path) -> bool {
     let canon_prefix = fs::canonicalize(prefix).unwrap_or_else(|_| prefix.to_path_buf());
     path.starts_with(&canon_prefix) || path.starts_with(prefix)
@@ -4499,6 +4535,56 @@ mod tests {
         let remaining = ctx.engine.list_workspaces(None, true).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].key, "feat/login");
+    }
+
+    #[test]
+    fn repeating_a_burn_never_burns_another_workspace() {
+        let ctx = TestCtx::uninit();
+        let dirs = ["app", "other"].map(|name| {
+            let dir = ctx.tmp.path().join(name);
+            init_simple_repo(&dir, &[]);
+            commit_file(&dir, "f.txt", "init\n", "init");
+            ctx.init(&dir, Some(name)).unwrap();
+            dir
+        });
+        let new = |repo: &str, name: &str| {
+            let created = ctx.new_ws_in(Some(repo), ctx.tmp.path(), name);
+            created.workspace.mount_point
+        };
+        let burn = |target: &str, repo: Option<&str>, cwd: &Path| {
+            ctx.engine.burn_workspace(BurnOptions {
+                target: Some(target.into()),
+                repo: repo.map(str::to_owned),
+                cwd: cwd.to_path_buf(),
+                force: true,
+                ..Default::default()
+            })
+        };
+
+        new("app", "app/fix-z");
+        new("other", "login");
+        for (target, repo) in [
+            ("app/fix-z", None),
+            ("app/fix-z", Some("app")),
+            ("login", None),
+        ] {
+            new("app", target.trim_start_matches("app/"));
+            burn(target, repo, &dirs[0]).unwrap();
+            let again = burn(target, repo, &dirs[0]).unwrap_err();
+            assert_eq!(again.kind(), "workspace_not_found", "{target}: {again}");
+        }
+        burn("app/fix-z", None, ctx.tmp.path()).unwrap_err();
+
+        // Both can still be named, and so can one in another repository.
+        burn("app/app-fix-z", None, &dirs[0]).unwrap();
+        burn("other/login", None, &dirs[0]).unwrap();
+        let by_path = new("other", "by-path");
+        burn(by_path.to_str().unwrap(), None, &dirs[0]).unwrap();
+        new("other", "by-repo");
+        burn("by-repo", Some("other"), &dirs[0]).unwrap();
+        new("other", "Feat/outside");
+        burn("Feat/outside", None, ctx.tmp.path()).unwrap();
+        assert!(ctx.engine.list_workspaces(None, true).unwrap().is_empty());
     }
 
     #[test]

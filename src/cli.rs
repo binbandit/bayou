@@ -12,8 +12,8 @@ use crate::backend::{self, ExpectedBacking, StorageBackend};
 use crate::config;
 use crate::engine::{
     Background, BayouEngine, BurnOptions, CreateWorkspaceOptions, CreateWorkspaceResult,
-    ForkOptions, InitOptions, PushOptions, RunOptions, SyncOptions, resolve_repo_name,
-    resolve_workspace_key,
+    ForkOptions, InitOptions, PushOptions, RunOptions, SyncOptions, resolve_burn_key,
+    resolve_repo_name, resolve_workspace_key,
 };
 use crate::error::BayouError;
 use crate::paths::{BayouPaths, PrivateTempDir};
@@ -1154,6 +1154,10 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
                     ..Default::default()
                 }) {
                     Ok(_) | Err(BayouError::WorkspaceNotFound(_)) => Ok(ExitCode::SUCCESS),
+                    Err(err @ BayouError::OtherWorkspace { .. }) => {
+                        eprintln!("{} {err}", err_ui.warn());
+                        Ok(ExitCode::SUCCESS)
+                    }
                     Err(
                         BayouError::DirtyWorkspace { name, reason, .. }
                         | BayouError::BusyWorkspace {
@@ -1269,7 +1273,7 @@ fn plan_burn(
             .as_deref()
             == Some(cur_ws.repo.as_str())
     } else {
-        resolve_workspace_key(state, target.as_deref(), repo.as_deref(), cwd)
+        resolve_burn_key(state, target.as_deref(), repo.as_deref(), cwd)
             .ok()
             .as_deref()
             == Some(cur_key.as_str())
@@ -1878,6 +1882,11 @@ mod tests {
 
         // Must NOT trigger when burning another workspace, another repo, outside a workspace, or on --help/bad flags.
         assert!(plan_burn(&state, &subdir, &["burn", "feat-b"]).is_none());
+        // Or when the target is another workspace's full name, which may be gone by now.
+        let similar = mk_ws("mono", "mono-feat-c", Some("mono/feat-c"));
+        let inside = similar.mount_point.clone();
+        state.workspaces.insert(similar.key(), similar);
+        assert!(plan_burn(&state, &inside, &["burn", "mono/feat-c"]).is_none());
         assert!(plan_burn(&state, &subdir, &["burn", "--all", "-r", "other"]).is_none());
         assert!(plan_burn(&state, &subdir, &["burn", "--help"]).is_none());
         assert!(plan_burn(&state, &subdir, &["burn", "--no-such-flag"]).is_none());
