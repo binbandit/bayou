@@ -3328,12 +3328,12 @@ pub fn resolve_burn_key(
             Some(explicit) => repo == explicit,
             None => state.repos.contains_key(*repo),
         });
-    let (repo, name) = match (full_name, explicit_repo) {
-        (Some((repo, name)), _) => (Some(repo.to_owned()), name),
-        (None, Some(repo)) => (Some(repo), target),
-        (None, None) => (current_repo(state, cwd)?, target),
+    let (repo, id) = match (full_name, explicit_repo) {
+        // A full name holds the ID itself, which an older Bayou may have formed differently.
+        (Some((repo, id)), _) => (Some(repo.to_owned()), id.to_owned()),
+        (None, Some(repo)) => (Some(repo), sanitize_slug(target)?),
+        (None, None) => (current_repo(state, cwd)?, sanitize_slug(target)?),
     };
-    let id = sanitize_slug(name)?;
     let mut named = state
         .workspaces
         .values()
@@ -3341,11 +3341,13 @@ pub fn resolve_burn_key(
     if let (Some(ws), None) = (named.next(), named.next()) {
         return Ok(ws.key());
     }
-    let found = resolve_workspace_key(state, Some(target), repo_filter, cwd)?;
-    Err(BayouError::OtherWorkspace {
-        target: target.to_owned(),
-        found,
-    })
+    let target = target.to_owned();
+    match resolve_workspace_key(state, Some(&target), repo_filter, cwd) {
+        Ok(found) => Err(BayouError::OtherWorkspace { target, found }),
+        // Only one workspace could have been meant, however many have a similar name.
+        Err(_) if repo.is_some() => Err(BayouError::WorkspaceNotFound(target)),
+        Err(error) => Err(error),
+    }
 }
 
 /// The repository `cwd` belongs to, or `None` outside of all of them. Fails if several share it.
@@ -4730,7 +4732,24 @@ mod tests {
         new("app-2", "login");
         burn("login", None, &in_app).unwrap();
         burn("login", None, &dirs[0]).unwrap_err();
-        burn("login", Some("app-2"), &dirs[0]).unwrap();
+
+        // Several similar names elsewhere don't change the answer.
+        for repo in ["app", "other"] {
+            new(repo, "login");
+        }
+        burn("login", None, &dirs[1]).unwrap();
+        let again = burn("login", None, &dirs[1]).unwrap_err();
+        assert_eq!(again.kind(), "workspace_not_found", "{again}");
+
+        // An older Bayou could end an ID in a dot. Its full name never means the ID without one.
+        let mut state = ctx.engine.store().load_readonly().unwrap();
+        let mut old = state.workspaces["app/login"].clone();
+        old.id = "login.".into();
+        let resolve =
+            |state: &BayouState| resolve_burn_key(state, Some("app/login."), None, &dirs[0]);
+        assert!(resolve(&state).is_err());
+        state.workspaces.insert(old.key(), old);
+        assert_eq!(resolve(&state).unwrap(), "app/login.");
     }
 
     #[test]
