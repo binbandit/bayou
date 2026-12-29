@@ -1,67 +1,163 @@
 ---
 title: Benchmarks
-description: Measured spawn, burn, and write timings for bayou and git worktree on repositories from 10 files to a million.
+description: Bayou against git worktree, Twig and Sap, creating and removing worktrees of 6 to 1,000,000 files.
 ---
 
-Every number on this page was measured, on one machine, against `git worktree` on the same repositories.
+This page compares `bayou` with `git worktree` and with two tools that clone files with APFS, [Twig](https://github.com/leostera/git-twig) and [Sap](https://github.com/rtzll/sap). Everything ran on [one Mac](#how-we-measured), so your times will differ.
 
-## Setup
+- **Creating a worktree:** with a spare ready, `bayou` beat the other tools in every repository we tried from 1,000 files up.
+- **Removing one:** `bayou` was fastest from 10,000 files up, and about level at 2,000. The others are quicker on smaller repositories.
+- **Ten worktrees of a tiny repository in a row:** Git, Sap and Twig were all quicker than `bayou`.
+- **CPU time:** in the repository below, `bayou` used about half as much as Sap and a third as much as Git.
 
-- Apple M4 Max (16 cores, 48 GB), macOS 27.4, internal SSD, Git 2.98.0, `bayou` 0.1.0 release build.
-- Synthetic repositories of 10, 1,000, 10,000, 100,000, and 1,000,000 TypeScript-like files, 100 to a directory, every file unique. The million-file checkout is 4.2 GiB on disk.
-- Each repository is a fresh clone of a local bare `origin`, registered with `bayou init` and no warm command, so neither tool has dependencies to install.
-- Each timing is the median of 10 runs (5 at 100,000 files, 3 at a million) after one warmup run, with a one-second pause before each timed command. Every run spawns a workspace and tears it down again.
-- At each size `bayou` runs first and `git worktree` second, so `bayou` is never timed while the disk is still clearing a deleted checkout.
+Times run from starting the command until it returns. They leave out the work `bayou` does in advance: building the [base image](#one-time-setup) once, and preparing [spares](/docs/configuration#spare-workspaces) in the background.
 
-## Spawning a workspace
+## A real repository
 
-| Files | `git worktree add` | `bayou new` |
-| ---: | ---: | ---: |
-| 10 | 0.04s | 0.36s |
-| 1,000 | 0.10s | 0.34s |
-| 10,000 | 0.66s | 0.36s |
-| 100,000 | 6.5s | 0.37s |
-| 1,000,000 | 69.2s | 0.41s |
+One new worktree of [Pulumi's docs](https://github.com/pulumi/docs/tree/430261138aa08539cd598b9269bfe8f82fd49b78) (14,811 files), up to the end of the first `git status`:
 
-`bayou new` stays flat: attaching a shadow over the base image and APFS-cloning the pre-built Git index via `clonefile(2)` costs the same whatever the image holds. `git worktree add` checks out every file, so it grows with the repository. In the smallest repositories `git worktree` is faster. `bayou` is ahead by 10,000 files, 17x faster at 100,000 files and 170x faster at a million.
+| Tool | Median | Range | Extra disk |
+| --- | ---: | ---: | ---: |
+| Git | 3.58 s | 3.03 s to 3.71 s | 1.20 GiB |
+| Twig | 2.72 s | 2.70 s to 2.77 s | 2.1 MiB |
+| Sap | 692 ms | 679 ms to 710 ms | 2.1 MiB |
+| Sap, prewarmed | 105 ms | 100 ms to 121 ms | 2.1 MiB |
+| Bayou | 63 ms | 60 ms to 66 ms | 17.1 MiB |
+| Bayou, spares off | 359 ms | 343 ms to 366 ms | 17.1 MiB |
 
-macOS detaches a burned workspace's disk in the background, so a `bayou new` that starts the moment a burn returns takes 0.5s to 0.6s instead.
+`bayou` and Sap can both prepare worktrees in advance. `bayou` keeps two spares per repository by default. Sap keeps one if you run `git sap warm`, or more with `--slots`. "Spares off" is also roughly what `bayou` takes once its spares are used up.
 
-`git worktree` here only checks out files. A real workspace also needs its dependencies and build caches, which a `bayou` base image already holds.
+The same worktree in CPU time, added up over all cores. This includes what continues after the command returns, such as preparing the next worktree:
 
-## Tearing it down
+| Tool | Create and first status | Remove | Total |
+| --- | ---: | ---: | ---: |
+| Git | 5.1 s | 1.7 s | 6.8 s |
+| Twig | 6.1 s | 1.5 s | 7.6 s |
+| Sap | 3.4 s | 1.4 s | 4.8 s |
+| Sap, prewarmed | 2.7 s | 1.6 s | 4.3 s |
+| Bayou | 1.2 s | 0.9 s | 2.1 s |
 
-| Files | `git worktree remove` | `bayou burn` (untouched) | `bayou burn` (after edit + commit + push) |
-| ---: | ---: | ---: | ---: |
-| 10 | 0.03s | 0.14s | 0.17s |
-| 1,000 | 0.09s | 0.14s | 0.17s |
-| 10,000 | 0.60s | 0.14s | 0.23s |
-| 100,000 | 4.4s | 0.14s | 0.71s |
-| 1,000,000 | 43.3s | 0.15s | 7.8s |
+`git status` spreads its work over many cores, whichever tool made the worktree, so short peaks of several hundred percent are normal.
 
-Before deleting a shadow file, `bayou burn` proves the workspace holds no unsaved work with zero TOCTOU window: it checks open file descriptors via native `libproc`, checks the APFS volume modification timestamp, unmounts the live mount in place, remounts the exact same attached block device strictly read-only, verifies no late write landed during unmount, and lets macOS detach the device in the background (see [Safety & Burn Guarantees](/docs/safety)).
+## Time to a clean worktree
 
-- **Untouched workspaces** skip the full working-tree walk using APFS's strictly monotonic `volume_modtime`: about 0.15s from 10 files to a million, 31x faster than `git worktree remove` at 100,000 files and 287x faster at a million.
-- **Edited workspaces** need every file checked, so this grows with the repository. `bayou` parses `.git/index` directly in Rust and scans directories across up to 16 cores with macOS `getattrlistbulk(2)`, which keeps `bayou burn` 6.1x faster than `git worktree remove` at 100,000 files (0.71s vs 4.4s) and 5.5x faster at a million files (7.8s vs 43.3s).
-- **Small repositories** are quicker to remove with `git worktree`, which has few files to delete.
-- **`bayou ls`** on an untouched workspace takes about 33ms from 10 files to a million, or 13 to 15ms when you run it again straight away.
+Creating the worktree and running the first `git status`:
+
+| Repository | Files | Git | Twig | Sap | Sap, prewarmed | Bayou | Bayou, spares off |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Workers starter x 10 | 6 | **227 ms** | 1.72 s | 499 ms | 558 ms | 2.68 s | 3.11 s |
+| git-twig x 10 | 45 | **268 ms** | 1.79 s | 521 ms | 560 ms | 2.55 s | 3.11 s |
+| Synthetic | 10 | **31 ms** | 221 ms | 73 ms | 61 ms | 46 ms | 264 ms |
+| Synthetic | 1,000 | 122 ms | 298 ms | 87 ms | 59 ms | **32 ms** | 405 ms |
+| Axo | 2,083 | 297 ms | 705 ms | 150 ms | 81 ms | **34 ms** | 408 ms |
+| Synthetic | 10,000 | 836 ms | 996 ms | 265 ms | 70 ms | **42 ms** | 325 ms |
+| Pulumi docs | 14,811 | 3.58 s | 2.72 s | 692 ms | 105 ms | **63 ms** | 359 ms |
+| OpenClaw | 65,500 | 6.95 s | 9.96 s | 2.28 s | 554 ms | **300 ms** | 639 ms |
+| Synthetic | 100,000 | 6.81 s | 6.05 s | 2.48 s | 762 ms | **391 ms** | 685 ms |
+| Synthetic | 1,000,000 | 75.5 s | 145.9 s | 39.1 s | 13.2 s | 5.91 s | **4.74 s** |
+
+The first two rows create ten worktrees one after another. Prepared worktrees run out quickly there, and preparing new ones competes with the next command. If you often start several agents together, [raise the number of spares](/docs/configuration#spare-workspaces).
+
+Creating the worktree on its own:
+
+| Repository | Files | Git | Twig | Sap | Sap, prewarmed | Bayou | Bayou, spares off |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Synthetic | 10 | **18 ms** | 212 ms | 65 ms | 53 ms | 29 ms | 255 ms |
+| Synthetic | 1,000 | 95 ms | 290 ms | 78 ms | 51 ms | **23 ms** | 367 ms |
+| Axo | 2,083 | 217 ms | 695 ms | 139 ms | 66 ms | **21 ms** | 375 ms |
+| Synthetic | 10,000 | 687 ms | 979 ms | 249 ms | 53 ms | **20 ms** | 289 ms |
+| Pulumi docs | 14,811 | 3.01 s | 2.70 s | 660 ms | 75 ms | **26 ms** | 297 ms |
+| OpenClaw | 65,500 | 6.08 s | 9.88 s | 2.19 s | 438 ms | **26 ms** | 340 ms |
+| Synthetic | 100,000 | 6.50 s | 5.94 s | 2.37 s | 662 ms | **32 ms** | 306 ms |
+| Synthetic | 1,000,000 | 71.6 s | 137.3 s | 30.8 s | 6.13 s | **38 ms** | 538 ms |
+
+`bayou new` takes about as long at any size, because the files are already in the disk image it uses. The first `git status` still has to look at every file, so it takes longer in larger repositories. With a million files it took longer in a spare than in a workspace made on the spot, so turning spares off was quicker overall there.
+
+The base image was up to date with the commit we asked for. Starting from another commit makes `bayou` check out the difference first, unless you run `bayou sync`.
+
+These worktrees only hold the files Git tracks. A `bayou` workspace also starts with everything else in your base image, such as dependencies and build caches. Sap can also clone ignored folders if you name them, which we didn't time.
+
+## Removing a worktree
+
+After that first `git status`, with no other changes:
+
+| Repository | Files | Git | Twig | Sap | Bayou |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Workers starter x 10 | 6 | **144 ms** | 250 ms | 204 ms | 1.39 s |
+| git-twig x 10 | 45 | **185 ms** | 272 ms | 230 ms | 1.45 s |
+| Synthetic | 10 | **21 ms** | 28 ms | 32 ms | 125 ms |
+| Synthetic | 1,000 | 83 ms | 73 ms | **65 ms** | 136 ms |
+| Axo | 2,083 | 229 ms | 198 ms | 142 ms | **134 ms** |
+| Synthetic | 10,000 | 563 ms | 407 ms | 425 ms | **191 ms** |
+| Pulumi docs | 14,811 | 916 ms | 810 ms | 823 ms | **220 ms** |
+| OpenClaw | 65,500 | 3.33 s | 2.92 s | 3.08 s | **502 ms** |
+| Synthetic | 100,000 | 4.07 s | 3.71 s | 3.73 s | **728 ms** |
+| Synthetic | 1,000,000 | 56.7 s | 63.6 s | 69.3 s | **8.32 s** |
+
+Unmounting the workspace gives `bayou burn` a fixed cost. macOS then detaches the disk image in the background, which can slow down a `bayou new` that starts right after a burn. The other tools are done when they return.
+
+A workspace has its own `.git`, so `bayou burn` also checks for unpushed commits, stashes and local tags (see [Safety & Burn Guarantees](/docs/safety)). The other tools keep those in the main repository.
+
+If nothing has written to the workspace, `bayou` can tell from the volume's modification time and skips the files. The first `git status` saves an updated index, which counts as a write, so from then on a burn checks every file:
+
+| Repository | Files | Nothing written | After `git status` | After an edit, a commit and a push |
+| --- | ---: | ---: | ---: | ---: |
+| Synthetic | 10 | 95 ms | 125 ms | 138 ms |
+| Synthetic | 1,000 | 112 ms | 136 ms | 165 ms |
+| Axo | 2,083 | 142 ms | 134 ms | 185 ms |
+| Synthetic | 10,000 | 108 ms | 191 ms | 206 ms |
+| Pulumi docs | 14,811 | 121 ms | 220 ms | 237 ms |
+| OpenClaw | 65,500 | 120 ms | 502 ms | 496 ms |
+| Synthetic | 100,000 | 113 ms | 728 ms | 783 ms |
+| Synthetic | 1,000,000 | 140 ms | 8.32 s | 8.23 s |
+
+## Disk space
+
+What the new worktree adds after the first `git status`. The first two rows are totals for ten worktrees, and the last column is one base image that all of a repository's workspaces share:
+
+| Repository | Files | Git | Twig | Sap | Bayou | Bayou base image |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Workers starter x 10 | 6 | 520 KiB | 280 KiB | 240 KiB | 140 MiB | 13.3 MiB |
+| git-twig x 10 | 45 | 4.9 MiB | 320 KiB | 280 KiB | 141 MiB | 15.4 MiB |
+| Synthetic | 10 | 68 KiB | 28 KiB | 24 KiB | 14.0 MiB | 13.3 MiB |
+| Synthetic | 1,000 | 4.0 MiB | 120 KiB | 116 KiB | 14.1 MiB | 18.9 MiB |
+| Axo | 2,083 | 29.7 MiB | 280 KiB | 276 KiB | 14.3 MiB | 45.8 MiB |
+| Synthetic | 10,000 | 40.0 MiB | 968 KiB | 964 KiB | 14.9 MiB | 59.9 MiB |
+| Pulumi docs | 14,811 | 1.20 GiB | 2.1 MiB | 2.1 MiB | 17.1 MiB | 1.25 GiB |
+| OpenClaw | 65,500 | 886 MiB | 7.2 MiB | 7.2 MiB | 20.4 MiB | 965 MiB |
+| Synthetic | 100,000 | 400 MiB | 9.2 MiB | 9.2 MiB | 23.2 MiB | 492 MiB |
+| Synthetic | 1,000,000 | 3.91 GiB | 98.8 MiB | 98.8 MiB | 115 MiB | 4.64 GiB |
+
+A workspace starts at about 14 MiB and grows as things are written to it. Each spare also takes about 15 MiB of disk and 66 MB of memory until it is used.
 
 ## One-time setup
 
-`bayou init` seeds the base image in parallel across CPU cores, stamps APFS stat metadata straight into the base index when the host checkout is clean, and sets the native Time Machine exclusion xattr directly (single runs):
+`bayou init` builds the base image. The other tools don't need this step. Single runs:
 
-| Files | `bayou init` |
-| ---: | ---: |
-| 10 | 1.4s |
-| 1,000 | 1.4s |
-| 10,000 | 1.8s |
-| 100,000 | 4.5s |
-| 1,000,000 | 48s |
-
-## Workspace size
-
-Because `bayou new` clones `.bayou-base-index` into `.git/index` with APFS `clonefile(2)` (0 shadow bytes written), a fresh workspace's shadow delta stays flat at **14 to 15 MiB** across every repository size from 10 files to a million.
+| Repository | Files | `bayou init` |
+| --- | ---: | ---: |
+| Synthetic | 10 | 1.52 s |
+| Synthetic | 1,000 | 1.25 s |
+| Axo | 2,083 | 1.77 s |
+| Synthetic | 10,000 | 1.42 s |
+| Pulumi docs | 14,811 | 4.16 s |
+| OpenClaw | 65,500 | 4.19 s |
+| Synthetic | 100,000 | 4.62 s |
+| Synthetic | 1,000,000 | 49.6 s |
 
 ## Write speed
 
-Writing a 4 GiB file of random data into a fresh workspace, `sync` included, ran at 1.0 to 2.1 GB/s over ten runs (median 1.6 GB/s). The same write to a new file on the host volume ran at 1.2 to 3.8 GB/s (median 2.2 GB/s). Rewriting space a workspace has already allocated ran at 0.8 to 3.5 GB/s (median 1.9 GB/s).
+From an earlier run on the same Mac: writing a 4 GiB file of random data into a fresh workspace, `sync` included, ran at 1.0 to 2.1 GB/s over ten runs (median 1.6 GB/s). The same write to a new file on the host volume ran at 1.2 to 3.8 GB/s (median 2.2 GB/s). Rewriting space a workspace has already allocated ran at 0.8 to 3.5 GB/s (median 1.9 GB/s).
+
+## How we measured
+
+- **Machine:** Apple M4 Max (16 cores, 48 GB), macOS 27.4, internal SSD. OpenClaw, 100,000 files, the end of the `git-twig` run and the million-file `bayou init` ran on battery, and the rest on mains power.
+- **Versions:** Git 2.98.0, and release builds of Twig 0.9.0, Sap 0.2.2 and `bayou` at `35a9756`.
+- **Repositories:** the named ones hold the same files as in [Sap's benchmark](https://github.com/rtzll/sap/blob/main/docs/benchmark.md). Synthetic ones hold unique TypeScript-like files, 100 to a directory.
+- **Creating:** `git worktree add --detach <path> HEAD`, the same arguments for `git twig new` and `git sap new`, and `bayou -q new <name>`. The first status is `git status --porcelain --untracked-files=no`. Plain Sap ran with `SAP_NO_POOL=1`, and "spares off" is `spare_workspaces = 0`.
+- **Removing:** `git worktree remove`, `git twig remove`, `git sap remove` and `bayou -q burn`.
+- **Runs:** the median of six rounds after a warm-up. OpenClaw and 100,000 files got four, and a million files three. Each round starts with a different tool. Before each timing we waited until background work had finished and the spares and prewarmed worktree were ready.
+- **CPU time:** the median of three rounds, measured on mains power after the other runs. It covers the commands, the background processes of Sap and `bayou`, and the macOS services that manage disk images. It leaves out work in the kernel's own threads, where one round showed no clear difference between the tools, and the one-time setup.
+- **Checks:** in the warm-up, every worktree had to be at the right commit, be clean in `git status` and have the same files and contents as the original checkout.
+- **Settings:** `bayou` turns on Git's untracked cache and `core.checkStat = minimal` in its workspaces, and runs one `git status` in each spare in advance. The other tools used Git's defaults.
+- **Disk space:** private bytes in regular files, including Git's own files for the worktree. For `bayou` it is the size of the workspace's shadow file.

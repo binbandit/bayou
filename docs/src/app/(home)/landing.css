@@ -663,61 +663,51 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+  list-style: none;
 }
 
 .landing .bar-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: 14ch 1fr 6ch;
   align-items: center;
-  gap: 10px;
-  width: 100%;
+  gap: 12px;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  color: var(--ink-chart-title);
 }
 
-.landing .bar-track {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.landing .bar-row.bayou-row {
+  color: var(--teal-brand);
 }
 
 .landing .bar-fill {
-  height: 26px;
-  display: flex;
-  align-items: center;
-  padding: 0 10px;
-  font-family: var(--font-mono);
-  font-size: 14px;
+  display: block;
+  height: 22px;
+  min-width: 3px;
+  background-color: var(--chart-git-bar);
   transform-origin: left center;
   transform: scaleX(0);
   transition: transform 700ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-.landing .bar-fill.git-bar {
-  width: 95%;
-  background-color: var(--chart-git-bar);
-  color: var(--ink-main);
-  justify-content: space-between;
-}
-
-/* to scale against the git bar: 0.41s against 69.2s */
-.landing .bar-fill.bayou-bar {
-  width: calc(95% * 0.41 / 69.2);
-  min-width: 3px;
-  padding: 0;
+.landing .bayou-row .bar-fill {
   background-color: var(--teal-brand);
-  color: var(--bg-page);
-  justify-content: center;
-  transition-delay: 120ms;
 }
 
 .landing .benchmarks-section.in-view .bar-fill {
   transform: scaleX(1);
 }
 
-.landing .bar-meta-outside {
+.landing .bar-time {
+  text-align: right;
+}
+
+.landing .chart-note {
+  margin-top: 20px;
   font-family: var(--font-mono);
-  font-size: 14px;
-  color: var(--teal-brand);
-  white-space: nowrap;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--ink-bench-intro);
 }
 
 .landing .line-chart-svg {
