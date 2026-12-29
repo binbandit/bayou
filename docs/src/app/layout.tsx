@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import { Provider } from "@/components/provider";
+import { withBasePath } from "@/lib/shared";
 import "./global.css";
 
 const inter = Inter({
@@ -39,6 +40,9 @@ export default function Layout({ children }: LayoutProps<"/">) {
       className={`${inter.variable} ${jetbrainsMono.variable} dark`}
       suppressHydrationWarning
     >
+      <head>
+        <link rel="describedby" href={withBasePath("/llms.txt")} />
+      </head>
       <body className="flex flex-col min-h-screen font-sans antialiased">
         <Provider>{children}</Provider>
       </body>

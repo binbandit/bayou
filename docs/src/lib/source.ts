@@ -2,7 +2,7 @@ import { llms, loader } from "fumadocs-core/source";
 import { metaSchema, pageSchema } from "fumadocs-core/source/schema";
 import { applyMdxPreset } from "fumadocs-mdx/config";
 import { defineDocs } from "fumadocs-mdx/macro";
-import { docsRoute, withBasePath } from "./shared";
+import { docsRoute, getMarkdownPath, siteUrl } from "./shared";
 
 const docs = defineDocs({
   dir: "content/docs",
@@ -26,12 +26,19 @@ export const source = loader({
   plugins: [],
 });
 
-export const docsLlms = llms(source, {
-  renderPage: async (page) => `# ${page.data.title} (${withBasePath(page.url)})
+function markdownUrl(url: string) {
+  return `${siteUrl}${getMarkdownPath(url)}`;
+}
 
-${await page.data.getText("processed")}`,
-  renderUrl: (item) =>
-    withBasePath(
-      /^\/.*\.(md|txt)$/.test(item.url) ? `/llms.mdx${item.url}` : item.url,
-    ),
+export const docsLlms = llms(source, {
+  renderUrl: ({ url }) => (url.startsWith("/") ? markdownUrl(url) : url),
+  renderPage: async (page) => {
+    const text = await page.data.getText("processed");
+    // Fumadocs preserves both Markdown links and MDX card hrefs as authored.
+    const body = text.replace(
+      /(?<=\]\(|href=")\/docs(?:\/[\w-]+)*(?=[#?)"])/g,
+      markdownUrl,
+    );
+    return `# ${page.data.title} (${siteUrl}${page.url})\n\n${body}`;
+  },
 });
