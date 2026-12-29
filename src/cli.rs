@@ -1609,6 +1609,8 @@ bayou() {
     local _bayou_action="path" _bayou_target _bayou_env_script
     [ "$_bayou_sub" = "go" ] && _bayou_action="new"
     _bayou_target="$(command @BAYOU@ ${_bayou_pre_args[@]+"${_bayou_pre_args[@]}"} "$_bayou_action" ${_bayou_post_args[@]+"${_bayou_post_args[@]}"})" || return $?
+    # It printed help rather than a path.
+    [ -d "$_bayou_target" ] || { command @BAYOU@ "$@"; return $?; }
     _bayou_env_script="$(command @BAYOU@ env "$_bayou_target")" || return $?
     cd "$_bayou_target" || return $?
     _bayou_unset_env
@@ -1680,6 +1682,11 @@ function bayou
     end
     set -l action (test "$sub" = "go"; and echo new; or echo path)
     set -l target (command @BAYOU@ $pre_args $action $post_args); or return $status
+    # It printed help rather than a path.
+    if not test -d "$target"
+      command @BAYOU@ $argv
+      return $status
+    end
     set -l env_lines (command @BAYOU@ env --shell fish $target); or return $status
     cd $target; or return $status
     _bayou_unset_env
