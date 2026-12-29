@@ -9,18 +9,14 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   bayou:
     name: Build and test
-    # The end-to-end tests create and attach real ASIF disk images, which need macOS 26.
-    runs-on: macos-26
+    # ASIF tests need macOS 26. GitHub's arm64 pool frequently cancels jobs before startup.
+    runs-on: macos-26-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,9 +26,17 @@ jobs:
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
 
-      # Without Fish, its burn test passes without running.
+      # Homebrew has no Intel macOS bottle. Use the universal binary so the Fish tests run.
       - name: Install Fish
-        run: brew install fish
+        run: |
+          cd "$RUNNER_TEMP"
+          version=4.10.0
+          curl -fsSL --retry 3 -o fish.zip "https://github.com/fish-shell/fish-shell/releases/download/$version/fish-$version.app.zip"
+          echo '4d57140838d1f05701c67bce1282c8dde1fc7d1f6ba5693e9dfe8ac14229ceb1  fish.zip' | shasum -a 256 -c -
+          unzip -q fish.zip
+          fish_bin="$PWD/fish-$version.app/Contents/Resources/base/usr/local/bin"
+          test -x "$fish_bin/fish"
+          echo "$fish_bin" >> "$GITHUB_PATH"
 
       - name: Check formatting
         run: cargo fmt --check
@@ -44,7 +48,9 @@ jobs:
         run: cargo build --release --locked
 
       - name: Test
-        run: cargo test --locked
+        run: |
+          fish --version
+          cargo test --locked
 
   # Build docs is a required check, so only skip steps inside the job.
   docs:
