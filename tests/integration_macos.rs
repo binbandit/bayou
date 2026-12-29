@@ -1522,6 +1522,34 @@ fn shell_integration_shows_help_for_go_and_cd() {
 }
 
 #[test]
+fn ls_with_a_bare_repo_flag_lists_the_repository_you_are_in() {
+    let h = E2eHarness::new();
+    let outside = h._tmp.path();
+    let other_host = outside.join("other");
+    git(outside, &["clone", "-q", "origin.git", "other"]);
+    h.bayou_ok(&h.host_repo, &["init"]);
+    h.bayou_ok(&other_host, &["init"]);
+    let ws = h.new_ws("one");
+    let other_ws = PathBuf::from(h.bayou_ok(&other_host, &["new", "two"]));
+    let keys = |cwd: &Path, args: &[&str]| -> Vec<String> {
+        let listed = h.bayou_json(cwd, args);
+        let listed = listed.as_array().unwrap().iter();
+        listed
+            .map(|ws| ws["key"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(keys(&h.host_repo, &["ls", "-r"]), ["monorepo/one"]);
+    assert_eq!(keys(&ws, &["ls", "-r", "--fast"]), ["monorepo/one"]);
+    assert_eq!(keys(&other_host, &["list", "--repo"]), ["other/two"]);
+    assert_eq!(keys(&other_ws, &["ls", "-r"]), ["other/two"]);
+    assert_eq!(keys(&h.host_repo, &["ls", "-r", "other"]), ["other/two"]);
+    assert_eq!(keys(outside, &["ls"]).len(), 2);
+    let err = h.bayou_err_json(outside, &["ls", "-r"], 2);
+    let message = err["error"]["message"].as_str().unwrap();
+    assert!(message.contains("available: monorepo, other"), "{message}");
+}
+
+#[test]
 fn spawned_shell_never_burns_or_forks_a_replacement_during_cd_or_exit() {
     let h = E2eHarness::new();
     h.bayou_ok(&h.host_repo, &["init"]);

@@ -53,6 +53,9 @@ bayou run feat/search-index -- claude
 
 # Inspect all active workspaces, slots, ports, delta sizes, and Git status
 bayou ls
+
+# Only the repository you are in
+bayou ls -r
 ```
 
 For massive monorepos where running `git status` across ten workspaces adds latency, pass `--fast` to skip per-workspace Git inspection:
