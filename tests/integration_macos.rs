@@ -99,6 +99,7 @@ APP_DB = "bayou_slot_{{slot}}"
             .current_dir(cwd)
             .env("BAYOU_HOME", &self.bayou_home)
             .env("BAYOU_CONFIG", &self.bayou_config)
+            .env("BAYOU_TEST_BIN", env!("CARGO_BIN_EXE_bayou"))
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
         cmd
@@ -141,6 +142,11 @@ APP_DB = "bayou_slot_{{slot}}"
 
     fn state(&self) -> Value {
         serde_json::from_slice(&fs::read(self.bayou_home.join("state.json")).unwrap()).unwrap()
+    }
+
+    fn shadow_of(&self, name: &str) -> String {
+        let ws = &self.state()["workspaces"][format!("monorepo/{name}")];
+        ws["shadow_path"].as_str().unwrap().to_owned()
     }
 
     /// Wait for the background refill to have one spare ready, and return its mount point.
@@ -483,31 +489,31 @@ fn burn_is_not_fooled_by_evidence_that_only_looks_external() {
     h.bayou_ok(&h.host_repo, &["burn", "pointer"]);
 }
 
+fn attached(path: &str) -> bool {
+    let info = Command::new("/usr/bin/hdiutil")
+        .arg("info")
+        .output()
+        .unwrap();
+    assert!(info.status.success(), "{info:?}");
+    String::from_utf8_lossy(&info.stdout).contains(path)
+}
+
+fn assert_ejected(shadow: &str) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while attached(shadow) {
+        assert!(Instant::now() < deadline, "{shadow} is still attached");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn gits_file_monitor_and_open_files_do_not_leave_a_volume_behind() {
     let h = E2eHarness::new();
     h.bayou_ok(&h.host_repo, &["init"]);
-    let attached = |shadow: &str| {
-        let info = Command::new("/usr/bin/hdiutil").arg("info").output();
-        let info = info.unwrap();
-        assert!(info.status.success(), "{info:?}");
-        String::from_utf8_lossy(&info.stdout).contains(shadow)
-    };
-    let shadow_of = |name: &str| {
-        let ws = &h.state()["workspaces"][format!("monorepo/{name}")];
-        ws["shadow_path"].as_str().unwrap().to_owned()
-    };
-    let assert_ejected = |shadow: &str| {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while attached(shadow) {
-            assert!(Instant::now() < deadline, "{shadow} is still attached");
-            thread::sleep(Duration::from_millis(100));
-        }
-    };
 
     // Git keeps this process running inside the workspace, but it is nobody's work.
     let ws = h.new_ws("monitored");
-    let shadow = shadow_of("monitored");
+    let shadow = h.shadow_of("monitored");
     git(&ws, &["-c", "core.fsmonitor=true", "status"]);
     let program = Program::in_folder(&ws);
     h.bayou_err_json(&h.host_repo, &["burn", "monitored", "--force"], 6);
@@ -520,7 +526,7 @@ fn gits_file_monitor_and_open_files_do_not_leave_a_volume_behind() {
 
     // The volume of a workspace burned by force is ejected as well.
     let ws = h.new_ws("unsaved");
-    let shadow = shadow_of("unsaved");
+    let shadow = h.shadow_of("unsaved");
     fs::write(ws.join("note.txt"), "unsaved").unwrap();
     h.bayou_ok(&h.host_repo, &["burn", "unsaved", "--force"]);
     assert!(!ws.exists());
@@ -730,10 +736,10 @@ fn new_uses_a_spare_volume_without_weakening_burn() {
     assert!(ws.join("node_modules/dep-a/index.js").exists());
     assert_eq!(git(&ws, &["status", "--porcelain"]), "");
     assert_eq!(git(&ws, &["branch", "--show-current"]), "feat/claimed");
-    let shadow = h.state()["workspaces"]["monorepo/feat-claimed"]["shadow_path"].clone();
-    assert!(shadow.as_str().unwrap().contains("/spare-"));
+    let shadow = h.shadow_of("feat-claimed");
+    assert!(shadow.contains("/spare-"));
     h.bayou_ok(&h.host_repo, &["burn", "feat-claimed"]);
-    assert!(!Path::new(shadow.as_str().unwrap()).exists());
+    assert!(!Path::new(&shadow).exists());
 
     // Even an edit that no timestamp shows yet blocks burn.
     h.spare();
@@ -749,15 +755,11 @@ fn new_uses_a_spare_volume_without_weakening_burn() {
     assert_eq!(git(&ws, &["status", "--porcelain"]), "");
     assert!(!ws.join("stray.txt").exists());
 
-    // Nothing stays attached once the repository is gone.
+    // The earlier burn ejects in the background. Repository removal must eject its own disks.
     h.spare();
+    assert_ejected(&shadow);
     h.bayou_ok(&h.host_repo, &["repos", "remove", "monorepo", "--force"]);
-    let attached = Command::new("/usr/bin/hdiutil")
-        .arg("info")
-        .output()
-        .unwrap();
-    let home = h.bayou_home.to_str().unwrap();
-    assert!(!String::from_utf8_lossy(&attached.stdout).contains(home));
+    assert!(!attached(h.bayou_home.to_str().unwrap()));
 }
 
 #[test]
@@ -1022,26 +1024,15 @@ fn real_macos_asif_end_to_end_lifecycle_and_safety() {
 
     // 7. Stacked sync + persisted warm_cmd (with overlapping `bayou gc` invoked live during sync
     // via config warm_cmd) + compaction!
-    let bin_exe = env!("CARGO_BIN_EXE_bayou");
-    fs::write(
-        &h.bayou_config,
-        format!(
-            r#"
-[defaults]
-image_size = "2g"
-max_sync_depth = 2
-spare_workspaces = 0
-port_base = 4100
-port_stride = 10
-
-[defaults.env]
-APP_PORT = "{{{{port}}}}"
-APP_DB = "bayou_slot_{{{{slot}}}}"
-
+    let mut config = fs::OpenOptions::new()
+        .append(true)
+        .open(&h.bayou_config)
+        .unwrap();
+    writeln!(
+        config,
+        r#"
 [repos.monorepo]
-warm_cmd = "{bin_exe} gc && echo warmed >> node_modules/.warm_log"
-"#
-        ),
+warm_cmd = '"$BAYOU_TEST_BIN" gc && echo warmed >> node_modules/.warm_log'"#
     )
     .unwrap();
     fs::write(h.host_repo.join("from-first-layer.txt"), "keep me\n").unwrap();
