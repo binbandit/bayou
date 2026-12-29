@@ -25,7 +25,7 @@ One new worktree of [Pulumi's docs](https://github.com/pulumi/docs/tree/43026113
 | Bayou | 63 ms | 60 ms to 66 ms | 17.1 MiB |
 | Bayou, spares off | 359 ms | 343 ms to 366 ms | 17.1 MiB |
 
-`bayou` and Sap can both prepare worktrees in advance. `bayou` keeps two spares per repository by default. Sap keeps one if you run `git sap warm`, or more with `--slots`. "Spares off" is also roughly what `bayou` takes once its spares are used up.
+`bayou` and Sap can both prepare worktrees in advance. `bayou` keeps two spares per repository by default. Sap keeps one if you run `git sap warm <branch>`, or more with `--slots`. "Spares off" is also roughly what `bayou` takes once its spares are used up.
 
 The same worktree in CPU time, added up over all cores. This includes what continues after the command returns, such as preparing the next worktree:
 
@@ -98,7 +98,7 @@ Unmounting the workspace gives `bayou burn` a fixed cost. macOS then detaches th
 
 A workspace has its own `.git`, so `bayou burn` also checks for unpushed commits, stashes and local tags (see [Safety & Burn Guarantees](/docs/safety)). The other tools keep those in the main repository.
 
-If nothing has written to the workspace, `bayou` can tell from the volume's modification time and skips the files. The first `git status` saves an updated index, which counts as a write, so from then on a burn checks every file:
+If the workspace started from the commit in a clean base image, as here, `bayou` can tell from the volume's modification time that nothing has written to it, and skips the files. The first `git status` saves an updated index, which counts as a write, so from then on a burn checks every file:
 
 | Repository | Files | Nothing written | After `git status` | After an edit, a commit and a push |
 | --- | ---: | ---: | ---: | ---: |

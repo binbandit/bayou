@@ -1065,6 +1065,14 @@
 }
 
 /* ================= RESPONSIVE ================= */
+/* side by side, the bar chart would leave no room for its bars */
+@media (max-width: 1100px) {
+  .landing .benchmarks-grid {
+    grid-template-columns: 1fr;
+    gap: 48px;
+  }
+}
+
 @media (max-width: 900px) {
   .landing .container {
     width: 84%;
@@ -1095,10 +1103,6 @@
 
   .landing .why-grid {
     gap: 40px;
-  }
-
-  .landing .benchmarks-grid {
-    gap: 48px;
   }
 
   .landing .chart-card {
