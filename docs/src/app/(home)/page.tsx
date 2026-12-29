@@ -15,6 +15,16 @@ const reasons = [
   "Drop-in Claude Code hooks - WorktreeCreate / WorktreeRemove",
 ];
 
+/** Milliseconds to create a worktree of pulumi/docs and run `git status` in it (/docs/benchmarks). */
+const worktreeTimes = [
+  { tool: "git worktree", ms: 3581 },
+  { tool: "twig", ms: 2723 },
+  { tool: "sap", ms: 692 },
+  { tool: "sap, prewarmed", ms: 105 },
+  { tool: "bayou", ms: 63 },
+];
+const slowestWorktree = Math.max(...worktreeTimes.map((t) => t.ms));
+
 function Check() {
   return (
     <span className="check-circle">
@@ -151,16 +161,18 @@ export default function HomePage() {
             <div className="stat-cell">
               <div className="stat-label">workspace spawn</div>
               <div className="stat-figure">
-                ~400<span className="stat-unit">ms</span>
+                ~30<span className="stat-unit">ms</span>
               </div>
-              <div className="stat-subtitle">flat from 10 to 1M files</div>
+              <div className="stat-subtitle">
+                with a spare ready, 0.3-0.5s without
+              </div>
             </div>
             <div className="stat-cell">
-              <div className="stat-label">vs git worktree, 1M files</div>
+              <div className="stat-label">vs git worktree, 14,811 files</div>
               <div className="stat-figure">
-                170<span className="stat-unit">x faster</span>
+                57<span className="stat-unit">x faster</span>
               </div>
-              <div className="stat-subtitle">0.41s vs 69.2s</div>
+              <div className="stat-subtitle">63ms vs 3.58s</div>
             </div>
             <div className="stat-cell">
               <div className="stat-label">writes in a fresh workspace</div>
@@ -280,33 +292,49 @@ export default function HomePage() {
                 </span>
               </h2>
               <p className="benchmarks-intro">
-                Measured on an M4 Max. bayou spawns a workspace in about 0.4s
-                and burns an untouched one in 0.15s, even with a million files.
-                git worktree checks out every file, taking 6.5s at 100k files
-                and 69s at a million.
+                Measured on an M4 Max. With a spare ready, bayou creates a
+                workspace in 0.02 to 0.04s, whether the repo has 10 files or a
+                million. git worktree checks out every file, which takes 72s at
+                a million. Creating and removing a worktree of the repo below
+                uses 2.1s of CPU time with bayou, 4.3 to 4.8s with sap and 6.8s
+                with git.
               </p>
             </div>
 
             <div>
               <div className="charts-stack">
                 <div className="chart-card">
-                  <h3 className="chart-title">Spawn time, 1M-file repo</h3>
-                  <div className="bar-chart">
-                    <div className="bar-row">
-                      <div className="bar-track">
-                        <div className="bar-fill git-bar">
-                          <span>git worktree</span>
-                          <span>69.2s</span>
-                        </div>
-                      </div>
-                    </div>
-                    <div className="bar-row">
-                      <div className="bar-track">
-                        <div className="bar-fill bayou-bar" />
-                        <span className="bar-meta-outside">bayou 0.41s</span>
-                      </div>
-                    </div>
-                  </div>
+                  <h3 className="chart-title">
+                    New worktree of a 14,811-file repo
+                  </h3>
+                  <ul className="bar-chart">
+                    {worktreeTimes.map(({ tool, ms }) => (
+                      <li
+                        key={tool}
+                        className={
+                          tool === "bayou" ? "bar-row bayou-row" : "bar-row"
+                        }
+                      >
+                        <span className="bar-tool">{tool}</span>
+                        <span className="bar-track">
+                          <span
+                            className="bar-fill"
+                            style={{
+                              width: `${(ms / slowestWorktree) * 100}%`,
+                            }}
+                          />
+                        </span>
+                        <span className="bar-time">
+                          {ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(2)}s`}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="chart-note">
+                    Pulumi's docs, up to the end of the first git status. bayou
+                    prepares spare workspaces by default, and sap does if you
+                    ask it to. With no spare ready, bayou takes 359ms.
+                  </p>
                 </div>
 
                 <div className="chart-card">
@@ -315,7 +343,7 @@ export default function HomePage() {
                     className="line-chart-svg"
                     viewBox="0 0 440 150"
                     role="img"
-                    aria-label="Line chart, log scales: git worktree add climbs from 0.04s at 10 files to 69.2s at a million, while bayou new stays between 0.34s and 0.41s"
+                    aria-label="Line chart, log scales: git worktree add climbs from 0.02s at 10 files to 71.6s at a million, while bayou new stays between 0.02s and 0.04s"
                   >
                     <g stroke="#3b4341" strokeWidth="1">
                       <line x1="40" y1="15" x2="390" y2="15" />
@@ -361,26 +389,26 @@ export default function HomePage() {
                     <path
                       className="chart-curve"
                       stroke="#394642"
-                      d="M 40 118.0 L 180 105.2 L 250 80.5 L 320 50.7 L 390 19.8"
+                      d="M 40 127.2 L 180 105.7 L 250 79.9 L 320 50.6 L 390 19.4"
                     />
                     <path
                       className="chart-curve"
                       stroke="#58b79f"
-                      d="M 40 88.5 L 180 89.1 L 250 88.2 L 320 87.8 L 390 86.7"
+                      d="M 40 121.0 L 180 124.4 L 250 126.1 L 320 119.9 L 390 117.7"
                     />
                     <g className="chart-dots" fill="#394642">
-                      <circle cx="40" cy="118.0" r="2.5" />
-                      <circle cx="180" cy="105.2" r="2.5" />
-                      <circle cx="250" cy="80.5" r="2.5" />
-                      <circle cx="320" cy="50.7" r="2.5" />
-                      <circle cx="390" cy="19.8" r="2.5" />
+                      <circle cx="40" cy="127.2" r="2.5" />
+                      <circle cx="180" cy="105.7" r="2.5" />
+                      <circle cx="250" cy="79.9" r="2.5" />
+                      <circle cx="320" cy="50.6" r="2.5" />
+                      <circle cx="390" cy="19.4" r="2.5" />
                     </g>
                     <g className="chart-dots" fill="#58b79f">
-                      <circle cx="40" cy="88.5" r="2.5" />
-                      <circle cx="180" cy="89.1" r="2.5" />
-                      <circle cx="250" cy="88.2" r="2.5" />
-                      <circle cx="320" cy="87.8" r="2.5" />
-                      <circle cx="390" cy="86.7" r="2.5" />
+                      <circle cx="40" cy="121.0" r="2.5" />
+                      <circle cx="180" cy="124.4" r="2.5" />
+                      <circle cx="250" cy="126.1" r="2.5" />
+                      <circle cx="320" cy="119.9" r="2.5" />
+                      <circle cx="390" cy="117.7" r="2.5" />
                     </g>
                     <text
                       x="398"
@@ -393,7 +421,7 @@ export default function HomePage() {
                     </text>
                     <text
                       x="398"
-                      y="91"
+                      y="122"
                       fill="#58b79f"
                       fontFamily="var(--font-mono)"
                       fontSize="12"

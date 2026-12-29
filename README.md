@@ -14,7 +14,8 @@
 
 Built on macOS 26+ `diskutil image` (`ASIF` + stacked `--shadow` layers) and isolated `.git` directories sharing `objects/info/alternates`:
 - **1 warm base image per repo** (source, `node_modules`, build caches, `.env`)
-- **~0.4s workspace spawn** (14-15 MiB delta flat from 10 to 1M files via APFS `clonefile`) and **~0.15s verified burn** of an untouched workspace at any of those sizes (after edits, **0.7s** at 100k files and **7.8s** at 1M)
+- **~0.03s to spawn a workspace** when a spare is ready, 0.3-0.5s without, whatever the repo size. Each starts at ~14 MiB
+- **~0.12s verified burn** if nothing has written to the workspace and its base image was clean and up to date. After `git status` or edits every file is checked: **0.2s** at 10k files, **0.7-0.8s** at 100k, about **8s** at 1M ([benchmarks](docs/content/docs/benchmarks.mdx))
 - **Native kernel APFS + FSEvents speed** (~1.6 GB/s fresh writes, ~1.9 GB/s rewrites, zero FUSE/NFS overhead, zero `sudo`)
 - **Zero `git worktree` rot** (isolated `.git/refs` & index per workspace, real local branches without branch-lock conflicts, `refs/bayou/*` GC pins)
 - **Zero-downtime `bayou sync`** via stacked shadow layers + fast ASIF compaction

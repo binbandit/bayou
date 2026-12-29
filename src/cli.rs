@@ -37,7 +37,7 @@ fn cli_styles() -> clap::builder::styling::Styles {
     version,
     styles = cli_styles(),
     about = "O(1) copy-on-write ephemeral Git workspaces powered by macOS ASIF shadow layers",
-    long_about = "Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents.\n\nKeep 1 warm base image per repo, spawn isolated native-APFS shadow workspaces in ~0.4s, push straight to a PR branch, and burn an untouched one in ~0.15s."
+    long_about = "Fast, O(1) copy-on-write ephemeral Git workspaces for large monorepos and parallel AI coding agents.\n\nKeep 1 warm base image per repo, spawn isolated native-APFS shadow workspaces in ~0.03s (0.3 to 0.5s with no spare ready), push straight to a PR branch, and burn one in ~0.2s at 10,000 files."
 )]
 pub struct Cli {
     /// Output machine-readable JSON (including structured error objects)
