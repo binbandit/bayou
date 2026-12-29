@@ -1485,6 +1485,43 @@ exit 0
 }
 
 #[test]
+fn shell_integration_shows_help_for_go_and_cd() {
+    let h = E2eHarness::new();
+    let fish = Command::new("/usr/bin/which").arg("fish").output().unwrap();
+    let fish = String::from_utf8(fish.stdout).unwrap();
+    for (shell, load) in [
+        ("/bin/zsh", r#"eval "$("$BAYOU" shell-init zsh)""#),
+        ("/bin/bash", r#"eval "$("$BAYOU" shell-init bash)""#),
+        (fish.trim(), "$BAYOU shell-init fish | source"),
+    ] {
+        if shell.is_empty() {
+            continue;
+        }
+        let bayou = Path::new(env!("CARGO_BIN_EXE_bayou"));
+        let path = format!("{}:/usr/bin:/bin", bayou.parent().unwrap().display());
+        for args in ["go --help", "go -qh", "cd -h"] {
+            let out = Command::new(shell)
+                .args(["-c", &format!("{load}\nbayou {args}")])
+                .current_dir(&h.host_repo)
+                .env("BAYOU", bayou)
+                .env("PATH", &path)
+                .env("HOME", h._tmp.path())
+                .env("BAYOU_HOME", &h.bayou_home)
+                .env("BAYOU_CONFIG", &h.bayou_config)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let usage = format!("Usage: bayou {}", &args[..2]);
+            assert!(
+                out.status.success() && stdout.contains(&usage),
+                "{shell} {args}:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
 fn spawned_shell_never_burns_or_forks_a_replacement_during_cd_or_exit() {
     let h = E2eHarness::new();
     h.bayou_ok(&h.host_repo, &["init"]);
