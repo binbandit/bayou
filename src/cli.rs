@@ -221,9 +221,9 @@ pub enum Commands {
     /// List active workspaces across all repos (with branch, slot, delta size, git status, and age)
     #[command(visible_alias = "list")]
     Ls {
-        /// Filter by repository name
+        /// Only list one repository's workspaces: the named one, or the one you are in
         #[arg(short, long)]
-        repo: Option<String>,
+        repo: Option<Option<String>>,
 
         /// Skip per-workspace Git status checks for instant listing on huge monorepos
         #[arg(long)]
@@ -801,6 +801,13 @@ fn execute(cli: Cli) -> anyhow::Result<ExitCode> {
         }
 
         Commands::Ls { repo, fast } => {
+            let repo = match repo {
+                Some(None) => {
+                    let state = engine.store().load_readonly()?;
+                    Some(resolve_repo_name(&state, None, &cwd)?)
+                }
+                named => named.flatten(),
+            };
             let views = engine.list_workspaces(repo.as_deref(), fast)?;
             if json {
                 emit_json(&views)?;

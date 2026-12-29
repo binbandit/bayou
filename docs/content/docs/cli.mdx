@@ -159,9 +159,10 @@ bayou burn --all-repos [--force]
 Alias: `bayou list`. List active workspaces across all repos with branch, slot, port, delta size, Git status, age, and mount path.
 
 ```bash
-bayou ls [-r <repo>] [--fast]
+bayou ls [-r [<repo>]] [--fast]
 ```
 
+- `-r, --repo [<repo>]` - Only list one repository's workspaces. Without a name, that is the repository you are in, whether that is the host checkout or a workspace.
 - `--fast` - Skip per-workspace Git status checks for instant output on huge monorepos.
 
 ### `bayou path [target]`
