@@ -11,7 +11,12 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { AsciiScene } from "@/components/ascii-scene";
 import { getMDXComponents } from "@/components/mdx";
-import { getPageImageUrl, gitConfig, withBasePath } from "@/lib/shared";
+import {
+  getMarkdownPath,
+  getPageImageUrl,
+  gitConfig,
+  withBasePath,
+} from "@/lib/shared";
 import { source } from "@/lib/source";
 
 export default async function Page(props: PageProps<"/docs/[[...slug]]">) {
@@ -20,7 +25,7 @@ export default async function Page(props: PageProps<"/docs/[[...slug]]">) {
   if (!page) notFound();
 
   const { body: MDX, toc } = await page.data.load();
-  const markdownUrl = withBasePath(`/llms.mdx${page.url}.md`);
+  const markdownUrl = withBasePath(getMarkdownPath(page.url));
   // every page gets its own stretch of bayou in the header
   const seed = [...page.url].reduce(
     (h, c) => (h * 31 + c.charCodeAt(0)) % 997,
@@ -29,6 +34,7 @@ export default async function Page(props: PageProps<"/docs/[[...slug]]">) {
 
   return (
     <DocsPage toc={toc} full={page.data.full}>
+      <link rel="alternate" type="text/markdown" href={markdownUrl} />
       <div className="relative mb-2 h-36 overflow-hidden rounded-lg border bg-[#101616]">
         <AsciiScene
           scene="maze"
